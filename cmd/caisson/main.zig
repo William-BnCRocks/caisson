@@ -74,6 +74,45 @@ pub fn parseRunArgs(args: []const []const u8) !RunArgs {
     };
 }
 
+/// Returns true if `key` is a dynamic-linker, loader, or interpreter startup hook variable
+/// that must never be injected from an unauthenticated age-encrypted manifest.
+pub fn isBlockedEnvKey(key: []const u8) bool {
+    if (key.len >= 3 and std.ascii.eqlIgnoreCase(key[0..3], "LD_")) return true;
+    if (key.len >= 5 and std.ascii.eqlIgnoreCase(key[0..5], "DYLD_")) return true;
+
+    const blocked_exact = [_][]const u8{
+        "PATH",
+        "IFS",
+        "ENV",
+        "BASH_ENV",
+        "ZDOTDIR",
+        "SHELLOPTS",
+        "PS4",
+        "PROMPT_COMMAND",
+        "PYTHONPATH",
+        "PYTHONSTARTUP",
+        "PYTHONHOME",
+        "NODE_OPTIONS",
+        "NODE_PATH",
+        "RUBYOPT",
+        "PERL5OPT",
+        "PERL5LIB",
+        "GCONV_PATH",
+        "HOSTALIASES",
+        "LOCALDOMAIN",
+        "RES_OPTIONS",
+        "TMPDIR",
+        "SSLKEYLOGFILE",
+        "SYSTEMROOT",
+        "COMSPEC",
+        "PATHEXT",
+    };
+    for (blocked_exact) |name| {
+        if (std.ascii.eqlIgnoreCase(key, name)) return true;
+    }
+    return false;
+}
+
 /// Extracts the first `AGE-SECRET-KEY-PQ-1...` identity from an identity file's text
 /// (ignoring blank lines and `#` comments) and decodes it in place into `sk_out`.
 pub fn parseIdentityText(
@@ -118,30 +157,121 @@ fn secretFilePermissions() Io.File.Permissions {
     return if (builtin.os.tag == .windows) .default_file else .fromMode(0o600);
 }
 
-fn readInputBytes(gpa: std.mem.Allocator, io: Io, path: ?[]const u8, max_bytes: usize) ![]u8 {
-    if (path) |p| {
-        return Io.Dir.cwd().readFileAlloc(io, p, gpa, .limited(max_bytes));
+fn readAllBoundedWiping(
+    gpa: std.mem.Allocator,
+    io: Io,
+    file: Io.File,
+    max_bytes: usize,
+) ![]u8 {
+    var chunk: [4096]u8 = undefined;
+    defer caisson.wipe.array(chunk.len, &chunk);
+
+    var buf: []u8 = &.{};
+    var len: usize = 0;
+    errdefer if (buf.len > 0) {
+        caisson.wipe.slice(buf);
+        gpa.free(buf);
+    };
+
+    while (true) {
+        const n = file.readStreaming(io, &.{&chunk}) catch |err| switch (err) {
+            error.EndOfStream => break,
+            else => return err,
+        };
+        if (n == 0) continue;
+        if (n > max_bytes - len) return error.StreamTooLong;
+
+        if (len + n > buf.len) {
+            const next_cap = @min(max_bytes, @max(@as(usize, 4096), @max(buf.len * 2, len + n)));
+            const next_buf = try gpa.alloc(u8, next_cap);
+            if (len > 0) @memcpy(next_buf[0..len], buf[0..len]);
+            if (buf.len > 0) {
+                caisson.wipe.slice(buf);
+                gpa.free(buf);
+            }
+            buf = next_buf;
+        }
+        @memcpy(buf[len..][0..n], chunk[0..n]);
+        len += n;
     }
-    var stdin_buf: [4096]u8 = undefined;
-    var stdin_fr: Io.File.Reader = .init(.stdin(), io, &stdin_buf);
-    return stdin_fr.interface.allocRemaining(gpa, .limited(max_bytes));
+
+    if (len == buf.len) return buf;
+    const exact = try gpa.alloc(u8, len);
+    if (len > 0) @memcpy(exact, buf[0..len]);
+    if (buf.len > 0) {
+        caisson.wipe.slice(buf);
+        gpa.free(buf);
+    }
+    return exact;
 }
 
-fn writeOutputBytes(io: Io, path: ?[]const u8, data: []const u8, secret_mode: bool) !void {
+fn readInputBytes(gpa: std.mem.Allocator, io: Io, path: ?[]const u8, max_bytes: usize) ![]u8 {
     if (path) |p| {
-        try Io.Dir.cwd().writeFile(io, .{
-            .sub_path = p,
-            .data = data,
-            .flags = .{
-                .permissions = if (secret_mode) secretFilePermissions() else .default_file,
-            },
+        var file = try Io.Dir.cwd().openFile(io, p, .{});
+        defer file.close(io);
+        return readAllBoundedWiping(gpa, io, file, max_bytes);
+    }
+    return readAllBoundedWiping(gpa, io, .stdin(), max_bytes);
+}
+
+fn writeOutputBytes(
+    gpa: std.mem.Allocator,
+    io: Io,
+    path: ?[]const u8,
+    data: []const u8,
+    secret_mode: bool,
+) !void {
+    if (path) |p| {
+        if (!secret_mode) {
+            try Io.Dir.cwd().writeFile(io, .{ .sub_path = p, .data = data });
+            return;
+        }
+        var rand_bytes: [8]u8 = undefined;
+        try io.randomSecure(&rand_bytes);
+        const dir_name = std.fs.path.dirname(p);
+        const hex = std.fmt.bytesToHex(rand_bytes, .lower);
+        const tmp_path = if (dir_name) |d|
+            try std.fmt.allocPrint(gpa, "{s}/.caisson.tmp.{s}", .{ d, hex })
+        else
+            try std.fmt.allocPrint(gpa, ".caisson.tmp.{s}", .{hex});
+        defer gpa.free(tmp_path);
+
+        var file = try Io.Dir.cwd().createFile(io, tmp_path, .{
+            .exclusive = true,
+            .permissions = secretFilePermissions(),
         });
+        var cleanup_tmp = true;
+        errdefer if (cleanup_tmp) Io.Dir.cwd().deleteFile(io, tmp_path) catch {};
+
+        {
+            defer file.close(io);
+            try file.writeStreamingAll(io, data);
+            try file.sync(io);
+        }
+
+        try Io.Dir.cwd().rename(tmp_path, Io.Dir.cwd(), p, io);
+        cleanup_tmp = false;
         return;
     }
+
     var stdout_buf: [4096]u8 = undefined;
+    defer if (secret_mode) caisson.wipe.array(stdout_buf.len, &stdout_buf);
     var stdout_fw: Io.File.Writer = .init(.stdout(), io, &stdout_buf);
     try stdout_fw.interface.writeAll(data);
     try stdout_fw.interface.flush();
+}
+
+fn resolveIdentityPath(
+    gpa: std.mem.Allocator,
+    env_map: *const std.process.Environ.Map,
+    flag_path: ?[]const u8,
+) !struct { path: []const u8, owned: bool } {
+    if (flag_path) |p| return .{ .path = p, .owned = false };
+    if (env_map.get("CREDENTIALS_DIRECTORY")) |cred_dir| {
+        const joined = try std.fs.path.join(gpa, &.{ cred_dir, "identity" });
+        return .{ .path = joined, .owned = true };
+    }
+    return error.MissingIdentity;
 }
 
 fn loadIdentityFile(
@@ -150,7 +280,9 @@ fn loadIdentityFile(
     path: []const u8,
     sk_out: *caisson.wipe.Secret(caisson.bech32.PQ_IDENTITY_SEED_LEN),
 ) !void {
-    const raw = try Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(MAX_IDENTITY_FILE_BYTES));
+    var file = try Io.Dir.cwd().openFile(io, path, .{});
+    defer file.close(io);
+    const raw = try readAllBoundedWiping(gpa, io, file, MAX_IDENTITY_FILE_BYTES);
     defer {
         caisson.wipe.slice(raw);
         gpa.free(raw);
@@ -158,7 +290,7 @@ fn loadIdentityFile(
     try parseIdentityText(raw, sk_out);
 }
 
-fn runKeygen(io: Io, args: []const []const u8, stderr: *Io.Writer) !void {
+fn runKeygen(gpa: std.mem.Allocator, io: Io, args: []const []const u8, stderr: *Io.Writer) !void {
     var out_path: ?[]const u8 = null;
     var i: usize = 2;
     while (i < args.len) {
@@ -189,7 +321,7 @@ fn runKeygen(io: Io, args: []const []const u8, stderr: *Io.Writer) !void {
     defer caisson.wipe.array(file_buf.len, &file_buf);
     const formatted = try std.fmt.bufPrint(&file_buf, "# public key: {s}\n{s}\n", .{ pub_str, sec_str });
 
-    try writeOutputBytes(io, out_path, formatted, true);
+    try writeOutputBytes(gpa, io, out_path, formatted, true);
     if (out_path != null) {
         try stderr.print("Public key: {s}\n", .{pub_str});
         try stderr.flush();
@@ -264,7 +396,7 @@ fn runSeal(gpa: std.mem.Allocator, io: Io, args: []const []const u8) !void {
         plaintext,
         out_buf,
     );
-    try writeOutputBytes(io, out_path, sealed, false);
+    try writeOutputBytes(gpa, io, out_path, sealed, false);
 }
 
 fn runUnseal(gpa: std.mem.Allocator, io: Io, env_map: *const std.process.Environ.Map, args: []const []const u8) !void {
@@ -292,11 +424,12 @@ fn runUnseal(gpa: std.mem.Allocator, io: Io, env_map: *const std.process.Environ
         }
     }
 
-    const id_path = identity_path orelse env_map.get("CAISSON_IDENTITY_FILE") orelse return error.MissingIdentity;
+    const resolved_id = try resolveIdentityPath(gpa, env_map, identity_path);
+    defer if (resolved_id.owned) gpa.free(resolved_id.path);
 
     var sk_r: caisson.wipe.Secret(caisson.bech32.PQ_IDENTITY_SEED_LEN) = .empty;
     defer sk_r.deinit();
-    try loadIdentityFile(gpa, io, id_path, &sk_r);
+    try loadIdentityFile(gpa, io, resolved_id.path, &sk_r);
 
     const age_blob = try readInputBytes(gpa, io, in_path, MAX_CLI_INPUT_BYTES + caisson.stanza.MAX_HEADER_LEN);
     defer gpa.free(age_blob);
@@ -308,16 +441,17 @@ fn runUnseal(gpa: std.mem.Allocator, io: Io, env_map: *const std.process.Environ
     }
 
     const plaintext = try caisson.bundle.unsealXWing(age_blob, &sk_r, out_buf);
-    try writeOutputBytes(io, out_path, plaintext, true);
+    try writeOutputBytes(gpa, io, out_path, plaintext, true);
 }
 
 fn runExec(gpa: std.mem.Allocator, io: Io, env_map: *const std.process.Environ.Map, args: []const []const u8) !u8 {
     const parsed_args = try parseRunArgs(args);
-    const id_path = parsed_args.identity_path orelse env_map.get("CAISSON_IDENTITY_FILE") orelse return error.MissingIdentity;
+    const resolved_id = try resolveIdentityPath(gpa, env_map, parsed_args.identity_path);
+    defer if (resolved_id.owned) gpa.free(resolved_id.path);
 
     var sk_r: caisson.wipe.Secret(caisson.bech32.PQ_IDENTITY_SEED_LEN) = .empty;
     defer sk_r.deinit();
-    try loadIdentityFile(gpa, io, id_path, &sk_r);
+    try loadIdentityFile(gpa, io, resolved_id.path, &sk_r);
 
     const age_blob = try Io.Dir.cwd().readFileAlloc(
         io,
@@ -348,17 +482,22 @@ fn runExec(gpa: std.mem.Allocator, io: Io, env_map: *const std.process.Environ.M
         storage_buf,
     );
 
+    for (entries) |entry| {
+        if (isBlockedEnvKey(entry.key)) return error.BlockedEnvKey;
+    }
+
     var child_env = try env_map.clone(gpa);
     defer {
-        for (entries) |entry| {
-            if (child_env.get(entry.key)) |val| {
-                caisson.wipe.slice(@constCast(val));
-            }
+        for (child_env.array_hash_map.values()) |val| {
+            caisson.wipe.slice(@constCast(val));
         }
         child_env.deinit();
     }
 
     for (entries) |entry| {
+        if (child_env.get(entry.key)) |old_val| {
+            caisson.wipe.slice(@constCast(old_val));
+        }
         try child_env.put(entry.key, entry.value);
     }
 
@@ -380,8 +519,8 @@ fn printHelp(stdout: *Io.Writer) !void {
             "usage:\n" ++
             "  caisson keygen [-o <identity-file>]\n" ++
             "  caisson seal -r <recipient> [-r ...] [-R <recipients-file>] [-i <in>] [-o <out>]\n" ++
-            "  caisson unseal [-k <identity-file>] [-i <in>] [-o <out>]\n" ++
-            "  caisson run [-k <identity-file>] [--] <bundle.age> -- <cmd> [args...]\n" ++
+            "  caisson unseal -k <identity-file> [-i <in>] [-o <out>]\n" ++
+            "  caisson run -k <identity-file> [--] <bundle.age> -- <cmd> [args...]\n" ++
             "  caisson [--version | --help]\n",
         .{caisson.versionSlice()},
     );
@@ -408,7 +547,7 @@ pub fn main(init: std.process.Init) !void {
             try stdout.flush();
         },
         .help => try printHelp(stdout),
-        .keygen => runKeygen(io, args, stderr) catch |err| {
+        .keygen => runKeygen(gpa, io, args, stderr) catch |err| {
             try stderr.print("caisson keygen: {s}\n", .{@errorName(err)});
             try stderr.flush();
             std.process.exit(1);
@@ -464,6 +603,17 @@ test "parseRunArgs handles flags, optional bundle separator, and command argv" {
 
     try std.testing.expectError(error.MissingCommandSeparator, parseRunArgs(&.{ "caisson", "run", "secrets.age" }));
     try std.testing.expectError(error.MissingCommand, parseRunArgs(&.{ "caisson", "run", "secrets.age", "--" }));
+}
+
+test "isBlockedEnvKey blocks loader and interpreter hooks case-insensitively" {
+    try std.testing.expect(isBlockedEnvKey("LD_PRELOAD"));
+    try std.testing.expect(isBlockedEnvKey("ld_library_path"));
+    try std.testing.expect(isBlockedEnvKey("DYLD_INSERT_LIBRARIES"));
+    try std.testing.expect(isBlockedEnvKey("BASH_ENV"));
+    try std.testing.expect(isBlockedEnvKey("NODE_OPTIONS"));
+    try std.testing.expect(isBlockedEnvKey("PATH"));
+    try std.testing.expect(!isBlockedEnvKey("API_KEY"));
+    try std.testing.expect(!isBlockedEnvKey("DATABASE_URL"));
 }
 
 test "parseIdentityText and parseRecipientsText skip comments and decode PQ keys" {
