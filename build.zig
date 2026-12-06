@@ -1,0 +1,187 @@
+const std = @import("std");
+
+pub fn build(b: *std.Build) void {
+    const target = b.standardTargetOptions(.{});
+    const optimize = b.standardOptimizeOption(.{});
+
+    const caisson_mod = b.addModule("caisson", .{
+        .root_source_file = b.path("src/root.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+
+    const cli_exe = b.addExecutable(.{
+        .name = "caisson",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("cmd/caisson/main.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "caisson", .module = caisson_mod },
+            },
+        }),
+    });
+    b.installArtifact(cli_exe);
+
+    const run_cmd = b.addRunArtifact(cli_exe);
+    run_cmd.step.dependOn(b.getInstallStep());
+    run_cmd.addPassthruArgs();
+    const run_step = b.step("run", "Run the caisson CLI");
+    run_step.dependOn(&run_cmd.step);
+
+    // Per-package test steps
+    const core_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/root.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    const run_core_tests = b.addRunArtifact(core_tests);
+    const test_core_step = b.step("test-core", "Run core library unit tests");
+    test_core_step.dependOn(&run_core_tests.step);
+
+    const cli_tests = b.addTest(.{
+        .root_module = cli_exe.root_module,
+    });
+    const run_cli_tests = b.addRunArtifact(cli_tests);
+    const test_cli_step = b.step("test-cli", "Run CLI unit tests");
+    test_cli_step.dependOn(&run_cli_tests.step);
+
+    // Host tools: audit-boundaries and audit-map
+    const host_target = b.graph.host;
+
+    const audit_boundaries_mod = b.createModule(.{
+        .root_source_file = b.path("tools/audit_boundaries.zig"),
+        .target = host_target,
+        .optimize = .Debug,
+    });
+    const audit_boundaries_exe = b.addExecutable(.{
+        .name = "audit_boundaries",
+        .root_module = audit_boundaries_mod,
+    });
+    const run_audit_boundaries = b.addRunArtifact(audit_boundaries_exe);
+    const audit_boundaries_tests = b.addTest(.{
+        .root_module = audit_boundaries_mod,
+    });
+    const run_audit_boundaries_tests = b.addRunArtifact(audit_boundaries_tests);
+
+    const audit_boundaries_step = b.step("audit-boundaries", "Enforce kernel purity, zero-dep, and comment boundaries");
+    audit_boundaries_step.dependOn(&run_audit_boundaries.step);
+    audit_boundaries_step.dependOn(&run_audit_boundaries_tests.step);
+
+    const audit_map_exe = b.addExecutable(.{
+        .name = "audit_map",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/audit_map.zig"),
+            .target = host_target,
+            .optimize = .Debug,
+        }),
+    });
+    const run_audit_map = b.addRunArtifact(audit_map_exe);
+    const audit_map_step = b.step("audit-map", "Print live file-to-test-target inventory");
+    audit_map_step.dependOn(&run_audit_map.step);
+
+    const test_step = b.step("test", "Run all unit tests");
+    test_step.dependOn(&run_core_tests.step);
+    test_step.dependOn(&run_cli_tests.step);
+    test_step.dependOn(&run_audit_boundaries_tests.step);
+
+    // Consumer smoke check (offline isolated cache, 1 MB stack)
+    const consumer_smoke_cmd = b.addSystemCommand(&.{
+        b.graph.zig_exe,
+        "build",
+        "run",
+        "--cache-dir",
+        "../../.zig-cache/consumer-smoke-local",
+    });
+    consumer_smoke_cmd.setCwd(b.path("examples/consumer_smoke"));
+    consumer_smoke_cmd.setEnvironmentVariable(
+        "ZIG_GLOBAL_CACHE_DIR",
+        "../../.zig-cache/consumer-smoke-global",
+    );
+    const consumer_smoke_step = b.step("consumer-smoke", "Build and run consumer smoke test under 1 MB thread stack");
+    consumer_smoke_step.dependOn(&consumer_smoke_cmd.step);
+
+    // Format check
+    const fmt_check = b.addFmt(.{
+        .paths = &.{
+            b.path("build.zig"),
+            b.path("build.zig.zon"),
+            b.path("src"),
+            b.path("cmd"),
+            b.path("tools"),
+            b.path("examples"),
+        },
+        .check = true,
+    });
+
+    // ReleaseSafe test pass
+    const core_tests_safe = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/root.zig"),
+            .target = target,
+            .optimize = .ReleaseSafe,
+        }),
+    });
+    const run_core_tests_safe = b.addRunArtifact(core_tests_safe);
+
+    // Freestanding non-WASM kernel purity compile check
+    const freestanding_target = b.resolveTargetQuery(.{
+        .cpu_arch = .x86_64,
+        .os_tag = .freestanding,
+        .abi = .none,
+    });
+    const freestanding_caisson_mod = b.createModule(.{
+        .root_source_file = b.path("src/root.zig"),
+        .target = freestanding_target,
+        .optimize = .ReleaseSafe,
+    });
+    const freestanding_obj = b.addObject(.{
+        .name = "caisson_freestanding_check",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/freestanding_check.zig"),
+            .target = freestanding_target,
+            .optimize = .ReleaseSafe,
+            .imports = &.{
+                .{ .name = "caisson", .module = freestanding_caisson_mod },
+            },
+        }),
+    });
+
+    // Windows cross-compile check
+    const windows_target = b.resolveTargetQuery(.{
+        .cpu_arch = .x86_64,
+        .os_tag = .windows,
+        .abi = .gnu,
+    });
+    const windows_caisson_mod = b.createModule(.{
+        .root_source_file = b.path("src/root.zig"),
+        .target = windows_target,
+        .optimize = .ReleaseSafe,
+    });
+    const windows_cli_exe = b.addExecutable(.{
+        .name = "caisson",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("cmd/caisson/main.zig"),
+            .target = windows_target,
+            .optimize = .ReleaseSafe,
+            .imports = &.{
+                .{ .name = "caisson", .module = windows_caisson_mod },
+            },
+        }),
+    });
+
+    // Umbrella mechanical audit gate
+    const audit_step = b.step("audit", "Run full deterministic verification gate");
+    audit_step.dependOn(&fmt_check.step);
+    audit_step.dependOn(&run_audit_boundaries.step);
+    audit_step.dependOn(&run_audit_boundaries_tests.step);
+    audit_step.dependOn(&run_audit_map.step);
+    audit_step.dependOn(&run_core_tests.step);
+    audit_step.dependOn(&run_cli_tests.step);
+    audit_step.dependOn(&run_core_tests_safe.step);
+    audit_step.dependOn(&freestanding_obj.step);
+    audit_step.dependOn(&windows_cli_exe.step);
+    audit_step.dependOn(&consumer_smoke_cmd.step);
+}

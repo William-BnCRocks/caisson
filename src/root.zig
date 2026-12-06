@@ -1,0 +1,11 @@
+const std = @import("std");
+
+pub const version = "0.1.0-dev";
+
+pub fn versionSlice() []const u8 {
+    return version;
+}
+
+test "version string is non-empty" {
+    try std.testing.expect(versionSlice().len > 0);
+}
