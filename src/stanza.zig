@@ -20,7 +20,6 @@ pub const TAG_LEN: usize = 4;
 
 pub const STANZA_LINE_WRAP: usize = 64;
 pub const STANZA_CHUNK_RAW_BYTES: usize = 48;
-pub const MAX_STANZA_ARGS: usize = 16;
 pub const MAX_HEADER_STANZAS: usize = 1024;
 pub const MAX_HEADER_LEN: usize = 256 * 1024;
 
@@ -143,10 +142,8 @@ pub fn decodeWrappedBody(body_raw: []const u8, out: []u8) Error![]u8 {
         if (!is_final and pos == body_raw.len) return error.InvalidStanza;
 
         if (line.len > 0) {
-            const needed = b64.Decoder.calcSizeForSlice(line) catch return error.InvalidBase64;
-            if (out.len - written < needed) return error.OutputTooSmall;
-            b64.Decoder.decode(out[written..][0..needed], line) catch return error.InvalidBase64;
-            written += needed;
+            const decoded = try decodeBase64(line, out[written..]);
+            written += decoded.len;
         }
     }
 
@@ -160,14 +157,25 @@ pub fn computeHeaderMac(
     header_without_mac: []const u8,
     mac_out: *[MAC_LEN]u8,
 ) void {
-    var prk = HkdfSha256.extract("", file_key.asSlice());
+    var extract = HkdfSha256.extractInit("");
+    defer wipe.value(HmacSha256, &extract);
+    extract.update(file_key.asSlice());
+    var prk: [HkdfSha256.prk_length]u8 = undefined;
     defer wipe.array(HkdfSha256.prk_length, &prk);
+    extract.final(&prk);
 
+    var expand = HmacSha256.init(&prk);
+    defer wipe.value(HmacSha256, &expand);
+    expand.update("header");
+    expand.update(&[_]u8{1});
     var hmac_key: [32]u8 = undefined;
     defer wipe.array(32, &hmac_key);
-    HkdfSha256.expand(&hmac_key, "header", prk);
+    expand.final(&hmac_key);
 
-    HmacSha256.create(mac_out, header_without_mac, &hmac_key);
+    var mac_ctx = HmacSha256.init(&hmac_key);
+    defer wipe.value(HmacSha256, &mac_ctx);
+    mac_ctx.update(header_without_mac);
+    mac_ctx.final(mac_out);
 }
 
 pub fn verifyHeaderMac(
@@ -219,21 +227,32 @@ pub const StanzaIterator = struct {
     buf: []const u8,
     pos: usize = 0,
 
-    pub fn next(self: *StanzaIterator) ?StanzaView {
+    pub fn next(self: *StanzaIterator) Error!?StanzaView {
         if (self.pos >= self.buf.len) return null;
-        std.debug.assert(std.mem.startsWith(u8, self.buf[self.pos..], STANZA_PREFIX));
+        if (!std.mem.startsWith(u8, self.buf[self.pos..], STANZA_PREFIX)) {
+            return error.InvalidStanza;
+        }
         const args_start = self.pos + STANZA_PREFIX.len;
-        const args_nl = std.mem.indexOfScalarPos(u8, self.buf, args_start, '\n') orelse unreachable;
+        const args_nl = std.mem.indexOfScalarPos(u8, self.buf, args_start, '\n') orelse {
+            return error.InvalidStanza;
+        };
         const args_line = self.buf[args_start..args_nl];
 
         const body_start = args_nl + 1;
         var scan = body_start;
+        var saw_final_line = false;
         while (scan < self.buf.len) {
-            const nl = std.mem.indexOfScalarPos(u8, self.buf, scan, '\n') orelse unreachable;
+            const nl = std.mem.indexOfScalarPos(u8, self.buf, scan, '\n') orelse {
+                return error.InvalidStanza;
+            };
             const line_len = nl - scan;
             scan = nl + 1;
-            if (line_len < STANZA_LINE_WRAP) break;
+            if (line_len < STANZA_LINE_WRAP) {
+                saw_final_line = true;
+                break;
+            }
         }
+        if (!saw_final_line) return error.InvalidStanza;
         self.pos = scan;
         return .{
             .args_line = args_line,
@@ -256,13 +275,10 @@ pub const HeaderView = struct {
 
 fn validateArgsLine(args_line: []const u8) Error!void {
     if (args_line.len == 0) return error.InvalidStanza;
-    var count: usize = 1;
     var prev_space = true;
     for (args_line) |c| {
         if (c == ' ') {
             if (prev_space) return error.InvalidStanza;
-            count += 1;
-            if (count > MAX_STANZA_ARGS) return error.InvalidStanza;
             prev_space = true;
         } else if (isVchar(c)) {
             prev_space = false;
@@ -283,46 +299,38 @@ fn validateBase64Line(line: []const u8) Error!void {
     b64.Decoder.decode(scratch[0..needed], line) catch return error.InvalidBase64;
 }
 
-/// Parses and structurally validates a C2SP age v1 header from the start of `input`.
-/// Does not verify the header MAC until a recipient unwraps the file key.
-pub fn parseHeader(input: []const u8) Error!HeaderView {
-    const scan_limit = @min(input.len, MAX_HEADER_LEN);
-    const window = input[0..scan_limit];
+const StanzaScanResult = struct {
+    end: usize,
+    count: usize,
+};
 
-    const ver_nl = std.mem.indexOfScalar(u8, window, '\n') orelse {
-        return if (input.len > MAX_HEADER_LEN) error.HeaderTooLarge else error.InvalidHeader;
-    };
-    const ver_line = window[0 .. ver_nl + 1];
-    if (!std.mem.startsWith(u8, ver_line, "age-encryption.org/")) return error.InvalidHeader;
-    if (!std.mem.eql(u8, ver_line, VERSION_LINE)) return error.UnsupportedVersion;
-
-    var pos: usize = ver_nl + 1;
-    const stanzas_start = pos;
+fn scanStanzas(buf: []const u8, stop_at_footer: bool, truncated_by_limit: bool) Error!StanzaScanResult {
+    var pos: usize = 0;
     var stanza_count: usize = 0;
 
-    while (pos < window.len) {
-        if (std.mem.startsWith(u8, window[pos..], FOOTER_PREFIX)) {
+    while (pos < buf.len) {
+        if (stop_at_footer and std.mem.startsWith(u8, buf[pos..], FOOTER_PREFIX)) {
             break;
         }
-        if (!std.mem.startsWith(u8, window[pos..], STANZA_PREFIX)) {
+        if (!std.mem.startsWith(u8, buf[pos..], STANZA_PREFIX)) {
             return error.InvalidHeader;
         }
         stanza_count += 1;
         if (stanza_count > MAX_HEADER_STANZAS) return error.TooManyStanzas;
 
         const args_start = pos + STANZA_PREFIX.len;
-        const args_nl = std.mem.indexOfScalarPos(u8, window, args_start, '\n') orelse {
-            return if (input.len > MAX_HEADER_LEN) error.HeaderTooLarge else error.InvalidHeader;
+        const args_nl = std.mem.indexOfScalarPos(u8, buf, args_start, '\n') orelse {
+            return if (truncated_by_limit) error.HeaderTooLarge else error.InvalidHeader;
         };
-        try validateArgsLine(window[args_start..args_nl]);
+        try validateArgsLine(buf[args_start..args_nl]);
         pos = args_nl + 1;
 
         var saw_final_line = false;
-        while (pos < window.len) {
-            const nl = std.mem.indexOfScalarPos(u8, window, pos, '\n') orelse {
-                return if (input.len > MAX_HEADER_LEN) error.HeaderTooLarge else error.InvalidHeader;
+        while (pos < buf.len) {
+            const nl = std.mem.indexOfScalarPos(u8, buf, pos, '\n') orelse {
+                return if (truncated_by_limit) error.HeaderTooLarge else error.InvalidHeader;
             };
-            const line = window[pos..nl];
+            const line = buf[pos..nl];
             try validateBase64Line(line);
             pos = nl + 1;
             if (line.len < STANZA_LINE_WRAP) {
@@ -331,19 +339,40 @@ pub fn parseHeader(input: []const u8) Error!HeaderView {
             }
         }
         if (!saw_final_line) {
-            return if (input.len > MAX_HEADER_LEN) error.HeaderTooLarge else error.InvalidHeader;
+            return if (truncated_by_limit) error.HeaderTooLarge else error.InvalidHeader;
         }
     }
 
     if (stanza_count == 0) return error.InvalidHeader;
+    return .{ .end = pos, .count = stanza_count };
+}
+
+/// Parses and structurally validates a C2SP age v1 header from the start of `input`.
+/// Does not verify the header MAC until a recipient unwraps the file key.
+pub fn parseHeader(input: []const u8) Error!HeaderView {
+    const truncated = input.len > MAX_HEADER_LEN;
+    const scan_limit = @min(input.len, MAX_HEADER_LEN);
+    const window = input[0..scan_limit];
+
+    const ver_nl = std.mem.indexOfScalar(u8, window, '\n') orelse {
+        return if (truncated) error.HeaderTooLarge else error.InvalidHeader;
+    };
+    const ver_line = window[0 .. ver_nl + 1];
+    if (!std.mem.startsWith(u8, ver_line, "age-encryption.org/")) return error.InvalidHeader;
+    if (!std.mem.eql(u8, ver_line, VERSION_LINE)) return error.UnsupportedVersion;
+
+    const stanzas_start = ver_nl + 1;
+    const scanned = try scanStanzas(window[stanzas_start..], true, truncated);
+    const pos = stanzas_start + scanned.end;
+
     if (!std.mem.startsWith(u8, window[pos..], FOOTER_PREFIX)) {
-        return if (input.len > MAX_HEADER_LEN) error.HeaderTooLarge else error.InvalidHeader;
+        return if (truncated) error.HeaderTooLarge else error.InvalidHeader;
     }
 
     const stanzas_end = pos;
     const mac_start = pos + FOOTER_PREFIX.len;
     const mac_nl = std.mem.indexOfScalarPos(u8, window, mac_start, '\n') orelse {
-        return if (input.len > MAX_HEADER_LEN) error.HeaderTooLarge else error.InvalidHeader;
+        return if (truncated) error.HeaderTooLarge else error.InvalidHeader;
     };
     const mac_b64 = window[mac_start..mac_nl];
     if (mac_b64.len != MAC_B64_LEN) return error.InvalidHeader;
@@ -356,7 +385,7 @@ pub fn parseHeader(input: []const u8) Error!HeaderView {
         .header_without_mac = input[0 .. stanzas_end + 3],
         .stanzas_raw = input[stanzas_start..stanzas_end],
         .mac = mac,
-        .stanza_count = stanza_count,
+        .stanza_count = scanned.count,
         .payload_offset = mac_nl + 1,
     };
 }
@@ -430,6 +459,7 @@ pub fn formatMlKem768X25519Stanza(
 }
 
 /// Attempts to unwrap a `mlkem768x25519` stanza with `sk_r`.
+/// Always clears `file_key_out` unless unwrapping succeeds.
 /// Returns `false` if the stanza is a different type or does not match `sk_r`.
 /// Returns `error.InvalidStanza` if a `mlkem768x25519` stanza is structurally malformed.
 pub fn unwrapMlKem768X25519Stanza(
@@ -440,6 +470,9 @@ pub fn unwrapMlKem768X25519Stanza(
     if (slicesOverlap(stanza.args_line, file_key_out.asSlice()) or slicesOverlap(stanza.body_raw, file_key_out.asSlice())) {
         return error.OverlappingBuffers;
     }
+    file_key_out.deinit();
+    errdefer file_key_out.deinit();
+
     const kind = stanza.arg(0) orelse return error.InvalidStanza;
     if (!std.mem.eql(u8, kind, MLKEM768_X25519_STANZA_TYPE)) return false;
     if (stanza.argCount() != 2) return error.InvalidStanza;
@@ -457,7 +490,6 @@ pub fn unwrapMlKem768X25519Stanza(
     };
     if (body_dec.len != WRAPPED_FILE_KEY_LEN) return error.InvalidStanza;
 
-    errdefer file_key_out.deinit();
     _ = hpke.XWing.openBase(
         &enc,
         sk_r,
@@ -532,15 +564,12 @@ pub fn formatMlKem768P256TagStanza(
 }
 
 /// Assembles a complete C2SP age v1 header from pre-formatted `stanzas_raw` and `file_key`,
-/// computing and appending the `--- <mac>\n` footer.
+/// structurally validating `stanzas_raw` before computing and appending the `--- <mac>\n` footer.
 pub fn buildHeader(
     stanzas_raw: []const u8,
     file_key: *const wipe.Secret(FILE_KEY_LEN),
     out: []u8,
 ) Error![]u8 {
-    if (stanzas_raw.len == 0 or !std.mem.startsWith(u8, stanzas_raw, STANZA_PREFIX) or stanzas_raw[stanzas_raw.len - 1] != '\n') {
-        return error.InvalidHeader;
-    }
     const footer_len = FOOTER_PREFIX.len + MAC_B64_LEN + 1;
     const needed = std.math.add(usize, VERSION_LINE.len, stanzas_raw.len) catch return error.HeaderTooLarge;
     const total = std.math.add(usize, needed, footer_len) catch return error.HeaderTooLarge;
@@ -549,6 +578,9 @@ pub fn buildHeader(
     if (slicesOverlap(out[0..total], stanzas_raw) or slicesOverlap(out[0..total], file_key.asSlice())) {
         return error.OverlappingBuffers;
     }
+
+    const scanned = try scanStanzas(stanzas_raw, false, false);
+    if (scanned.end != stanzas_raw.len) return error.InvalidHeader;
 
     var pos: usize = 0;
     @memcpy(out[pos..][0..VERSION_LINE.len], VERSION_LINE);
@@ -583,7 +615,7 @@ pub fn unwrapHeaderXWing(
     errdefer file_key_out.deinit();
     const hdr = try parseHeader(input);
     var it = hdr.stanzas();
-    while (it.next()) |stanza| {
+    while (try it.next()) |stanza| {
         if (try unwrapMlKem768X25519Stanza(stanza, sk_r, file_key_out)) {
             try verifyHeaderMac(file_key_out, hdr.header_without_mac, &hdr.mac);
             return hdr;
@@ -604,6 +636,11 @@ test "canonical unpadded base64 and 64-column wrapped stanza body" {
     try std.testing.expectError(error.InvalidBase64, decodeBase64("A", &out));
     try std.testing.expectError(error.InvalidBase64, decodeBase64("Zh", &out));
 
+    // decodeWrappedBody must wipe bytes decoded from a failing line ("Zh\n").
+    var dirty_out: [16]u8 = @splat(0xaa);
+    try std.testing.expectError(error.InvalidBase64, decodeWrappedBody("Zh\n", &dirty_out));
+    try std.testing.expectEqual(@as(u8, 0), dirty_out[0]);
+
     // Empty body encodes to a single newline.
     var body_buf: [256]u8 = undefined;
     try std.testing.expectEqualStrings("\n", try encodeWrappedBody("", &body_buf));
@@ -621,7 +658,69 @@ test "canonical unpadded base64 and 64-column wrapped stanza body" {
     try std.testing.expectError(error.InvalidStanza, decodeWrappedBody(wrapped48[0..65], &out));
 }
 
-test "multi-recipient PQ header round-trip, MAC tamper detection, and malformed stanza rejection" {
+test "computeHeaderMac matches std HKDF-SHA-256 + HMAC-SHA-256" {
+    const fk_raw: [FILE_KEY_LEN]u8 = .{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16 };
+    var fk: wipe.Secret(FILE_KEY_LEN) = .empty;
+    defer fk.deinit();
+    fk.copyFrom(&fk_raw);
+
+    const msg = "age-encryption.org/v1\n-> test\n\n---";
+    var actual: [MAC_LEN]u8 = undefined;
+    computeHeaderMac(&fk, msg, &actual);
+
+    const prk = HkdfSha256.extract("", &fk_raw);
+    var hmac_key: [32]u8 = undefined;
+    HkdfSha256.expand(&hmac_key, "header", prk);
+    var expected: [MAC_LEN]u8 = undefined;
+    HmacSha256.create(&expected, msg, &hmac_key);
+
+    try std.testing.expectEqualSlices(u8, &expected, &actual);
+}
+
+test "StanzaIterator rejects malformed/truncated input without panicking" {
+    var bad_prefix = StanzaIterator{ .buf = "not-a-stanza\n" };
+    try std.testing.expectError(error.InvalidStanza, bad_prefix.next());
+
+    var missing_args_nl = StanzaIterator{ .buf = "-> test" };
+    try std.testing.expectError(error.InvalidStanza, missing_args_nl.next());
+
+    var missing_body_nl = StanzaIterator{ .buf = "-> test\nAAAA" };
+    try std.testing.expectError(error.InvalidStanza, missing_body_nl.next());
+
+    // 64-char body line with no terminating short line must fail.
+    const full64 = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+    var missing_short_line = StanzaIterator{ .buf = "-> test\n" ++ full64 ++ "\n" };
+    try std.testing.expectError(error.InvalidStanza, missing_short_line.next());
+}
+
+test "buildHeader validates stanza list and parseHeader accepts >16 unknown stanza args" {
+    const fk_raw: [FILE_KEY_LEN]u8 = @splat(0x5a);
+    var fk: wipe.Secret(FILE_KEY_LEN) = .empty;
+    defer fk.deinit();
+    fk.copyFrom(&fk_raw);
+
+    var out: [4096]u8 = undefined;
+    // Non-canonical base64 body rejected by buildHeader.
+    try std.testing.expectError(error.InvalidBase64, buildHeader("-> test\nZh\n", &fk, &out));
+    // Embedded footer line rejected by buildHeader.
+    try std.testing.expectError(error.InvalidHeader, buildHeader("-> test\n\n--- fake\n", &fk, &out));
+    // Missing stanza body rejected by buildHeader.
+    try std.testing.expectError(error.InvalidHeader, buildHeader("-> test\n", &fk, &out));
+
+    // Unknown stanza with 20 arguments is valid per C2SP age.
+    const many_args =
+        "-> custom a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 a11 a12 a13 a14 a15 a16 a17 a18 a19\n\n";
+    const built = try buildHeader(many_args, &fk, &out);
+    const parsed = try parseHeader(built);
+    try std.testing.expectEqual(@as(usize, 1), parsed.stanza_count);
+    var it = parsed.stanzas();
+    const first = (try it.next()) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(usize, 20), first.argCount());
+    try std.testing.expectEqualStrings("a19", first.arg(19).?);
+    try std.testing.expect((try it.next()) == null);
+}
+
+test "multi-recipient PQ header round-trip, MAC tamper detection, and stale key wiping" {
     const seed_xwing_raw: [32]u8 = @splat(0x11);
     var sk_xwing: wipe.Secret(32) = .empty;
     defer sk_xwing.deinit();
@@ -667,7 +766,18 @@ test "multi-recipient PQ header round-trip, MAC tamper detection, and malformed 
     try std.testing.expectEqual(hdr_bytes.len, view.payload_offset);
     try std.testing.expect(fk.eql(&recovered));
 
+    // unwrapMlKem768X25519Stanza must wipe stale key bytes on type mismatch and malformed stanza.
+    const other_stanza = StanzaView{ .args_line = "custom arg1", .body_raw = "\n" };
+    try std.testing.expect(!try unwrapMlKem768X25519Stanza(other_stanza, &sk_xwing, &recovered));
+    try std.testing.expect(wipe.isAllZero(recovered.asSlice()));
+
+    recovered.copyFrom(&fk_raw);
+    const malformed_stanza = StanzaView{ .args_line = "mlkem768x25519 AAAA extra", .body_raw = "\n" };
+    try std.testing.expectError(error.InvalidStanza, unwrapMlKem768X25519Stanza(malformed_stanza, &sk_xwing, &recovered));
+    try std.testing.expect(wipe.isAllZero(recovered.asSlice()));
+
     // Wrong X-Wing identity must fail NoMatchingIdentity and leave recovered zeroed.
+    recovered.copyFrom(&fk_raw);
     const wrong_raw: [32]u8 = @splat(0x99);
     var sk_wrong: wipe.Secret(32) = .empty;
     defer sk_wrong.deinit();
