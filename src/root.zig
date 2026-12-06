@@ -1,19 +1,18 @@
-const std = @import("std");
-
-pub const bech32 = @import("bech32.zig");
 pub const wipe = @import("wipe.zig");
+pub const bech32 = @import("bech32.zig");
+pub const hpke = @import("hpke.zig");
 
 pub const version = "0.1.0-dev";
 
+/// Returns the semantic version string of the Caisson kernel.
 pub fn versionSlice() []const u8 {
     return version;
 }
 
-test "version string is non-empty" {
-    try std.testing.expect(versionSlice().len > 0);
-}
-
-test {
-    _ = bech32;
+test "caisson root compiles and exposes version" {
+    const std = @import("std");
+    try std.testing.expectEqualStrings("0.1.0-dev", versionSlice());
     _ = wipe;
+    _ = bech32;
+    _ = hpke;
 }

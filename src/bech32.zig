@@ -12,7 +12,7 @@ pub const AGE_PQ_IDENTITY_HRP = "AGE-SECRET-KEY-PQ-";
 pub const AGE_PQ_IDENTITY_HRP_LOWER = "age-secret-key-pq-";
 
 pub const PQ_RECIPIENT_KEY_LEN: usize = 1216;
-pub const TAGPQ_RECIPIENT_KEY_LEN: usize = 1217;
+pub const TAGPQ_RECIPIENT_KEY_LEN: usize = 1249;
 pub const PQ_IDENTITY_SEED_LEN: usize = 32;
 
 pub const Error = error{
@@ -345,13 +345,13 @@ test "PQ recipient, tagpq recipient, and PQ identity round-trips" {
     try decodePqRecipient(pq_str, &pq_decoded);
     try std.testing.expectEqualSlices(u8, &pq_key, &pq_decoded);
 
-    // 2. age1tagpq1... (1217 bytes)
+    // 2. age1tagpq1... (1249 bytes)
     var tagpq_key: [TAGPQ_RECIPIENT_KEY_LEN]u8 = undefined;
     for (&tagpq_key, 0..) |*b, i| b.* = @truncate(i *% 53 +% 7);
 
     const tagpq_str = try encodeTagPqRecipient(&tagpq_key, &enc_buf);
     try std.testing.expect(std.mem.startsWith(u8, tagpq_str, "age1tagpq1"));
-    try std.testing.expectEqual(@as(usize, 1964), tagpq_str.len);
+    try std.testing.expectEqual(@as(usize, 2015), tagpq_str.len);
 
     var tagpq_decoded: [TAGPQ_RECIPIENT_KEY_LEN]u8 = undefined;
     try decodeTagPqRecipient(tagpq_str, &tagpq_decoded);
@@ -386,6 +386,10 @@ test "decode rejects mixed case, bad checksum, bad padding, wrong case, and wipe
     try std.testing.expectError(error.MissingSeparator, decode("abcdef", &hrp_buf, &data_buf));
     try std.testing.expectError(error.EmptyHrp, decode("12uel5l", &hrp_buf, &data_buf));
     try std.testing.expectError(error.InvalidLength, decode("a12uel", &hrp_buf, &data_buf));
+    try std.testing.expectError(error.InvalidPadding, decode("a1q3g6mn3", &hrp_buf, &data_buf));
+    try std.testing.expectError(error.InvalidPadding, decode("a1qpamnt9j", &hrp_buf, &data_buf));
+    const single_zero = try decode("a1qqqd87cq", &hrp_buf, &data_buf);
+    try std.testing.expectEqualSlices(u8, &[_]u8{0}, single_zero.data);
 
     // Corrupted PQ identity must fail checksum AND leave Secret and hrp_out zeroed.
     const raw: [PQ_IDENTITY_SEED_LEN]u8 = @splat(0x7c);
@@ -438,7 +442,7 @@ test "encodedLen validates bounds without overflow and codec rejects overlapping
     try std.testing.expectError(error.InputTooLong, encodedLen(1, MAX_DATA_LEN + 1));
     try std.testing.expectError(error.InputTooLong, encodedLen(1, std.math.maxInt(usize) / 8 + 1));
     try std.testing.expectEqual(@as(usize, 1959), try encodedLen(AGE_PQ_RECIPIENT_HRP.len, PQ_RECIPIENT_KEY_LEN));
-    try std.testing.expectEqual(@as(usize, 1964), try encodedLen(AGE_TAGPQ_RECIPIENT_HRP.len, TAGPQ_RECIPIENT_KEY_LEN));
+    try std.testing.expectEqual(@as(usize, 2015), try encodedLen(AGE_TAGPQ_RECIPIENT_HRP.len, TAGPQ_RECIPIENT_KEY_LEN));
     try std.testing.expectEqual(@as(usize, 77), try encodedLen(AGE_PQ_IDENTITY_HRP.len, PQ_IDENTITY_SEED_LEN));
 
     // Overlapping encode buffers (hrp or data aliasing out) must be rejected.
