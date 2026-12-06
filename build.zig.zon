@@ -15,6 +15,7 @@
         "build.zig.zon",
         "src",
         "cmd",
+        "tests",
         "LICENSE",
         "README.md",
     },

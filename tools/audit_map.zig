@@ -27,6 +27,7 @@ pub fn main(init: std.process.Init) !void {
 
     try collectDir(gpa, io, "src", "zig build test-core", &entries);
     try collectDir(gpa, io, "cmd", "zig build test-cli", &entries);
+    try collectDir(gpa, io, "tests", "zig build test-vectors", &entries);
     try collectDir(gpa, io, "tools", "zig build audit", &entries);
     try collectDir(gpa, io, "examples", "zig build consumer-smoke", &entries);
 
@@ -90,6 +91,8 @@ fn collectDir(
         const counts = countLines(content);
         const mapped = if (std.mem.eql(u8, full_path, "src/freestanding_check.zig"))
             "zig build audit (freestanding)"
+        else if (std.mem.eql(u8, full_path, "tests/oracle_age.zig"))
+            "zig build oracle -Doracle=true"
         else
             target;
 

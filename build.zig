@@ -96,6 +96,9 @@ pub fn build(b: *std.Build) void {
             const run_oracle_tests = b.addRunArtifact(oracle_tests);
             oracle_step.dependOn(&run_oracle_tests.step);
         }
+    } else {
+        const fail_oracle = b.addFail("oracle step requires -Doracle=true (fetches lazy sinebar dependency and requires stock `age` v1.3+ on PATH)");
+        oracle_step.dependOn(&fail_oracle.step);
     }
 
     // Host tools: audit-boundaries and audit-map
