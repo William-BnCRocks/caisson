@@ -17,7 +17,7 @@ const forbidden_builtins = [_][]const u8{
     "@extern",
 };
 
-const forbidden_allocators = [_][]const u8{
+const forbidden_std_heap_allocators = [_][]const u8{
     "page_allocator",
     "c_allocator",
 };
@@ -89,6 +89,14 @@ fn scanDir(
     return violations;
 }
 
+const StdPathState = enum {
+    none,
+    std_ident,
+    std_dot,
+    std_heap,
+    std_heap_dot,
+};
+
 /// Zero-inference token ratchet backed by `std.zig.Tokenizer`.
 fn checkSource(
     path: []const u8,
@@ -100,9 +108,8 @@ fn checkSource(
     var tokenizer: std.zig.Tokenizer = .init(src_z);
     const skip_self_markers = std.mem.eql(u8, path, "tools/audit_boundaries.zig");
 
-    var prev_tag: std.zig.Token.Tag = .eof;
-    var prev_ident_is_std = false;
-    var prev_end: usize = 0;
+    var state: StdPathState = .none;
+    var prev_end: usize = if (std.mem.startsWith(u8, src_z, "\xef\xbb\xbf")) 3 else 0;
 
     while (true) {
         const tok = tokenizer.next();
@@ -112,29 +119,48 @@ fn checkSource(
         }
         if (tok.tag == .eof) break;
 
+        if (tok.tag == .invalid) {
+            try stderr.print("{s}:{d}: invalid Zig token\n", .{ path, lineAt(src_z, tok.loc.start) });
+            violations += 1;
+            prev_end = tok.loc.end;
+            state = .none;
+            continue;
+        }
+
         if (!skip_self_markers and (tok.tag == .doc_comment or tok.tag == .container_doc_comment)) {
             violations += try checkCommentTrivia(path, src_z, tok.loc.start, tok.loc.end, stderr);
         }
 
+        const slice = src_z[tok.loc.start..tok.loc.end];
         if (enforce_kernel_purity) {
-            const slice = src_z[tok.loc.start..tok.loc.end];
             if (tok.tag == .builtin and containsSlice(&forbidden_builtins, slice)) {
                 try stderr.print("{s}:{d}: forbidden builtin '{s}' in pure kernel\n", .{ path, lineAt(src_z, tok.loc.start), slice });
                 violations += 1;
-            } else if (tok.tag == .identifier and prev_tag == .period) {
-                if ((prev_ident_is_std and containsSlice(&forbidden_std_namespaces, slice)) or
-                    containsSlice(&forbidden_allocators, slice))
-                {
-                    try stderr.print("{s}:{d}: forbidden OS/allocator symbol '.{s}' in pure kernel\n", .{ path, lineAt(src_z, tok.loc.start), slice });
+            } else if (tok.tag == .identifier) {
+                if (state == .std_dot and containsSlice(&forbidden_std_namespaces, slice)) {
+                    try stderr.print("{s}:{d}: forbidden OS namespace 'std.{s}' in pure kernel\n", .{ path, lineAt(src_z, tok.loc.start), slice });
+                    violations += 1;
+                } else if (state == .std_heap_dot and containsSlice(&forbidden_std_heap_allocators, slice)) {
+                    try stderr.print("{s}:{d}: forbidden allocator 'std.heap.{s}' in pure kernel\n", .{ path, lineAt(src_z, tok.loc.start), slice });
                     violations += 1;
                 }
             }
         }
 
-        if (tok.tag != .period) {
-            prev_ident_is_std = tok.tag == .identifier and std.mem.eql(u8, src_z[tok.loc.start..tok.loc.end], "std");
-        }
-        prev_tag = tok.tag;
+        state = switch (tok.tag) {
+            .identifier => if (std.mem.eql(u8, slice, "std"))
+                .std_ident
+            else if (state == .std_dot and std.mem.eql(u8, slice, "heap"))
+                .std_heap
+            else
+                .none,
+            .period => switch (state) {
+                .std_ident => .std_dot,
+                .std_heap => .std_heap_dot,
+                else => .none,
+            },
+            else => .none,
+        };
         prev_end = tok.loc.end;
     }
 
@@ -154,7 +180,7 @@ fn checkCommentTrivia(
     while (lines.next()) |raw_line| {
         const trimmed = std.mem.trimStart(u8, raw_line, " \t\r");
         if (std.mem.startsWith(u8, trimmed, "//")) {
-            const comment = std.mem.trimStart(u8, trimmed[2..], " \t/");
+            const comment = std.mem.trimStart(u8, trimmed[2..], " \t/!");
             for (workaround_markers) |marker| {
                 if (startsWithIgnoreCase(comment, marker)) {
                     try stderr.print("{s}:{d}: blocked workaround comment marker '{s}'\n", .{ path, lineAt(src_z, offset), marker });
@@ -186,7 +212,7 @@ fn startsWithIgnoreCase(haystack: []const u8, needle: []const u8) bool {
     return true;
 }
 
-test "checkSource rejects forbidden kernel tokens and ignores string literals" {
+test "checkSource rejects forbidden std kernel tokens and allows unrelated field names" {
     var out_buf: [512]u8 = undefined;
     var w: Io.Writer = .fixed(&out_buf);
 
@@ -199,14 +225,26 @@ test "checkSource rejects forbidden kernel tokens and ignores string literals" {
     try std.testing.expectEqual(@as(usize, 1), try checkSource("src/bad.zig", "const a = std.heap.page_allocator;\n", true, &w));
 
     w = .fixed(&out_buf);
+    try std.testing.expectEqual(@as(usize, 0), try checkSource("src/good.zig", "const cfg = .{ .page_allocator = false, .c_allocator = false };\n", true, &w));
+
+    w = .fixed(&out_buf);
     try std.testing.expectEqual(@as(usize, 0), try checkSource("src/good.zig", "const msg = \"never call std.fs in the kernel\";\n", true, &w));
 }
 
-test "checkSource rejects workaround comments and ignores string URLs" {
+test "checkSource rejects workaround comments across line, container-doc, BOM, and invalid tokens" {
     var out_buf: [512]u8 = undefined;
     var w: Io.Writer = .fixed(&out_buf);
 
     try std.testing.expectEqual(@as(usize, 1), try checkSource("src/bad.zig", "const x = 1; // workaround: fix later\n", true, &w));
+
+    w = .fixed(&out_buf);
+    try std.testing.expectEqual(@as(usize, 1), try checkSource("src/bad.zig", "//! workaround: remove later\n", true, &w));
+
+    w = .fixed(&out_buf);
+    try std.testing.expectEqual(@as(usize, 1), try checkSource("src/bad.zig", "\xef\xbb\xbf// hack: line 1 with BOM\npub const x = 1;\n", true, &w));
+
+    w = .fixed(&out_buf);
+    try std.testing.expectEqual(@as(usize, 1), try checkSource("src/bad.zig", "const x = @;\n", true, &w));
 
     w = .fixed(&out_buf);
     try std.testing.expectEqual(@as(usize, 0), try checkSource("src/good.zig", "const u = \"https://hack.example.com\";\n", true, &w));
