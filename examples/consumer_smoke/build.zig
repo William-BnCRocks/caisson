@@ -1,0 +1,27 @@
+const std = @import("std");
+
+pub fn build(b: *std.Build) void {
+    const target = b.standardTargetOptions(.{});
+    const optimize = b.standardOptimizeOption(.{});
+
+    const caisson_dep = b.dependency("caisson", .{
+        .target = target,
+        .optimize = optimize,
+    });
+
+    const exe = b.addExecutable(.{
+        .name = "consumer_smoke",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/main.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "caisson", .module = caisson_dep.module("caisson") },
+            },
+        }),
+    });
+
+    const run_cmd = b.addRunArtifact(exe);
+    const run_step = b.step("run", "Run consumer smoke test");
+    run_step.dependOn(&run_cmd.step);
+}

@@ -1,0 +1,15 @@
+.{
+    .name = .caisson,
+    .version = "0.1.0-dev",
+    .fingerprint = 0x17eaa289edde5bf1,
+    .minimum_zig_version = "0.17.1",
+    .dependencies = .{},
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "src",
+        "cmd",
+        "LICENSE",
+        "README.md",
+    },
+}
