@@ -121,6 +121,12 @@ fn valueNeedsQuoting(value: []const u8) bool {
 /// Wipes partial output on error.
 pub fn formatManifest(entries: []const Entry, out: []u8) Error![]u8 {
     if (entries.len > MAX_ENTRIES) return error.TooManyEntries;
+    if (slicesOverlap(out, std.mem.sliceAsBytes(entries))) return error.OverlappingBuffers;
+    for (entries) |entry| {
+        if (slicesOverlap(out, entry.key) or slicesOverlap(out, entry.value)) {
+            return error.OverlappingBuffers;
+        }
+    }
 
     var pos: usize = 0;
     errdefer wipe.slice(out[0..pos]);
@@ -128,9 +134,6 @@ pub fn formatManifest(entries: []const Entry, out: []u8) Error![]u8 {
     for (entries, 0..) |entry, i| {
         if (!isValidEnvKey(entry.key)) return error.InvalidKey;
         if (entry.value.len > MAX_VALUE_LEN) return error.InvalidValue;
-        if (slicesOverlap(out, entry.key) or slicesOverlap(out, entry.value)) {
-            return error.OverlappingBuffers;
-        }
         for (entries[0..i]) |prev| {
             if (std.mem.eql(u8, prev.key, entry.key)) return error.DuplicateKey;
         }
@@ -193,18 +196,26 @@ pub fn formatManifest(entries: []const Entry, out: []u8) Error![]u8 {
 /// Parses a `KEY=VALUE` secret manifest into `entries_out` and copies all decoded keys
 /// and secret values into `storage_buf` so `input` may be wiped immediately after parsing
 /// and callers can wipe all decoded secrets with a single `wipe.slice(storage_buf)`.
-/// Wipes `storage_buf` on any parse error.
+/// Wipes `storage_buf` on any non-overlap parse error.
 pub fn parseManifest(
     input: []const u8,
     entries_out: []Entry,
     storage_buf: []u8,
 ) Error![]Entry {
+    const entries_bytes = std.mem.sliceAsBytes(entries_out);
+    if (slicesOverlap(storage_buf, input) or
+        slicesOverlap(entries_bytes, storage_buf) or
+        slicesOverlap(entries_bytes, input))
+    {
+        return error.OverlappingBuffers;
+    }
+
+    errdefer wipe.slice(storage_buf);
+
     if (input.len > MAX_MANIFEST_LEN) return error.ManifestTooLarge;
-    if (slicesOverlap(storage_buf, input)) return error.OverlappingBuffers;
 
     var count: usize = 0;
     var buf_pos: usize = 0;
-    errdefer wipe.slice(storage_buf[0..buf_pos]);
 
     var pos: usize = 0;
     while (pos < input.len) {
@@ -309,7 +320,9 @@ pub fn sealDeterministic(
     if (recipients.len > MAX_RECIPIENTS) return error.TooManyRecipients;
     if (encaps_seeds.len != recipients.len) return error.SeedCountMismatch;
 
-    if (slicesOverlap(out, plaintext) or
+    if (slicesOverlap(out, std.mem.sliceAsBytes(recipients)) or
+        slicesOverlap(out, std.mem.sliceAsBytes(encaps_seeds)) or
+        slicesOverlap(out, plaintext) or
         slicesOverlap(out, payload_nonce) or
         slicesOverlap(out, file_key.asSlice()))
     {
@@ -378,7 +391,7 @@ pub fn sealDeterministic(
 }
 
 /// Unseals a C2SP age v1.3 blob using an X-Wing identity `sk_r` into `out`.
-/// Verifies header MAC before decrypting the STREAM payload, and wipes `out` on any failure.
+/// Verifies header MAC before decrypting the STREAM payload, and wipes `out` on any non-overlap failure.
 pub fn unsealXWing(
     age_blob: []const u8,
     sk_r: *const wipe.Secret(hpke.XWing.SECRET_KEY_LEN),
@@ -387,6 +400,8 @@ pub fn unsealXWing(
     if (slicesOverlap(out, age_blob) or slicesOverlap(out, sk_r.asSlice())) {
         return error.OverlappingBuffers;
     }
+    errdefer wipe.slice(out);
+
     var file_key: wipe.Secret(stanza.FILE_KEY_LEN) = .empty;
     defer file_key.deinit();
 
@@ -395,7 +410,8 @@ pub fn unsealXWing(
 }
 
 /// Unseals an encrypted secret manifest blob using `sk_r` and parses all entries into
-/// `entries_out` and `storage_buf`. Always wipes `plaintext_scratch` before returning.
+/// `entries_out` and `storage_buf`. Always wipes `plaintext_scratch` before returning
+/// (after rejecting overlapping buffers) and wipes `storage_buf` on non-overlap failure.
 pub fn unsealManifestXWing(
     age_blob: []const u8,
     sk_r: *const wipe.Secret(hpke.XWing.SECRET_KEY_LEN),
@@ -403,8 +419,21 @@ pub fn unsealManifestXWing(
     entries_out: []Entry,
     storage_buf: []u8,
 ) Error![]Entry {
-    if (slicesOverlap(plaintext_scratch, storage_buf)) return error.OverlappingBuffers;
+    const entries_bytes = std.mem.sliceAsBytes(entries_out);
+    if (slicesOverlap(plaintext_scratch, age_blob) or
+        slicesOverlap(plaintext_scratch, sk_r.asSlice()) or
+        slicesOverlap(plaintext_scratch, storage_buf) or
+        slicesOverlap(plaintext_scratch, entries_bytes) or
+        slicesOverlap(storage_buf, age_blob) or
+        slicesOverlap(storage_buf, sk_r.asSlice()) or
+        slicesOverlap(storage_buf, entries_bytes) or
+        slicesOverlap(entries_bytes, age_blob) or
+        slicesOverlap(entries_bytes, sk_r.asSlice()))
+    {
+        return error.OverlappingBuffers;
+    }
     defer wipe.slice(plaintext_scratch);
+    errdefer wipe.slice(storage_buf);
 
     const plaintext = try unsealXWing(age_blob, sk_r, plaintext_scratch);
     return parseManifest(plaintext, entries_out, storage_buf);
@@ -441,10 +470,29 @@ test "manifest format and parse round-trip with quoting, comments, and error wip
     try std.testing.expectEqualStrings("BAZ", parsed2[1].key);
     try std.testing.expectEqualStrings("a\nb", parsed2[1].value);
 
-    // Duplicate key must fail DuplicateKey and wipe previously decoded secrets in storage_buf.
+    // Duplicate key and early first-line errors must wipe all of storage_buf.
     const dup_input = "SECRET_A=topsecret\nSECRET_A=other\n";
     try std.testing.expectError(error.DuplicateKey, parseManifest(dup_input, &parsed_entries, &storage_buf));
-    try std.testing.expect(wipe.isAllZero(storage_buf[0..17]));
+    try std.testing.expect(wipe.isAllZero(&storage_buf));
+
+    @memset(&storage_buf, 0xdd);
+    try std.testing.expectError(error.InvalidManifest, parseManifest("BROKEN_LINE\n", &parsed_entries, &storage_buf));
+    try std.testing.expect(wipe.isAllZero(&storage_buf));
+
+    // Overlapping entries_out and storage_buf must be rejected cleanly.
+    try std.testing.expectError(
+        error.OverlappingBuffers,
+        parseManifest("A=1\n", &parsed_entries, std.mem.sliceAsBytes(&parsed_entries)),
+    );
+
+    // formatManifest must reject later-entry overlap without mutating out.
+    var overlap_out: [64]u8 = @splat('Z');
+    const overlap_entries = [_]Entry{
+        .{ .key = "A", .value = "x" },
+        .{ .key = "B", .value = overlap_out[0..4] },
+    };
+    try std.testing.expectError(error.OverlappingBuffers, formatManifest(&overlap_entries, &overlap_out));
+    try std.testing.expectEqualStrings("ZZZZ", overlap_out[0..4]);
 
     // Invalid key and NUL byte in value must be rejected.
     const bad_key = [_]Entry{.{ .key = "1BAD", .value = "ok" }};
@@ -453,7 +501,7 @@ test "manifest format and parse round-trip with quoting, comments, and error wip
     try std.testing.expectError(error.InvalidValue, formatManifest(&nul_val, &manifest_buf));
 }
 
-test "multi-recipient PQ age seal/unseal manifest end-to-end" {
+test "multi-recipient PQ age seal/unseal manifest end-to-end and overlap/wipe guards" {
     const seed_xwing_raw: [32]u8 = @splat(0x13);
     var sk_xwing: wipe.Secret(32) = .empty;
     defer sk_xwing.deinit();
@@ -474,7 +522,7 @@ test "multi-recipient PQ age seal/unseal manifest end-to-end" {
     var rec2_str_buf: [bech32.MAX_ENCODED_LEN]u8 = undefined;
     const rec2_str = try bech32.encodePqRecipient(&pk_xwing, &rec2_str_buf);
 
-    const recipients = [_]Recipient{
+    var recipients = [_]Recipient{
         try Recipient.parse(rec1_str),
         try Recipient.parse(rec2_str),
     };
@@ -501,6 +549,12 @@ test "multi-recipient PQ age seal/unseal manifest end-to-end" {
     seeds[0].copyFrom(&s0_raw);
     seeds[1].copyFrom(&s1_raw);
 
+    // sealDeterministic must reject overlapping recipients without mutating them.
+    try std.testing.expectError(
+        error.OverlappingBuffers,
+        sealDeterministic(&recipients, &fk, &nonce, &seeds, manifest, std.mem.sliceAsBytes(&recipients)),
+    );
+
     var age_buf: [8192]u8 = undefined;
     const sealed = try sealDeterministic(&recipients, &fk, &nonce, &seeds, manifest, &age_buf);
 
@@ -521,11 +575,25 @@ test "multi-recipient PQ age seal/unseal manifest end-to-end" {
     try std.testing.expectEqualStrings("TLS_CERT", unsealed[1].key);
     try std.testing.expectEqualStrings("-----BEGIN-----\nABC\n-----END-----", unsealed[1].value);
 
-    // Tampering a payload byte must fail AuthenticationFailed and wipe pt_scratch.
+    // unsealManifestXWing must reject sk_r-aliased scratch WITHOUT wiping sk_r.
+    try std.testing.expectError(
+        error.OverlappingBuffers,
+        unsealManifestXWing(sealed, &sk_xwing, sk_xwing.asMutSlice(), &out_entries, &storage_buf),
+    );
+    try std.testing.expectEqualSlices(u8, &seed_xwing_raw, sk_xwing.asSlice());
+
+    // Early invalid-header error in unsealXWing must wipe stale plaintext in out.
+    var stale_out: [64]u8 = @splat(0xee);
+    try std.testing.expectError(error.InvalidHeader, unsealXWing("not-an-age-file\n", &sk_xwing, &stale_out));
+    try std.testing.expect(wipe.isAllZero(&stale_out));
+
+    // Tampering a payload byte must fail AuthenticationFailed and wipe pt_scratch and storage_buf.
+    @memset(&storage_buf, 0xaa);
     age_buf[sealed.len - 1] ^= 0x80;
     try std.testing.expectError(
         error.AuthenticationFailed,
         unsealManifestXWing(sealed, &sk_xwing, &pt_scratch, &out_entries, &storage_buf),
     );
     try std.testing.expect(wipe.isAllZero(&pt_scratch));
+    try std.testing.expect(wipe.isAllZero(&storage_buf));
 }
