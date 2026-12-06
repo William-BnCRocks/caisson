@@ -18,6 +18,7 @@ pub const PQ_IDENTITY_SEED_LEN: usize = 32;
 pub const Error = error{
     InputTooLong,
     OutputTooSmall,
+    OverlappingBuffers,
     EmptyHrp,
     HrpTooLong,
     InvalidHrpChar,
@@ -58,6 +59,14 @@ const generator = [5]u32{
     0x2a1462b3,
 };
 
+fn slicesOverlap(a: []const u8, b: []const u8) bool {
+    if (a.len == 0 or b.len == 0) return false;
+    const a_start = @intFromPtr(a.ptr);
+    const b_start = @intFromPtr(b.ptr);
+    return (a_start >= b_start and a_start - b_start < b.len) or
+        (b_start >= a_start and b_start - a_start < a.len);
+}
+
 fn polymodStep(chk: u32, v: u5) u32 {
     const top = chk >> 25;
     var next = ((chk & 0x01ff_ffff) << 5) ^ @as(u32, v);
@@ -84,18 +93,21 @@ fn hrpExpandPolymod(hrp: []const u8) u32 {
 }
 
 /// Returns the exact Bech32 encoded byte length for `hrp_len` and `data_len`.
-pub fn encodedLen(hrp_len: usize, data_len: usize) usize {
+pub fn encodedLen(hrp_len: usize, data_len: usize) Error!usize {
+    if (hrp_len == 0) return error.EmptyHrp;
+    if (hrp_len > MAX_HRP_LEN) return error.HrpTooLong;
+    if (data_len > MAX_DATA_LEN) return error.InputTooLong;
     const data_chars = (data_len * 8 + 4) / 5;
-    return hrp_len + 1 + data_chars + CHECKSUM_LEN;
+    const total = hrp_len + 1 + data_chars + CHECKSUM_LEN;
+    if (total > MAX_ENCODED_LEN) return error.InputTooLong;
+    return total;
 }
 
 /// Encodes `hrp` and raw 8-bit `data` into `out` using BIP-173 Bech32 (constant 1)
 /// without the 90-character Bitcoin cap so post-quantum keys fit directly.
 /// Case of `out` matches `hrp` (all-lowercase or all-uppercase; mixed-case is rejected).
 pub fn encode(hrp: []const u8, data: []const u8, out: []u8) Error![]u8 {
-    if (hrp.len == 0) return error.EmptyHrp;
-    if (hrp.len > MAX_HRP_LEN) return error.HrpTooLong;
-    if (data.len > MAX_DATA_LEN) return error.InputTooLong;
+    const total_len = try encodedLen(hrp.len, data.len);
 
     var has_lower = false;
     var has_upper = false;
@@ -106,18 +118,21 @@ pub fn encode(hrp: []const u8, data: []const u8, out: []u8) Error![]u8 {
     }
     if (has_lower and has_upper) return error.MixedCase;
 
-    const total_len = encodedLen(hrp.len, data.len);
-    if (total_len > MAX_ENCODED_LEN) return error.InputTooLong;
     if (out.len < total_len) return error.OutputTooSmall;
+    if (slicesOverlap(out[0..total_len], hrp) or slicesOverlap(out[0..total_len], data)) {
+        return error.OverlappingBuffers;
+    }
 
     const uppercase = has_upper;
     @memcpy(out[0..hrp.len], hrp);
     out[hrp.len] = '1';
 
     var chk = hrpExpandPolymod(hrp);
+    defer wipe.value(u32, &chk);
     var pos: usize = hrp.len + 1;
 
     var acc: u16 = 0;
+    defer wipe.value(u16, &acc);
     var bits: u4 = 0;
     for (data) |b| {
         acc = (acc << 8) | b;
@@ -140,10 +155,12 @@ pub fn encode(hrp: []const u8, data: []const u8, out: []u8) Error![]u8 {
     }
 
     var cs_chk = chk;
+    defer wipe.value(u32, &cs_chk);
     for (0..CHECKSUM_LEN) |_| {
         cs_chk = polymodStep(cs_chk, 0);
     }
-    const polymod = cs_chk ^ 1;
+    var polymod = cs_chk ^ 1;
+    defer wipe.value(u32, &polymod);
     for (0..CHECKSUM_LEN) |i| {
         const shift: u5 = @intCast(5 * (5 - i));
         const v: u5 = @intCast((polymod >> shift) & 0x1f);
@@ -157,8 +174,9 @@ pub fn encode(hrp: []const u8, data: []const u8, out: []u8) Error![]u8 {
 }
 
 /// Decodes a BIP-173 Bech32 string into caller-owned `hrp_out` (normalized to
-/// lowercase) and `data_out` (8-bit bytes). Wipes any partial `data_out` bytes
-/// on error so corrupted secret keys never leave fragments in caller memory.
+/// lowercase) and `data_out` (8-bit bytes). Wipes any partial `hrp_out` and
+/// `data_out` bytes on error so corrupted secret keys never leave fragments
+/// in caller memory.
 pub fn decode(input: []const u8, hrp_out: []u8, data_out: []u8) Error!Decoded {
     if (input.len > MAX_ENCODED_LEN) return error.InputTooLong;
 
@@ -186,15 +204,25 @@ pub fn decode(input: []const u8, hrp_out: []u8, data_out: []u8) Error!Decoded {
     if (expected_bytes > MAX_DATA_LEN) return error.InputTooLong;
     if (hrp_out.len < sep or data_out.len < expected_bytes) return error.OutputTooSmall;
 
+    if (slicesOverlap(input, hrp_out[0..sep]) or
+        slicesOverlap(input, data_out[0..expected_bytes]) or
+        slicesOverlap(hrp_out[0..sep], data_out[0..expected_bytes]))
+    {
+        return error.OverlappingBuffers;
+    }
+
     for (input[0..sep], 0..) |c, i| {
         hrp_out[i] = std.ascii.toLower(c);
     }
+    errdefer wipe.slice(hrp_out[0..sep]);
 
     var chk = hrpExpandPolymod(hrp_out[0..sep]);
+    defer wipe.value(u32, &chk);
     var written: usize = 0;
     errdefer wipe.slice(data_out[0..written]);
 
     var acc: u16 = 0;
+    defer wipe.value(u16, &acc);
     var bits: u4 = 0;
 
     for (data_part, 0..) |c, idx| {
@@ -235,7 +263,10 @@ pub fn encodePqRecipient(key: *const [PQ_RECIPIENT_KEY_LEN]u8, out: []u8) Error!
 }
 
 pub fn decodePqRecipient(input: []const u8, out: *[PQ_RECIPIENT_KEY_LEN]u8) Error!void {
+    if (slicesOverlap(input, out)) return error.OverlappingBuffers;
+    errdefer wipe.array(PQ_RECIPIENT_KEY_LEN, out);
     var hrp_buf: [MAX_HRP_LEN]u8 = undefined;
+    defer wipe.array(MAX_HRP_LEN, &hrp_buf);
     const dec = decode(input, &hrp_buf, out) catch |err| return switch (err) {
         error.OutputTooSmall => error.InvalidLength,
         else => err,
@@ -250,7 +281,10 @@ pub fn encodeTagPqRecipient(key: *const [TAGPQ_RECIPIENT_KEY_LEN]u8, out: []u8) 
 }
 
 pub fn decodeTagPqRecipient(input: []const u8, out: *[TAGPQ_RECIPIENT_KEY_LEN]u8) Error!void {
+    if (slicesOverlap(input, out)) return error.OverlappingBuffers;
+    errdefer wipe.array(TAGPQ_RECIPIENT_KEY_LEN, out);
     var hrp_buf: [MAX_HRP_LEN]u8 = undefined;
+    defer wipe.array(MAX_HRP_LEN, &hrp_buf);
     const dec = decode(input, &hrp_buf, out) catch |err| return switch (err) {
         error.OutputTooSmall => error.InvalidLength,
         else => err,
@@ -265,8 +299,10 @@ pub fn encodePqIdentity(seed: *const wipe.Secret(PQ_IDENTITY_SEED_LEN), out: []u
 }
 
 pub fn decodePqIdentity(input: []const u8, out: *wipe.Secret(PQ_IDENTITY_SEED_LEN)) Error!void {
+    if (slicesOverlap(input, out.asSlice())) return error.OverlappingBuffers;
     errdefer out.deinit();
     var hrp_buf: [MAX_HRP_LEN]u8 = undefined;
+    defer wipe.array(MAX_HRP_LEN, &hrp_buf);
     const dec = decode(input, &hrp_buf, out.asMutSlice()) catch |err| return switch (err) {
         error.OutputTooSmall => error.InvalidLength,
         else => err,
@@ -351,7 +387,7 @@ test "decode rejects mixed case, bad checksum, bad padding, wrong case, and wipe
     try std.testing.expectError(error.EmptyHrp, decode("12uel5l", &hrp_buf, &data_buf));
     try std.testing.expectError(error.InvalidLength, decode("a12uel", &hrp_buf, &data_buf));
 
-    // Corrupted PQ identity must fail checksum AND leave Secret zeroed.
+    // Corrupted PQ identity must fail checksum AND leave Secret and hrp_out zeroed.
     const raw: [PQ_IDENTITY_SEED_LEN]u8 = @splat(0x7c);
     var seed: wipe.Secret(PQ_IDENTITY_SEED_LEN) = .empty;
     defer seed.deinit();
@@ -370,10 +406,54 @@ test "decode rejects mixed case, bad checksum, bad padding, wrong case, and wipe
     try std.testing.expectError(error.InvalidChecksum, decodePqIdentity(&corrupted, &out_secret));
     try std.testing.expect(wipe.isAllZero(out_secret.asSlice()));
 
-    // Lowercase identity must fail InvalidCase.
+    // Replacing a payload character with '1' shifts the separator into the payload;
+    // decode must wipe hrp_out on InvalidChecksum so no secret characters linger.
+    @memcpy(&corrupted, encoded);
+    corrupted[AGE_PQ_IDENTITY_HRP.len + 5] = '1';
+    @memset(&hrp_buf, 0xaa);
+    try std.testing.expectError(error.InvalidChecksum, decode(&corrupted, &hrp_buf, &data_buf));
+    try std.testing.expect(wipe.isAllZero(hrp_buf[0 .. AGE_PQ_IDENTITY_HRP.len + 5]));
+
+    // Lowercase identity must fail InvalidCase and leave Secret zeroed.
     var lower_id: [77]u8 = undefined;
     defer wipe.slice(&lower_id);
     for (encoded, 0..) |c, i| lower_id[i] = std.ascii.toLower(c);
     try std.testing.expectError(error.InvalidCase, decodePqIdentity(&lower_id, &out_secret));
     try std.testing.expect(wipe.isAllZero(out_secret.asSlice()));
+
+    // Passing a valid uppercase PQ identity to recipient decoders must fail InvalidCase
+    // AND wipe the recipient output buffer so no secret bytes remain.
+    var pq_out: [PQ_RECIPIENT_KEY_LEN]u8 = @splat(0x55);
+    try std.testing.expectError(error.InvalidCase, decodePqRecipient(encoded, &pq_out));
+    try std.testing.expect(wipe.isAllZero(&pq_out));
+
+    var tagpq_out: [TAGPQ_RECIPIENT_KEY_LEN]u8 = @splat(0x55);
+    try std.testing.expectError(error.InvalidCase, decodeTagPqRecipient(encoded, &tagpq_out));
+    try std.testing.expect(wipe.isAllZero(&tagpq_out));
+}
+
+test "encodedLen validates bounds without overflow and codec rejects overlapping buffers" {
+    try std.testing.expectError(error.EmptyHrp, encodedLen(0, 32));
+    try std.testing.expectError(error.HrpTooLong, encodedLen(MAX_HRP_LEN + 1, 32));
+    try std.testing.expectError(error.InputTooLong, encodedLen(1, MAX_DATA_LEN + 1));
+    try std.testing.expectError(error.InputTooLong, encodedLen(1, std.math.maxInt(usize) / 8 + 1));
+    try std.testing.expectEqual(@as(usize, 1959), try encodedLen(AGE_PQ_RECIPIENT_HRP.len, PQ_RECIPIENT_KEY_LEN));
+    try std.testing.expectEqual(@as(usize, 1964), try encodedLen(AGE_TAGPQ_RECIPIENT_HRP.len, TAGPQ_RECIPIENT_KEY_LEN));
+    try std.testing.expectEqual(@as(usize, 77), try encodedLen(AGE_PQ_IDENTITY_HRP.len, PQ_IDENTITY_SEED_LEN));
+
+    // Overlapping encode buffers (hrp or data aliasing out) must be rejected.
+    var shared: [128]u8 = undefined;
+    @memcpy(shared[0..4], "test");
+    try std.testing.expectError(error.OverlappingBuffers, encode(shared[0..4], "abc", &shared));
+    try std.testing.expectError(error.OverlappingBuffers, encode("test", shared[0..4], &shared));
+
+    // Overlapping decode buffers must be rejected without mutating input.
+    var enc_non_empty: [64]u8 = undefined;
+    const valid = try encode("test", "abc", &enc_non_empty);
+    @memcpy(shared[0..valid.len], valid);
+    var hrp_buf: [MAX_HRP_LEN]u8 = undefined;
+    var data_buf: [64]u8 = undefined;
+    try std.testing.expectError(error.OverlappingBuffers, decode(shared[0..valid.len], shared[0..valid.len], &data_buf));
+    try std.testing.expectError(error.OverlappingBuffers, decode(shared[0..valid.len], &hrp_buf, shared[0..valid.len]));
+    try std.testing.expectError(error.OverlappingBuffers, decode(valid, shared[0..valid.len], shared[0..valid.len]));
 }
