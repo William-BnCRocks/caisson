@@ -3,7 +3,13 @@
     .version = "0.1.0-dev",
     .fingerprint = 0x17eaa289edde5bf1,
     .minimum_zig_version = "0.17.1",
-    .dependencies = .{},
+    .dependencies = .{
+        .sinebar = .{
+            .url = "https://github.com/William-BnCRocks/sinebar/archive/refs/tags/v0.1.0.tar.gz",
+            .hash = "sinebar-0.1.0-X9PGUZVJCwCBFnPInKTPe68JhRE5IL7-TOsySPr80kKC",
+            .lazy = true,
+        },
+    },
     .paths = .{
         "build.zig",
         "build.zig.zon",

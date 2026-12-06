@@ -59,6 +59,45 @@ pub fn build(b: *std.Build) void {
     const test_cli_step = b.step("test-cli", "Run CLI unit tests");
     test_cli_step.dependOn(&run_cli_tests.step);
 
+    // Offline C2SP/CCTV official test vectors
+    const vector_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/c2sp_vectors.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "caisson", .module = caisson_mod },
+            },
+        }),
+    });
+    const run_vector_tests = b.addRunArtifact(vector_tests);
+    const test_vectors_step = b.step("test-vectors", "Run official C2SP/CCTV age test vectors");
+    test_vectors_step.dependOn(&run_vector_tests.step);
+
+    // Opt-in Sinebar differential oracle (uses lazy sinebar dep only when requested)
+    const with_oracle = b.option(bool, "oracle", "Enable Sinebar differential oracle step") orelse false;
+    const oracle_step = b.step("oracle", "Run Sinebar differential oracle against stock age (pass -Doracle=true)");
+    if (with_oracle) {
+        if (b.lazyDependency("sinebar", .{
+            .target = target,
+            .optimize = optimize,
+        })) |sinebar_dep| {
+            const oracle_tests = b.addTest(.{
+                .root_module = b.createModule(.{
+                    .root_source_file = b.path("tests/oracle_age.zig"),
+                    .target = target,
+                    .optimize = optimize,
+                    .imports = &.{
+                        .{ .name = "caisson", .module = caisson_mod },
+                        .{ .name = "sinebar", .module = sinebar_dep.module("sinebar") },
+                    },
+                }),
+            });
+            const run_oracle_tests = b.addRunArtifact(oracle_tests);
+            oracle_step.dependOn(&run_oracle_tests.step);
+        }
+    }
+
     // Host tools: audit-boundaries and audit-map
     const host_target = b.graph.host;
 
@@ -103,6 +142,7 @@ pub fn build(b: *std.Build) void {
     const test_step = b.step("test", "Run all unit tests");
     test_step.dependOn(&run_core_tests.step);
     test_step.dependOn(&run_cli_tests.step);
+    test_step.dependOn(&run_vector_tests.step);
     test_step.dependOn(&run_audit_boundaries_tests.step);
     test_step.dependOn(&run_audit_map_tests.step);
 
@@ -129,6 +169,7 @@ pub fn build(b: *std.Build) void {
             b.path("build.zig.zon"),
             b.path("src"),
             b.path("cmd"),
+            b.path("tests"),
             b.path("tools"),
             b.path("examples"),
         },
@@ -200,6 +241,7 @@ pub fn build(b: *std.Build) void {
     audit_step.dependOn(&run_audit_map_tests.step);
     audit_step.dependOn(&run_core_tests.step);
     audit_step.dependOn(&run_cli_tests.step);
+    audit_step.dependOn(&run_vector_tests.step);
     audit_step.dependOn(&run_core_tests_safe.step);
     audit_step.dependOn(&freestanding_obj.step);
     audit_step.dependOn(&windows_cli_exe.step);
