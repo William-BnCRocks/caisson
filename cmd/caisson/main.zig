@@ -86,6 +86,8 @@ pub fn isBlockedEnvKey(key: []const u8) bool {
         "ENV",
         "BASH_ENV",
         "ZDOTDIR",
+        "HOME",
+        "USERPROFILE",
         "SHELLOPTS",
         "PS4",
         "PROMPT_COMMAND",
@@ -220,10 +222,22 @@ fn writeOutputBytes(
     path: ?[]const u8,
     data: []const u8,
     secret_mode: bool,
+    no_replace: bool,
 ) !void {
     if (path) |p| {
         if (!secret_mode) {
             try Io.Dir.cwd().writeFile(io, .{ .sub_path = p, .data = data });
+            return;
+        }
+        if (no_replace) {
+            var file = try Io.Dir.cwd().createFile(io, p, .{
+                .exclusive = true,
+                .permissions = secretFilePermissions(),
+            });
+            errdefer Io.Dir.cwd().deleteFile(io, p) catch {};
+            defer file.close(io);
+            try file.writeStreamingAll(io, data);
+            try file.sync(io);
             return;
         }
         var rand_bytes: [8]u8 = undefined;
@@ -268,6 +282,7 @@ fn resolveIdentityPath(
 ) !struct { path: []const u8, owned: bool } {
     if (flag_path) |p| return .{ .path = p, .owned = false };
     if (env_map.get("CREDENTIALS_DIRECTORY")) |cred_dir| {
+        if (cred_dir.len == 0) return error.MissingIdentity;
         const joined = try std.fs.path.join(gpa, &.{ cred_dir, "identity" });
         return .{ .path = joined, .owned = true };
     }
@@ -321,7 +336,7 @@ fn runKeygen(gpa: std.mem.Allocator, io: Io, args: []const []const u8, stderr: *
     defer caisson.wipe.array(file_buf.len, &file_buf);
     const formatted = try std.fmt.bufPrint(&file_buf, "# public key: {s}\n{s}\n", .{ pub_str, sec_str });
 
-    try writeOutputBytes(gpa, io, out_path, formatted, true);
+    try writeOutputBytes(gpa, io, out_path, formatted, true, true);
     if (out_path != null) {
         try stderr.print("Public key: {s}\n", .{pub_str});
         try stderr.flush();
@@ -396,7 +411,7 @@ fn runSeal(gpa: std.mem.Allocator, io: Io, args: []const []const u8) !void {
         plaintext,
         out_buf,
     );
-    try writeOutputBytes(gpa, io, out_path, sealed, false);
+    try writeOutputBytes(gpa, io, out_path, sealed, false, false);
 }
 
 fn runUnseal(gpa: std.mem.Allocator, io: Io, env_map: *const std.process.Environ.Map, args: []const []const u8) !void {
@@ -441,7 +456,7 @@ fn runUnseal(gpa: std.mem.Allocator, io: Io, env_map: *const std.process.Environ
     }
 
     const plaintext = try caisson.bundle.unsealXWing(age_blob, &sk_r, out_buf);
-    try writeOutputBytes(gpa, io, out_path, plaintext, true);
+    try writeOutputBytes(gpa, io, out_path, plaintext, true, false);
 }
 
 fn runExec(gpa: std.mem.Allocator, io: Io, env_map: *const std.process.Environ.Map, args: []const []const u8) !u8 {
@@ -612,6 +627,8 @@ test "isBlockedEnvKey blocks loader and interpreter hooks case-insensitively" {
     try std.testing.expect(isBlockedEnvKey("BASH_ENV"));
     try std.testing.expect(isBlockedEnvKey("NODE_OPTIONS"));
     try std.testing.expect(isBlockedEnvKey("PATH"));
+    try std.testing.expect(isBlockedEnvKey("HOME"));
+    try std.testing.expect(isBlockedEnvKey("USERPROFILE"));
     try std.testing.expect(!isBlockedEnvKey("API_KEY"));
     try std.testing.expect(!isBlockedEnvKey("DATABASE_URL"));
 }
