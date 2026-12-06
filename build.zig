@@ -70,22 +70,30 @@ pub fn build(b: *std.Build) void {
     audit_boundaries_step.dependOn(&run_audit_boundaries.step);
     audit_boundaries_step.dependOn(&run_audit_boundaries_tests.step);
 
+    const audit_map_mod = b.createModule(.{
+        .root_source_file = b.path("tools/audit_map.zig"),
+        .target = host_target,
+        .optimize = .Debug,
+    });
     const audit_map_exe = b.addExecutable(.{
         .name = "audit_map",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("tools/audit_map.zig"),
-            .target = host_target,
-            .optimize = .Debug,
-        }),
+        .root_module = audit_map_mod,
     });
     const run_audit_map = b.addRunArtifact(audit_map_exe);
+    const audit_map_tests = b.addTest(.{
+        .root_module = audit_map_mod,
+    });
+    const run_audit_map_tests = b.addRunArtifact(audit_map_tests);
+
     const audit_map_step = b.step("audit-map", "Print live file-to-test-target inventory");
     audit_map_step.dependOn(&run_audit_map.step);
+    audit_map_step.dependOn(&run_audit_map_tests.step);
 
     const test_step = b.step("test", "Run all unit tests");
     test_step.dependOn(&run_core_tests.step);
     test_step.dependOn(&run_cli_tests.step);
     test_step.dependOn(&run_audit_boundaries_tests.step);
+    test_step.dependOn(&run_audit_map_tests.step);
 
     // Consumer smoke check (offline isolated cache, 1 MB stack)
     const consumer_smoke_cmd = b.addSystemCommand(&.{
@@ -178,6 +186,7 @@ pub fn build(b: *std.Build) void {
     audit_step.dependOn(&run_audit_boundaries.step);
     audit_step.dependOn(&run_audit_boundaries_tests.step);
     audit_step.dependOn(&run_audit_map.step);
+    audit_step.dependOn(&run_audit_map_tests.step);
     audit_step.dependOn(&run_core_tests.step);
     audit_step.dependOn(&run_cli_tests.step);
     audit_step.dependOn(&run_core_tests_safe.step);

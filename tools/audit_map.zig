@@ -122,9 +122,33 @@ fn countLines(content: []const u8) LineCounts {
         }
         if (in_test) {
             tests += 1;
-            for (trimmed) |c| {
-                if (c == '{') brace_depth += 1;
-                if (c == '}' and brace_depth > 0) {
+            if (std.mem.startsWith(u8, trimmed, "\\\\")) continue;
+
+            var quote: ?u8 = null;
+            var escaped = false;
+            var i: usize = 0;
+            while (i < trimmed.len) : (i += 1) {
+                const c = trimmed[i];
+                if (quote) |q| {
+                    if (escaped) {
+                        escaped = false;
+                    } else if (c == '\\') {
+                        escaped = true;
+                    } else if (c == q) {
+                        quote = null;
+                    }
+                    continue;
+                }
+                if (c == '/' and i + 1 < trimmed.len and trimmed[i + 1] == '/') {
+                    break;
+                }
+                if (c == '"' or c == '\'') {
+                    quote = c;
+                    continue;
+                }
+                if (c == '{') {
+                    brace_depth += 1;
+                } else if (c == '}' and brace_depth > 0) {
                     brace_depth -= 1;
                     if (brace_depth == 0) in_test = false;
                 }
@@ -134,4 +158,17 @@ fn countLines(content: []const u8) LineCounts {
         }
     }
     return .{ .code = code, .tests = tests };
+}
+
+test "countLines ignores braces inside strings and comments" {
+    const sample =
+        \\pub fn f() void {}
+        \\test "braces in string and comment" {
+        \\    // comment with } brace
+        \\    try std.testing.expectEqualStrings("}", "}");
+        \\}
+    ;
+    const counts = countLines(sample);
+    try std.testing.expectEqual(@as(usize, 1), counts.code);
+    try std.testing.expectEqual(@as(usize, 4), counts.tests);
 }
