@@ -3,6 +3,7 @@ pub const bech32 = @import("bech32.zig");
 pub const hpke = @import("hpke.zig");
 pub const stanza = @import("stanza.zig");
 pub const stream = @import("stream.zig");
+pub const bundle = @import("bundle.zig");
 
 pub const version = "0.1.0-dev";
 
@@ -19,4 +20,5 @@ test "caisson root compiles and exposes version" {
     _ = hpke;
     _ = stanza;
     _ = stream;
+    _ = bundle;
 }
