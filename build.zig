@@ -1,4 +1,15 @@
 const std = @import("std");
+const manifest = @import("build.zig.zon");
+
+comptime {
+    const deps = manifest.dependencies;
+    for (@typeInfo(@TypeOf(deps)).@"struct".field_names) |dep_name| {
+        const dep = @field(deps, dep_name);
+        if (!@hasField(@TypeOf(dep), "lazy") or !dep.lazy) {
+            @compileError("non-lazy runtime dependency '" ++ dep_name ++ "' is forbidden in root build.zig.zon");
+        }
+    }
+}
 
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
@@ -66,7 +77,7 @@ pub fn build(b: *std.Build) void {
     });
     const run_audit_boundaries_tests = b.addRunArtifact(audit_boundaries_tests);
 
-    const audit_boundaries_step = b.step("audit-boundaries", "Enforce kernel purity, zero-dep, and comment boundaries");
+    const audit_boundaries_step = b.step("audit-boundaries", "Enforce kernel purity and comment boundaries");
     audit_boundaries_step.dependOn(&run_audit_boundaries.step);
     audit_boundaries_step.dependOn(&run_audit_boundaries_tests.step);
 

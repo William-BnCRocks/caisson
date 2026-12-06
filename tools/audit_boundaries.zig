@@ -1,20 +1,25 @@
 const std = @import("std");
 const Io = std.Io;
-const Ast = std.zig.Ast;
 
 const MAX_FILE_BYTES = 1024 * 1024;
 const MAX_WALK_FILES = 1024;
 
-const forbidden_kernel_tokens = [_][]const u8{
-    "std.process",
-    "std.fs",
-    "std.net",
-    "std.os",
-    "std.posix",
-    "std.heap.page_allocator",
-    "std.heap.c_allocator",
+const forbidden_std_namespaces = [_][]const u8{
+    "process",
+    "fs",
+    "net",
+    "os",
+    "posix",
+};
+
+const forbidden_builtins = [_][]const u8{
     "@cImport",
     "@extern",
+};
+
+const forbidden_std_heap_allocators = [_][]const u8{
+    "page_allocator",
+    "c_allocator",
 };
 
 const workaround_markers = [_][]const u8{
@@ -35,23 +40,13 @@ pub fn main(init: std.process.Init) !void {
     const stderr = &stderr_fw.interface;
 
     var violations: usize = 0;
-
     violations += try scanDir(gpa, io, "src", true, stderr);
     violations += try scanDir(gpa, io, "cmd", false, stderr);
     violations += try scanDir(gpa, io, "tools", false, stderr);
     violations += try scanDir(gpa, io, "examples", false, stderr);
 
-    const zon_content = try Io.Dir.cwd().readFileAlloc(io, "build.zig.zon", gpa, .limited(MAX_FILE_BYTES));
-    defer gpa.free(zon_content);
-    const zon_z = try gpa.allocSentinel(u8, zon_content.len, 0);
-    defer gpa.free(zon_z);
-    @memcpy(zon_z, zon_content);
-    violations += try checkZonDependenciesContent(gpa, "build.zig.zon", zon_z, stderr);
-
     try stderr.flush();
-    if (violations > 0) {
-        std.process.exit(1);
-    }
+    if (violations > 0) std.process.exit(1);
 }
 
 fn scanDir(
@@ -78,198 +73,135 @@ fn scanDir(
             try stderr.print("audit-boundaries: exceeded MAX_WALK_FILES in {s}\n", .{subpath});
             return violations + 1;
         }
-        if (entry.kind != .file) continue;
-        if (!std.mem.endsWith(u8, entry.path, ".zig")) continue;
+        if (entry.kind != .file or !std.mem.endsWith(u8, entry.path, ".zig")) continue;
 
         const full_path = try std.fmt.allocPrint(gpa, "{s}/{s}", .{ subpath, entry.path });
         defer gpa.free(full_path);
 
-        const content = try Io.Dir.cwd().readFileAlloc(io, full_path, gpa, .limited(MAX_FILE_BYTES));
-        defer gpa.free(content);
+        const raw = try Io.Dir.cwd().readFileAlloc(io, full_path, gpa, .limited(MAX_FILE_BYTES));
+        defer gpa.free(raw);
+        const src_z = try gpa.allocSentinel(u8, raw.len, 0);
+        defer gpa.free(src_z);
+        @memcpy(src_z, raw);
 
-        violations += try checkFile(full_path, content, enforce_kernel_purity, stderr);
+        violations += try checkSource(full_path, src_z, enforce_kernel_purity, stderr);
     }
     return violations;
 }
 
-/// Returns the byte index of the first `//` comment token outside string and char literals.
-fn findLineComment(line: []const u8) ?usize {
-    var quote: ?u8 = null;
-    var escaped = false;
-    var i: usize = 0;
-    while (i < line.len) : (i += 1) {
-        const c = line[i];
-        if (quote) |q| {
-            if (escaped) {
-                escaped = false;
-            } else if (c == '\\') {
-                escaped = true;
-            } else if (c == q) {
-                quote = null;
-            }
-            continue;
-        }
-        if (c == '"' or c == '\'') {
-            quote = c;
-            continue;
-        }
-        if (c == '/' and i + 1 < line.len and line[i + 1] == '/') {
-            return i;
-        }
-    }
-    return null;
-}
+const StdPathState = enum {
+    none,
+    std_ident,
+    std_dot,
+    std_heap,
+    std_heap_dot,
+};
 
-/// Returns true if `needle` appears in `code` outside double-quoted and char literals.
-fn containsOutsideStrings(code: []const u8, needle: []const u8) bool {
-    if (needle.len == 0 or code.len < needle.len) return false;
-    var quote: ?u8 = null;
-    var escaped = false;
-    var i: usize = 0;
-    while (i < code.len) : (i += 1) {
-        const c = code[i];
-        if (quote) |q| {
-            if (escaped) {
-                escaped = false;
-            } else if (c == '\\') {
-                escaped = true;
-            } else if (c == q) {
-                quote = null;
-            }
-            continue;
-        }
-        if (c == '"' or c == '\'') {
-            quote = c;
-            continue;
-        }
-        if (std.mem.startsWith(u8, code[i..], needle)) {
-            return true;
-        }
-    }
-    return false;
-}
-
-fn checkFile(
+/// Zero-inference token ratchet backed by `std.zig.Tokenizer`.
+fn checkSource(
     path: []const u8,
-    content: []const u8,
+    src_z: [:0]const u8,
     enforce_kernel_purity: bool,
     stderr: *Io.Writer,
 ) !usize {
     var violations: usize = 0;
-    var line_no: usize = 0;
-    var lines = std.mem.splitScalar(u8, content, '\n');
-
+    var tokenizer: std.zig.Tokenizer = .init(src_z);
     const skip_self_markers = std.mem.eql(u8, path, "tools/audit_boundaries.zig");
 
-    while (lines.next()) |raw_line| {
-        line_no += 1;
-        const line = std.mem.trimEnd(u8, raw_line, "\r");
-        const trimmed = std.mem.trimStart(u8, line, " \t");
+    var state: StdPathState = .none;
+    var prev_end: usize = if (std.mem.startsWith(u8, src_z, "\xef\xbb\xbf")) 3 else 0;
 
-        if (std.mem.startsWith(u8, trimmed, "\\\\")) continue;
+    while (true) {
+        const tok = tokenizer.next();
 
-        const comment_idx = findLineComment(line);
+        if (!skip_self_markers and tok.loc.start > prev_end) {
+            violations += try checkCommentTrivia(path, src_z, prev_end, tok.loc.start, stderr);
+        }
+        if (tok.tag == .eof) break;
 
-        if (!skip_self_markers) {
-            if (comment_idx) |idx| {
-                const comment = std.mem.trimStart(u8, line[idx + 2 ..], " \t/");
-                for (workaround_markers) |marker| {
-                    if (startsWithIgnoreCase(comment, marker)) {
-                        try stderr.print(
-                            "{s}:{d}: blocked workaround comment marker '{s}'\n",
-                            .{ path, line_no, marker },
-                        );
-                        violations += 1;
-                    }
-                }
-            }
+        if (tok.tag == .invalid) {
+            try stderr.print("{s}:{d}: invalid Zig token\n", .{ path, lineAt(src_z, tok.loc.start) });
+            violations += 1;
+            prev_end = tok.loc.end;
+            state = .none;
+            continue;
         }
 
+        if (!skip_self_markers and (tok.tag == .doc_comment or tok.tag == .container_doc_comment)) {
+            violations += try checkCommentTrivia(path, src_z, tok.loc.start, tok.loc.end, stderr);
+        }
+
+        const slice = src_z[tok.loc.start..tok.loc.end];
         if (enforce_kernel_purity) {
-            const code_part = if (comment_idx) |idx| line[0..idx] else line;
-            for (forbidden_kernel_tokens) |tok| {
-                if (containsOutsideStrings(code_part, tok)) {
-                    try stderr.print(
-                        "{s}:{d}: forbidden OS/allocator symbol '{s}' in pure kernel\n",
-                        .{ path, line_no, tok },
-                    );
+            if (tok.tag == .builtin and containsSlice(&forbidden_builtins, slice)) {
+                try stderr.print("{s}:{d}: forbidden builtin '{s}' in pure kernel\n", .{ path, lineAt(src_z, tok.loc.start), slice });
+                violations += 1;
+            } else if (tok.tag == .identifier) {
+                if (state == .std_dot and containsSlice(&forbidden_std_namespaces, slice)) {
+                    try stderr.print("{s}:{d}: forbidden OS namespace 'std.{s}' in pure kernel\n", .{ path, lineAt(src_z, tok.loc.start), slice });
+                    violations += 1;
+                } else if (state == .std_heap_dot and containsSlice(&forbidden_std_heap_allocators, slice)) {
+                    try stderr.print("{s}:{d}: forbidden allocator 'std.heap.{s}' in pure kernel\n", .{ path, lineAt(src_z, tok.loc.start), slice });
                     violations += 1;
                 }
             }
         }
+
+        state = switch (tok.tag) {
+            .identifier => if (std.mem.eql(u8, slice, "std"))
+                .std_ident
+            else if (state == .std_dot and std.mem.eql(u8, slice, "heap"))
+                .std_heap
+            else
+                .none,
+            .period => switch (state) {
+                .std_ident => .std_dot,
+                .std_heap => .std_heap_dot,
+                else => .none,
+            },
+            else => .none,
+        };
+        prev_end = tok.loc.end;
+    }
+
+    return violations;
+}
+
+fn checkCommentTrivia(
+    path: []const u8,
+    src_z: [:0]const u8,
+    start: usize,
+    end: usize,
+    stderr: *Io.Writer,
+) !usize {
+    var violations: usize = 0;
+    var offset = start;
+    var lines = std.mem.splitScalar(u8, src_z[start..end], '\n');
+    while (lines.next()) |raw_line| {
+        const trimmed = std.mem.trimStart(u8, raw_line, " \t\r");
+        if (std.mem.startsWith(u8, trimmed, "//")) {
+            const comment = std.mem.trimStart(u8, trimmed[2..], " \t/!");
+            for (workaround_markers) |marker| {
+                if (startsWithIgnoreCase(comment, marker)) {
+                    try stderr.print("{s}:{d}: blocked workaround comment marker '{s}'\n", .{ path, lineAt(src_z, offset), marker });
+                    violations += 1;
+                }
+            }
+        }
+        offset += raw_line.len + 1;
     }
     return violations;
 }
 
-fn identifierMatches(gpa: std.mem.Allocator, token_slice: []const u8, expected: []const u8) !bool {
-    if (std.mem.eql(u8, token_slice, expected)) return true;
-    if (std.mem.startsWith(u8, token_slice, "@\"")) {
-        const parsed = std.zig.string_literal.parseAlloc(gpa, token_slice[1..]) catch return false;
-        defer gpa.free(parsed);
-        return std.mem.eql(u8, parsed, expected);
+fn containsSlice(list: []const []const u8, item: []const u8) bool {
+    for (list) |entry| {
+        if (std.mem.eql(u8, entry, item)) return true;
     }
     return false;
 }
 
-fn checkZonDependenciesContent(
-    gpa: std.mem.Allocator,
-    path: []const u8,
-    source_z: [:0]const u8,
-    stderr: *Io.Writer,
-) !usize {
-    var tree = try Ast.parse(gpa, source_z, .{ .mode = .zon });
-    defer tree.deinit(gpa);
-
-    if (tree.errors.len > 0) {
-        try stderr.print("{s}: failed to parse ZON manifest ({d} syntax errors)\n", .{ path, tree.errors.len });
-        return 1;
-    }
-
-    const root_decls = tree.rootDecls();
-    if (root_decls.len == 0) return 0;
-
-    var root_buf: [2]Ast.Node.Index = undefined;
-    const root_struct = tree.fullStructInit(&root_buf, root_decls[0]) orelse return 0;
-
-    var violations: usize = 0;
-    for (root_struct.ast.fields) |field_val| {
-        const field_name_tok = tree.firstToken(field_val) - 2;
-        if (!try identifierMatches(gpa, tree.tokenSlice(field_name_tok), "dependencies")) continue;
-
-        var deps_buf: [2]Ast.Node.Index = undefined;
-        const deps_struct = tree.fullStructInit(&deps_buf, field_val) orelse continue;
-
-        for (deps_struct.ast.fields) |dep_val| {
-            var dep_buf: [2]Ast.Node.Index = undefined;
-            const dep_struct = tree.fullStructInit(&dep_buf, dep_val) orelse continue;
-
-            var has_source = false;
-            var is_lazy = false;
-            for (dep_struct.ast.fields) |prop_val| {
-                const prop_name_tok = tree.firstToken(prop_val) - 2;
-                const prop_name = tree.tokenSlice(prop_name_tok);
-                if (try identifierMatches(gpa, prop_name, "url") or try identifierMatches(gpa, prop_name, "path")) {
-                    has_source = true;
-                } else if (try identifierMatches(gpa, prop_name, "lazy")) {
-                    if (tree.nodeTag(prop_val) == .identifier and
-                        std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(prop_val)), "true"))
-                    {
-                        is_lazy = true;
-                    }
-                }
-            }
-
-            if (has_source and !is_lazy) {
-                const loc = tree.tokenLocation(0, tree.firstToken(dep_val));
-                try stderr.print(
-                    "{s}:{d}: non-lazy runtime dependency is forbidden in root build.zig.zon\n",
-                    .{ path, loc.line + 1 },
-                );
-                violations += 1;
-            }
-        }
-    }
-    return violations;
+fn lineAt(src: []const u8, byte_offset: usize) usize {
+    return 1 + std.mem.count(u8, src[0..@min(byte_offset, src.len)], "\n");
 }
 
 fn startsWithIgnoreCase(haystack: []const u8, needle: []const u8) bool {
@@ -280,80 +212,40 @@ fn startsWithIgnoreCase(haystack: []const u8, needle: []const u8) bool {
     return true;
 }
 
-test "checkFile rejects forbidden kernel symbol and ignores string literals" {
+test "checkSource rejects forbidden std kernel tokens and allows unrelated field names" {
     var out_buf: [512]u8 = undefined;
     var w: Io.Writer = .fixed(&out_buf);
 
-    const bad = "const std = @import(\"std\");\npub fn f() void { std.process.exit(1); }\n";
-    try std.testing.expectEqual(@as(usize, 1), try checkFile("src/bad.zig", bad, true, &w));
+    try std.testing.expectEqual(@as(usize, 1), try checkSource("src/bad.zig", "pub fn f() void { std.process.exit(1); }\n", true, &w));
 
     w = .fixed(&out_buf);
-    const bad_after_url = "const u = \"https://example.com\"; std.process.exit(1);\n";
-    try std.testing.expectEqual(@as(usize, 1), try checkFile("src/bad.zig", bad_after_url, true, &w));
+    try std.testing.expectEqual(@as(usize, 1), try checkSource("src/bad.zig", "const u = \"https://example.com\"; std.fs.cwd();\n", true, &w));
 
     w = .fixed(&out_buf);
-    const str_mention = "const msg = \"never call std.fs in the kernel\";\n";
-    try std.testing.expectEqual(@as(usize, 0), try checkFile("src/good.zig", str_mention, true, &w));
+    try std.testing.expectEqual(@as(usize, 1), try checkSource("src/bad.zig", "const a = std.heap.page_allocator;\n", true, &w));
 
     w = .fixed(&out_buf);
-    const good = "const std = @import(\"std\");\npub fn f(buf: []u8) void { std.crypto.secureZero(u8, buf); }\n";
-    try std.testing.expectEqual(@as(usize, 0), try checkFile("src/good.zig", good, true, &w));
+    try std.testing.expectEqual(@as(usize, 0), try checkSource("src/good.zig", "const cfg = .{ .page_allocator = false, .c_allocator = false };\n", true, &w));
+
+    w = .fixed(&out_buf);
+    try std.testing.expectEqual(@as(usize, 0), try checkSource("src/good.zig", "const msg = \"never call std.fs in the kernel\";\n", true, &w));
 }
 
-test "checkFile rejects workaround comments but ignores string literals" {
+test "checkSource rejects workaround comments across line, container-doc, BOM, and invalid tokens" {
     var out_buf: [512]u8 = undefined;
     var w: Io.Writer = .fixed(&out_buf);
 
-    const bad = "const x = 1; // workaround: fix later\n";
-    try std.testing.expectEqual(@as(usize, 1), try checkFile("src/bad.zig", bad, true, &w));
+    try std.testing.expectEqual(@as(usize, 1), try checkSource("src/bad.zig", "const x = 1; // workaround: fix later\n", true, &w));
 
     w = .fixed(&out_buf);
-    const url_in_str = "const u = \"https://hack.example.com\";\n";
-    try std.testing.expectEqual(@as(usize, 0), try checkFile("src/good.zig", url_in_str, true, &w));
-}
-
-test "checkZonDependenciesContent enforces AST-level lazy-only rule" {
-    const gpa = std.testing.allocator;
-    var out_buf: [512]u8 = undefined;
-    var w: Io.Writer = .fixed(&out_buf);
-
-    const bad_zon: [:0]const u8 =
-        \\.{
-        \\    .dependencies = .{
-        \\        .foo = .{
-        \\            .url = "https://example.com/foo.tar.gz",
-        \\        },
-        \\    },
-        \\}
-    ;
-    try std.testing.expectEqual(@as(usize, 1), try checkZonDependenciesContent(gpa, "build.zig.zon", bad_zon, &w));
+    try std.testing.expectEqual(@as(usize, 1), try checkSource("src/bad.zig", "//! workaround: remove later\n", true, &w));
 
     w = .fixed(&out_buf);
-    const bad_inline_https: [:0]const u8 = ".{ .dependencies = .{ .foo = .{ .url = \"https://example.com/foo.tar.gz\" } } }";
-    try std.testing.expectEqual(@as(usize, 1), try checkZonDependenciesContent(gpa, "build.zig.zon", bad_inline_https, &w));
+    try std.testing.expectEqual(@as(usize, 1), try checkSource("src/bad.zig", "\xef\xbb\xbf// hack: line 1 with BOM\npub const x = 1;\n", true, &w));
 
     w = .fixed(&out_buf);
-    const bad_spoofed_lazy: [:0]const u8 = ".{ .dependencies = .{ .foo = .{ .url = \"https://example.com/.lazy = true\" } } }";
-    try std.testing.expectEqual(@as(usize, 1), try checkZonDependenciesContent(gpa, "build.zig.zon", bad_spoofed_lazy, &w));
+    try std.testing.expectEqual(@as(usize, 1), try checkSource("src/bad.zig", "const x = @;\n", true, &w));
 
     w = .fixed(&out_buf);
-    const bad_nested_lazy: [:0]const u8 = ".{ .dependencies = .{ .fixture = .{ .path = \"missing\", .metadata = .{ .lazy = true } } } }";
-    try std.testing.expectEqual(@as(usize, 1), try checkZonDependenciesContent(gpa, "build.zig.zon", bad_nested_lazy, &w));
-
-    w = .fixed(&out_buf);
-    const bad_quoted_ident: [:0]const u8 = ".{ .note = \".dependencies\", .@\"dependencies\" = .{ .foo = .{ .url = \"https://example.com/foo.tar.gz\" } } }";
-    try std.testing.expectEqual(@as(usize, 1), try checkZonDependenciesContent(gpa, "build.zig.zon", bad_quoted_ident, &w));
-
-    w = .fixed(&out_buf);
-    const good_zon: [:0]const u8 =
-        \\.{
-        \\    .dependencies = .{
-        \\        .oracle = .{
-        \\            .url = "https://example.com/oracle.tar.gz",
-        \\            .lazy = true,
-        \\        },
-        \\    },
-        \\}
-    ;
-    try std.testing.expectEqual(@as(usize, 0), try checkZonDependenciesContent(gpa, "build.zig.zon", good_zon, &w));
+    try std.testing.expectEqual(@as(usize, 0), try checkSource("src/good.zig", "const u = \"https://hack.example.com\";\n", true, &w));
 }
