@@ -23,6 +23,7 @@ pub const TAG_LEN: usize = ChaCha20Poly1305.tag_length;
 pub const HASH_LEN: usize = HkdfSha256.prk_length;
 pub const SHARED_SECRET_LEN: usize = 32;
 pub const MAX_EXPORT_LEN: usize = 255 * HASH_LEN;
+pub const MAX_PLAINTEXT_LEN: u64 = 64 * ((@as(u64, 1) << 32) - 1);
 
 pub const Error = error{
     InvalidPublicKey,
@@ -31,6 +32,7 @@ pub const Error = error{
     DeriveKeyPairFailed,
     EncapsFailed,
     DecapsFailed,
+    UninitializedContext,
     InvalidRole,
     InvalidCiphertext,
     OpenFailed,
@@ -108,7 +110,7 @@ fn labeledExpand(
     defer wipe.array(HASH_LEN, &prev);
 
     var written: usize = 0;
-    var counter: u8 = 1;
+    var counter: u16 = 1;
     while (written < out.len) : (counter += 1) {
         var st = HmacSha256.init(prk);
         defer wipe.value(HmacSha256, &st);
@@ -118,7 +120,7 @@ fn labeledExpand(
         st.update(suite_id);
         st.update(label);
         st.update(info);
-        st.update(&[_]u8{counter});
+        st.update(&[_]u8{@intCast(counter)});
         st.final(&prev);
 
         const take = @min(HASH_LEN, out.len - written);
@@ -136,10 +138,14 @@ pub const Context = struct {
     exporter_secret: wipe.Secret(HASH_LEN) = .empty,
     seq: u64 = 0,
     role: Role = .recipient,
+    initialized: bool = false,
 
     pub const empty: Context = .{};
 
     pub fn deinit(self: *Context) void {
+        self.initialized = false;
+        self.role = .recipient;
+        wipe.array(10, &self.suite_id);
         self.key.deinit();
         wipe.array(NONCE_LEN, &self.base_nonce);
         self.exporter_secret.deinit();
@@ -153,6 +159,7 @@ pub const Context = struct {
         shared_secret: *const wipe.Secret(SHARED_SECRET_LEN),
         info: []const u8,
     ) Error!void {
+        self.initialized = false;
         errdefer self.deinit();
         self.suite_id = hpkeSuiteId(kem);
         self.role = role;
@@ -179,6 +186,7 @@ pub const Context = struct {
         try labeledExpand(&self.suite_id, &secret, "key", &ks_ctx, self.key.asMutSlice());
         try labeledExpand(&self.suite_id, &secret, "base_nonce", &ks_ctx, &self.base_nonce);
         try labeledExpand(&self.suite_id, &secret, "exp", &ks_ctx, self.exporter_secret.asMutSlice());
+        self.initialized = true;
     }
 
     fn computeNonce(self: *const Context, out: *[NONCE_LEN]u8) void {
@@ -196,8 +204,10 @@ pub const Context = struct {
         plaintext: []const u8,
         ciphertext_out: []u8,
     ) Error![]u8 {
+        if (!self.initialized) return error.UninitializedContext;
         if (self.role != .sender) return error.InvalidRole;
         if (self.seq == std.math.maxInt(u64)) return error.MessageLimitReached;
+        if (@as(u64, plaintext.len) > MAX_PLAINTEXT_LEN) return error.OutputTooLarge;
         const total_len = std.math.add(usize, plaintext.len, TAG_LEN) catch return error.OutputTooSmall;
         if (ciphertext_out.len < total_len) return error.OutputTooSmall;
         if (slicesOverlap(ciphertext_out[0..total_len], plaintext) or
@@ -226,10 +236,12 @@ pub const Context = struct {
         ciphertext: []const u8,
         plaintext_out: []u8,
     ) Error![]u8 {
+        if (!self.initialized) return error.UninitializedContext;
         if (self.role != .recipient) return error.InvalidRole;
         if (self.seq == std.math.maxInt(u64)) return error.MessageLimitReached;
         if (ciphertext.len < TAG_LEN) return error.InvalidCiphertext;
         const pt_len = ciphertext.len - TAG_LEN;
+        if (@as(u64, pt_len) > MAX_PLAINTEXT_LEN) return error.OutputTooLarge;
         if (plaintext_out.len < pt_len) return error.OutputTooSmall;
         if (slicesOverlap(plaintext_out[0..pt_len], ciphertext) or
             slicesOverlap(plaintext_out[0..pt_len], aad))
@@ -256,6 +268,7 @@ pub const Context = struct {
     }
 
     pub fn exportSecret(self: *const Context, exporter_context: []const u8, out: []u8) Error!void {
+        if (!self.initialized) return error.UninitializedContext;
         if (slicesOverlap(out, exporter_context)) return error.OverlappingBuffers;
         errdefer wipe.slice(out);
         try labeledExpand(&self.suite_id, self.exporter_secret.asSlice()[0..HASH_LEN], "sec", exporter_context, out);
@@ -282,6 +295,12 @@ fn HybridSuite(comptime kem_enum: Kem, comptime Impl: type) type {
             pk_out.* = kp.public_key.toBytes();
         }
 
+        /// Sets up an HPKE Base-mode sender context deterministically from `encaps_seed`.
+        /// Callers MUST supply fresh cryptographically random seed material for every
+        /// independent setup outside fixed test vectors; reusing a seed with the same
+        /// recipient and `info` reuses the ChaCha20-Poly1305 key and base nonce.
+        /// Callers sending multiple records should reuse a single `Context` so its
+        /// sequence number advances per record.
         pub fn setupBaseSenderDeterministic(
             pk_r: *const [PUBLIC_KEY_LEN]u8,
             info: []const u8,
@@ -289,9 +308,13 @@ fn HybridSuite(comptime kem_enum: Kem, comptime Impl: type) type {
             enc_out: *[ENC_LEN]u8,
             ctx_out: *Context,
         ) Error!void {
-            if (slicesOverlap(enc_out, pk_r) or slicesOverlap(enc_out, encaps_seed.asSlice())) {
+            if (slicesOverlap(enc_out, pk_r) or
+                slicesOverlap(enc_out, encaps_seed.asSlice()) or
+                slicesOverlap(enc_out, info))
+            {
                 return error.OverlappingBuffers;
             }
+            ctx_out.deinit();
             errdefer wipe.array(ENC_LEN, enc_out);
             errdefer ctx_out.deinit();
 
@@ -313,6 +336,7 @@ fn HybridSuite(comptime kem_enum: Kem, comptime Impl: type) type {
             info: []const u8,
             ctx_out: *Context,
         ) Error!void {
+            ctx_out.deinit();
             errdefer ctx_out.deinit();
 
             var sk_copy = Impl.SecretKey.fromBytes(sk_r.asSlice()[0..SECRET_KEY_LEN]);
@@ -328,6 +352,10 @@ fn HybridSuite(comptime kem_enum: Kem, comptime Impl: type) type {
             try ctx_out.initFromSharedSecret(kem_enum, .recipient, &ss, info);
         }
 
+        /// One-shot HPKE Base-mode seal using deterministic `encaps_seed`.
+        /// Callers MUST supply fresh cryptographically random seed material for every
+        /// call outside fixed test vectors; for multi-record encryption, reuse a single
+        /// sender `Context` from `setupBaseSenderDeterministic`.
         pub fn sealBaseDeterministic(
             pk_r: *const [PUBLIC_KEY_LEN]u8,
             info: []const u8,
@@ -337,6 +365,16 @@ fn HybridSuite(comptime kem_enum: Kem, comptime Impl: type) type {
             enc_out: *[ENC_LEN]u8,
             ciphertext_out: []u8,
         ) Error![]u8 {
+            if (@as(u64, plaintext.len) > MAX_PLAINTEXT_LEN) return error.OutputTooLarge;
+            const total_len = std.math.add(usize, plaintext.len, TAG_LEN) catch return error.OutputTooSmall;
+            if (ciphertext_out.len < total_len) return error.OutputTooSmall;
+            if (slicesOverlap(enc_out, plaintext) or
+                slicesOverlap(enc_out, aad) or
+                slicesOverlap(enc_out, ciphertext_out[0..total_len]))
+            {
+                return error.OverlappingBuffers;
+            }
+
             var ctx: Context = .empty;
             defer ctx.deinit();
             try setupBaseSenderDeterministic(pk_r, info, encaps_seed, enc_out, &ctx);
@@ -397,7 +435,8 @@ pub const DhkemP256 = struct {
         while (counter <= 255) : (counter += 1) {
             const c_byte = [1]u8{@intCast(counter)};
             try labeledExpand(&suite_id, &dkp_prk, "candidate", &c_byte, &candidate);
-            const scalar = P256.scalar.Scalar.fromBytes(candidate, .big) catch continue;
+            var scalar = P256.scalar.Scalar.fromBytes(candidate, .big) catch continue;
+            defer wipe.value(P256.scalar.Scalar, &scalar);
             if (scalar.isZero()) continue;
             const point = P256.basePoint.mul(candidate, .big) catch return error.DeriveKeyPairFailed;
             sk_out.copyFrom(&candidate);
@@ -429,6 +468,12 @@ pub const DhkemP256 = struct {
         return P256.fromSec1(bytes) catch return error.InvalidPublicKey;
     }
 
+    /// Sets up an HPKE Base-mode sender context deterministically from `ephemeral_ikm`.
+    /// Callers MUST supply fresh cryptographically random seed material for every
+    /// independent setup outside fixed test vectors; reusing `ephemeral_ikm` with the
+    /// same recipient and `info` reuses the ChaCha20-Poly1305 key and base nonce.
+    /// Callers sending multiple records should reuse a single `Context` so its
+    /// sequence number advances per record.
     pub fn setupBaseSenderDeterministic(
         pk_r: *const [PUBLIC_KEY_LEN]u8,
         info: []const u8,
@@ -436,9 +481,13 @@ pub const DhkemP256 = struct {
         enc_out: *[ENC_LEN]u8,
         ctx_out: *Context,
     ) Error!void {
-        if (slicesOverlap(enc_out, pk_r) or slicesOverlap(enc_out, ephemeral_ikm.asSlice())) {
+        if (slicesOverlap(enc_out, pk_r) or
+            slicesOverlap(enc_out, ephemeral_ikm.asSlice()) or
+            slicesOverlap(enc_out, info))
+        {
             return error.OverlappingBuffers;
         }
+        ctx_out.deinit();
         errdefer wipe.array(ENC_LEN, enc_out);
         errdefer ctx_out.deinit();
 
@@ -451,8 +500,11 @@ pub const DhkemP256 = struct {
 
         var sk_e_copy: [SECRET_KEY_LEN]u8 = sk_e.asSlice()[0..SECRET_KEY_LEN].*;
         defer wipe.array(SECRET_KEY_LEN, &sk_e_copy);
-        const shared_point = pk_r_point.mul(sk_e_copy, .big) catch return error.EncapsFailed;
-        var dh = shared_point.affineCoordinates().x.toBytes(.big);
+        var shared_point = pk_r_point.mul(sk_e_copy, .big) catch return error.EncapsFailed;
+        defer wipe.value(P256, &shared_point);
+        var affine = shared_point.affineCoordinates();
+        defer wipe.value(@TypeOf(affine), &affine);
+        var dh = affine.x.toBytes(.big);
         defer wipe.array(32, &dh);
 
         var ss: wipe.Secret(SHARED_SECRET_LEN) = .empty;
@@ -469,20 +521,25 @@ pub const DhkemP256 = struct {
         info: []const u8,
         ctx_out: *Context,
     ) Error!void {
+        ctx_out.deinit();
         errdefer ctx_out.deinit();
 
         const pk_e_point = decodeUncompressedP256(enc) catch return error.InvalidEncapsulatedKey;
         var sk_r_copy: [SECRET_KEY_LEN]u8 = sk_r.asSlice()[0..SECRET_KEY_LEN].*;
         defer wipe.array(SECRET_KEY_LEN, &sk_r_copy);
 
-        const scalar = P256.scalar.Scalar.fromBytes(sk_r_copy, .big) catch return error.InvalidSecretKey;
+        var scalar = P256.scalar.Scalar.fromBytes(sk_r_copy, .big) catch return error.InvalidSecretKey;
+        defer wipe.value(P256.scalar.Scalar, &scalar);
         if (scalar.isZero()) return error.InvalidSecretKey;
 
         const pk_r_point = P256.basePoint.mul(sk_r_copy, .big) catch return error.InvalidSecretKey;
         const pk_r = pk_r_point.toUncompressedSec1();
 
-        const shared_point = pk_e_point.mul(sk_r_copy, .big) catch return error.DecapsFailed;
-        var dh = shared_point.affineCoordinates().x.toBytes(.big);
+        var shared_point = pk_e_point.mul(sk_r_copy, .big) catch return error.DecapsFailed;
+        defer wipe.value(P256, &shared_point);
+        var affine = shared_point.affineCoordinates();
+        defer wipe.value(@TypeOf(affine), &affine);
+        var dh = affine.x.toBytes(.big);
         defer wipe.array(32, &dh);
 
         var ss: wipe.Secret(SHARED_SECRET_LEN) = .empty;
@@ -492,6 +549,10 @@ pub const DhkemP256 = struct {
         try ctx_out.initFromSharedSecret(.dhkem_p256, .recipient, &ss, info);
     }
 
+    /// One-shot HPKE Base-mode seal using deterministic `ephemeral_ikm`.
+    /// Callers MUST supply fresh cryptographically random seed material for every
+    /// call outside fixed test vectors; for multi-record encryption, reuse a single
+    /// sender `Context` from `setupBaseSenderDeterministic`.
     pub fn sealBaseDeterministic(
         pk_r: *const [PUBLIC_KEY_LEN]u8,
         info: []const u8,
@@ -501,6 +562,16 @@ pub const DhkemP256 = struct {
         enc_out: *[ENC_LEN]u8,
         ciphertext_out: []u8,
     ) Error![]u8 {
+        if (@as(u64, plaintext.len) > MAX_PLAINTEXT_LEN) return error.OutputTooLarge;
+        const total_len = std.math.add(usize, plaintext.len, TAG_LEN) catch return error.OutputTooSmall;
+        if (ciphertext_out.len < total_len) return error.OutputTooSmall;
+        if (slicesOverlap(enc_out, plaintext) or
+            slicesOverlap(enc_out, aad) or
+            slicesOverlap(enc_out, ciphertext_out[0..total_len]))
+        {
+            return error.OverlappingBuffers;
+        }
+
         var ctx: Context = .empty;
         defer ctx.deinit();
         try setupBaseSenderDeterministic(pk_r, info, ephemeral_ikm, enc_out, &ctx);
@@ -608,18 +679,38 @@ test "X-Wing, MLKEM768-P256, and DHKEM(P-256) Base-mode round-trips and tamper r
         defer enc_seed.deinit();
         enc_seed.copyFrom(&enc_seed_raw);
 
-        var enc: [XWing.ENC_LEN]u8 = undefined;
-        var ct_buf: [file_key.len + TAG_LEN]u8 = undefined;
-        const ct = try XWing.sealBaseDeterministic(&pk, info, "", &file_key, &enc_seed, &enc, &ct_buf);
+        // Adjacent slices in one serialized record buffer must work.
+        var record_buf: [XWing.ENC_LEN + file_key.len + TAG_LEN]u8 = undefined;
+        const enc_ptr: *[XWing.ENC_LEN]u8 = record_buf[0..XWing.ENC_LEN];
+        const ct_slice = record_buf[XWing.ENC_LEN..];
+        const ct = try XWing.sealBaseDeterministic(&pk, info, "", &file_key, &enc_seed, enc_ptr, ct_slice);
 
         var pt_out: [file_key.len]u8 = undefined;
-        const opened = try XWing.openBase(&enc, &sk, info, "", ct, &pt_out);
+        const opened = try XWing.openBase(enc_ptr, &sk, info, "", ct, &pt_out);
         try std.testing.expectEqualSlices(u8, &file_key, opened);
 
+        // Overlapping enc_out with info, plaintext, aad, or ciphertext_out must fail.
+        try std.testing.expectError(
+            error.OverlappingBuffers,
+            XWing.sealBaseDeterministic(&pk, enc_ptr[0..8], "", &file_key, &enc_seed, enc_ptr, ct_slice),
+        );
+        try std.testing.expectError(
+            error.OverlappingBuffers,
+            XWing.sealBaseDeterministic(&pk, info, "", enc_ptr[0..16], &enc_seed, enc_ptr, ct_slice),
+        );
+        try std.testing.expectError(
+            error.OverlappingBuffers,
+            XWing.sealBaseDeterministic(&pk, info, enc_ptr[0..4], &file_key, &enc_seed, enc_ptr, ct_slice),
+        );
+        try std.testing.expectError(
+            error.OverlappingBuffers,
+            XWing.sealBaseDeterministic(&pk, info, "", &file_key, &enc_seed, enc_ptr, record_buf[16..]),
+        );
+
         // Tampered ciphertext must fail OpenFailed and wipe plaintext_out.
-        ct_buf[0] ^= 0x01;
+        ct_slice[0] ^= 0x01;
         @memset(&pt_out, 0xaa);
-        try std.testing.expectError(error.OpenFailed, XWing.openBase(&enc, &sk, info, "", ct, &pt_out));
+        try std.testing.expectError(error.OpenFailed, XWing.openBase(enc_ptr, &sk, info, "", ct, &pt_out));
         try std.testing.expect(wipe.isAllZero(&pt_out));
     }
 
@@ -715,10 +806,28 @@ test "X-Wing, MLKEM768-P256, and DHKEM(P-256) Base-mode round-trips and tamper r
             &pt_out,
         );
         try std.testing.expectEqualSlices(u8, &file_key, opened);
+
+        // Overlapping enc_out with info or ciphertext_out must fail.
+        try std.testing.expectError(
+            error.OverlappingBuffers,
+            DhkemP256.sealBaseDeterministic(&pk_r, enc[0..4], "", &file_key, &ikm_e, &enc, &ct_buf),
+        );
+        try std.testing.expectError(
+            error.OverlappingBuffers,
+            DhkemP256.sealBaseDeterministic(&pk_r, "info", "", &file_key, &ikm_e, &enc, enc[0 .. file_key.len + TAG_LEN]),
+        );
     }
 }
 
-test "Context enforces role separation, sequence limit, overlap checks, and exportSecret" {
+test "Context rejects uninitialized/deinited use, enforces role/seq/export bounds" {
+    // Uninitialized Context.empty must reject seal, open, and exportSecret.
+    var empty_ctx: Context = .empty;
+    var buf: [64]u8 = undefined;
+    var exp_small: [32]u8 = undefined;
+    try std.testing.expectError(error.UninitializedContext, empty_ctx.seal("", "hi", &buf));
+    try std.testing.expectError(error.UninitializedContext, empty_ctx.open("", buf[0..TAG_LEN], &buf));
+    try std.testing.expectError(error.UninitializedContext, empty_ctx.exportSecret("ctx", &exp_small));
+
     const raw_ss: [32]u8 = @splat(0x44);
     var ss: wipe.Secret(32) = .empty;
     defer ss.deinit();
@@ -732,7 +841,6 @@ test "Context enforces role separation, sequence limit, overlap checks, and expo
     defer ctx_r.deinit();
     try ctx_r.initFromSharedSecret(.mlkem768_x25519, .recipient, &ss, "test-info");
 
-    var buf: [64]u8 = undefined;
     try std.testing.expectError(error.InvalidRole, ctx_s.open("", buf[0..TAG_LEN], &buf));
     try std.testing.expectError(error.InvalidRole, ctx_r.seal("", "hi", &buf));
     try std.testing.expectError(error.OverlappingBuffers, ctx_s.seal("", buf[0..4], &buf));
@@ -743,6 +851,19 @@ test "Context enforces role separation, sequence limit, overlap checks, and expo
     try ctx_r.exportSecret("ctx", &exp_r);
     try std.testing.expectEqualSlices(u8, &exp_s, &exp_r);
 
+    // Maximum HKDF-SHA256 export lengths (8128 and 8160) must succeed without counter overflow,
+    // while 8161 must return OutputTooLarge.
+    var max_export: [MAX_EXPORT_LEN + 1]u8 = undefined;
+    try ctx_s.exportSecret("max", max_export[0..8128]);
+    try ctx_s.exportSecret("max", max_export[0..MAX_EXPORT_LEN]);
+    try std.testing.expectError(error.OutputTooLarge, ctx_s.exportSecret("max", &max_export));
+
     ctx_s.seq = std.math.maxInt(u64);
     try std.testing.expectError(error.MessageLimitReached, ctx_s.seal("", "x", &buf));
+
+    // After deinit(), sender context must reject seal/open/exportSecret.
+    ctx_s.deinit();
+    try std.testing.expectError(error.UninitializedContext, ctx_s.seal("", "hi", &buf));
+    try std.testing.expectError(error.UninitializedContext, ctx_s.open("", buf[0..TAG_LEN], &buf));
+    try std.testing.expectError(error.UninitializedContext, ctx_s.exportSecret("ctx", &exp_small));
 }
