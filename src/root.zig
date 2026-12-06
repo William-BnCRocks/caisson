@@ -1,6 +1,7 @@
 pub const wipe = @import("wipe.zig");
 pub const bech32 = @import("bech32.zig");
 pub const hpke = @import("hpke.zig");
+pub const stanza = @import("stanza.zig");
 
 pub const version = "0.1.0-dev";
 
@@ -15,4 +16,5 @@ test "caisson root compiles and exposes version" {
     _ = wipe;
     _ = bech32;
     _ = hpke;
+    _ = stanza;
 }
