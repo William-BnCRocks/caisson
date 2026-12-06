@@ -1,0 +1,14 @@
+.zig-cache/
+zig-out/
+zig-pkg/
+*.o
+*.a
+*.exe
+*.pdb
+*.age
+*.key
+.env
+.env.*
+!.env.example
+.DS_Store
+Thumbs.db

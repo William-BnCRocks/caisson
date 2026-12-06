@@ -1,2 +1,49 @@
-# caisson
-Post-quantum age encryption, environment secrets runner, and secret-blind capability vault in Zig.
+# Caisson
+
+A post-quantum secrets vault, environment runner, and file-sealing library written in Zig for developers and infrastructure teams.
+
+Instead of leaving plaintext `.env` files on disk, shelling out to external encryption CLIs on servers, or handing raw API keys to coding agents, Caisson seals backups and secrets into standard post-quantum `age` files and delivers them only where they belong. Every sealed file stays compatible with standard `age` and hardware-key recovery tools even if your stack is gone.
+
+## What Caisson Does
+
+- **Post-Quantum Sealing in Pure Zig:** Encrypt and decrypt files to `age1pq1...` and hardware-backed `age1tagpq1...` recipients using Zig's standard library cryptography with zero external runtime dependencies.
+- **In-Memory Environment Runner:** Run services and scripts with decrypted secrets injected directly into process memory, leaving no plaintext `.env` files on disk.
+- **Secret-Blind Capability Proxy (Planned):** Give local processes and AI agents opaque handle tokens instead of raw API keys, injecting real credentials only on allowlisted outbound hosts.
+- **Verified Against Reference Oracles:** Test every wire framing path against official C2SP `age` test vectors and live `age` decryption round-trips.
+
+## Status & Requirements
+
+Early development (`v0.1.0` in progress). Requires **Zig 0.17.1+**.
+
+## Quick Start
+
+```sh
+git clone https://github.com/William-BnCRocks/caisson.git
+cd caisson
+zig build audit -j2 --summary all
+zig build test
+```
+
+Embed Caisson in a Zig project:
+
+```zig
+const caisson = @import("caisson");
+
+var writer = try caisson.encrypt.initWriter(out_writer, &.{recipient});
+try writer.writeAll(plaintext);
+try writer.finish();
+```
+
+## Roadmap
+
+1. **v0.1.0:** Pure-Zig post-quantum `age` v1.3 sealing kernel (`age1pq1...` and `age1tagpq1...`), thin `caisson seal` / `caisson run` CLI, and full test-vector and oracle verification.
+2. **v0.2.0:** Local secret-blind capability daemon and HTTP header-injection proxy for allowlisted outbound hosts.
+3. **v0.3.0:** Optional local desktop vault UI and passkey integration over the same encrypted store.
+
+## Security
+
+See [SECURITY.md](SECURITY.md) for vulnerability reporting.
+
+## License
+
+MIT. See [LICENSE](LICENSE).
