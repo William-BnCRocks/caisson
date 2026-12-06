@@ -88,6 +88,34 @@ fn scanDir(
     return violations;
 }
 
+/// Returns the byte index of the first `//` comment token outside string literals.
+fn findLineComment(line: []const u8) ?usize {
+    var in_string = false;
+    var escaped = false;
+    var i: usize = 0;
+    while (i < line.len) : (i += 1) {
+        const c = line[i];
+        if (in_string) {
+            if (escaped) {
+                escaped = false;
+            } else if (c == '\\') {
+                escaped = true;
+            } else if (c == '"') {
+                in_string = false;
+            }
+            continue;
+        }
+        if (c == '"') {
+            in_string = true;
+            continue;
+        }
+        if (c == '/' and i + 1 < line.len and line[i + 1] == '/') {
+            return i;
+        }
+    }
+    return null;
+}
+
 fn checkFile(
     path: []const u8,
     content: []const u8,
@@ -105,9 +133,14 @@ fn checkFile(
         const line = std.mem.trimEnd(u8, raw_line, "\r");
         const trimmed = std.mem.trimStart(u8, line, " \t");
 
+        // Skip Zig multiline string literal lines (`\\...`).
+        if (std.mem.startsWith(u8, trimmed, "\\\\")) continue;
+
+        const comment_idx = findLineComment(line);
+
         if (!skip_self_markers) {
-            if (std.mem.indexOf(u8, trimmed, "//")) |idx| {
-                const comment = std.mem.trimStart(u8, trimmed[idx + 2 ..], " \t/");
+            if (comment_idx) |idx| {
+                const comment = std.mem.trimStart(u8, line[idx + 2 ..], " \t/");
                 for (workaround_markers) |marker| {
                     if (startsWithIgnoreCase(comment, marker)) {
                         try stderr.print(
@@ -120,8 +153,8 @@ fn checkFile(
             }
         }
 
-        if (enforce_kernel_purity and !std.mem.startsWith(u8, trimmed, "//")) {
-            const code_part = if (std.mem.indexOf(u8, line, "//")) |idx| line[0..idx] else line;
+        if (enforce_kernel_purity) {
+            const code_part = if (comment_idx) |idx| line[0..idx] else line;
             for (forbidden_kernel_tokens) |tok| {
                 if (std.mem.indexOf(u8, code_part, tok) != null) {
                     try stderr.print(
@@ -151,7 +184,8 @@ fn checkZonDependenciesContent(
     var lines = std.mem.splitScalar(u8, content, '\n');
     while (lines.next()) |raw_line| {
         line_no += 1;
-        const line = if (std.mem.indexOf(u8, raw_line, "//")) |idx| raw_line[0..idx] else raw_line;
+        const trimmed = std.mem.trimEnd(u8, raw_line, "\r");
+        const line = if (findLineComment(trimmed)) |idx| trimmed[0..idx] else trimmed;
 
         var scan_slice = line;
         if (!in_deps) {
@@ -164,9 +198,25 @@ fn checkZonDependenciesContent(
             }
         }
 
+        var in_string = false;
+        var escaped = false;
         var i: usize = 0;
         while (i < scan_slice.len) : (i += 1) {
             const c = scan_slice[i];
+            if (in_string) {
+                if (escaped) {
+                    escaped = false;
+                } else if (c == '\\') {
+                    escaped = true;
+                } else if (c == '"') {
+                    in_string = false;
+                }
+                continue;
+            }
+            if (c == '"') {
+                in_string = true;
+                continue;
+            }
             if (c == '{') {
                 dep_depth += 1;
                 if (dep_depth == 2) {
@@ -215,22 +265,30 @@ test "checkFile rejects forbidden kernel symbol and accepts clean kernel" {
     const bad_count = try checkFile("src/bad.zig", bad, true, &w);
     try std.testing.expectEqual(@as(usize, 1), bad_count);
 
+    // Forbidden symbol after a URL string containing `//` must still be caught.
+    w = .fixed(&out_buf);
+    const bad_after_url = "const u = \"https://example.com\"; std.process.exit(1);\n";
+    try std.testing.expectEqual(@as(usize, 1), try checkFile("src/bad.zig", bad_after_url, true, &w));
+
     w = .fixed(&out_buf);
     const good = "const std = @import(\"std\");\npub fn f(buf: []u8) void { std.crypto.secureZero(u8, buf); }\n";
     const good_count = try checkFile("src/good.zig", good, true, &w);
     try std.testing.expectEqual(@as(usize, 0), good_count);
 }
 
-test "checkFile rejects workaround comments" {
+test "checkFile rejects workaround comments but ignores string literals" {
     var out_buf: [512]u8 = undefined;
     var w: Io.Writer = .fixed(&out_buf);
 
     const bad = "const x = 1; // workaround: fix later\n";
-    const bad_count = try checkFile("src/bad.zig", bad, true, &w);
-    try std.testing.expectEqual(@as(usize, 1), bad_count);
+    try std.testing.expectEqual(@as(usize, 1), try checkFile("src/bad.zig", bad, true, &w));
+
+    w = .fixed(&out_buf);
+    const url_in_str = "const u = \"https://hack.example.com\";\n";
+    try std.testing.expectEqual(@as(usize, 0), try checkFile("src/good.zig", url_in_str, true, &w));
 }
 
-test "checkZonDependenciesContent rejects non-lazy dep (multiline and inline) and accepts lazy dep" {
+test "checkZonDependenciesContent rejects non-lazy dep (multiline, inline HTTPS, spoofed string) and accepts lazy dep" {
     var out_buf: [512]u8 = undefined;
     var w: Io.Writer = .fixed(&out_buf);
 
@@ -246,8 +304,12 @@ test "checkZonDependenciesContent rejects non-lazy dep (multiline and inline) an
     try std.testing.expectEqual(@as(usize, 1), try checkZonDependenciesContent("build.zig.zon", bad_zon, &w));
 
     w = .fixed(&out_buf);
-    const bad_inline = ".{ .dependencies = .{ .foo = .{ .path = \"../foo\" } } }";
-    try std.testing.expectEqual(@as(usize, 1), try checkZonDependenciesContent("build.zig.zon", bad_inline, &w));
+    const bad_inline_https = ".{ .dependencies = .{ .foo = .{ .url = \"https://example.com/foo.tar.gz\" } } }";
+    try std.testing.expectEqual(@as(usize, 1), try checkZonDependenciesContent("build.zig.zon", bad_inline_https, &w));
+
+    w = .fixed(&out_buf);
+    const bad_spoofed_lazy = ".{ .dependencies = .{ .foo = .{ .url = \"https://example.com/.lazy = true\" } } }";
+    try std.testing.expectEqual(@as(usize, 1), try checkZonDependenciesContent("build.zig.zon", bad_spoofed_lazy, &w));
 
     w = .fixed(&out_buf);
     const good_zon =
