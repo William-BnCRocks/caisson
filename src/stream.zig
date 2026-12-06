@@ -92,18 +92,27 @@ pub fn decryptedPayloadLen(payload_len: usize) Error!usize {
 }
 
 /// Stateful chunk-by-chunk C2SP age STREAM encryptor (zero heap allocation).
+/// Initialize in place via `var enc: Encryptor = .empty; defer enc.deinit(); enc.init(...)`.
 pub const Encryptor = struct {
     key: wipe.Secret(PAYLOAD_KEY_LEN),
-    chunk_index: u64 = 0,
-    finished: bool = false,
+    chunk_index: u64,
+    finished: bool,
+
+    pub const empty: Encryptor = .{
+        .key = .empty,
+        .chunk_index = 0,
+        .finished = true,
+    };
 
     pub fn init(
+        self: *Encryptor,
         file_key: *const wipe.Secret(stanza.FILE_KEY_LEN),
         nonce: *const [NONCE_LEN]u8,
-    ) Encryptor {
-        var enc = Encryptor{ .key = .empty };
-        derivePayloadKey(file_key, nonce, &enc.key);
-        return enc;
+    ) void {
+        self.key.deinit();
+        self.chunk_index = 0;
+        self.finished = false;
+        derivePayloadKey(file_key, nonce, &self.key);
     }
 
     pub fn deinit(self: *Encryptor) void {
@@ -135,13 +144,17 @@ pub const Encryptor = struct {
         if (slicesOverlap(out[0..needed], plaintext)) return error.OverlappingBuffers;
 
         const aead_nonce = makeChunkNonce(self.chunk_index, is_final);
+        var key_copy: [PAYLOAD_KEY_LEN]u8 = undefined;
+        defer wipe.array(PAYLOAD_KEY_LEN, &key_copy);
+        @memcpy(&key_copy, self.key.asSlice());
+
         ChaCha20Poly1305.encrypt(
             out[0..plaintext.len],
             out[plaintext.len..][0..TAG_LEN],
             plaintext,
             "",
             aead_nonce,
-            self.key.asSlice()[0..PAYLOAD_KEY_LEN].*,
+            key_copy,
         );
 
         if (is_final) {
@@ -154,18 +167,27 @@ pub const Encryptor = struct {
 };
 
 /// Stateful chunk-by-chunk C2SP age STREAM decryptor (zero heap allocation).
+/// Initialize in place via `var dec: Decryptor = .empty; defer dec.deinit(); dec.init(...)`.
 pub const Decryptor = struct {
     key: wipe.Secret(PAYLOAD_KEY_LEN),
-    chunk_index: u64 = 0,
-    finished: bool = false,
+    chunk_index: u64,
+    finished: bool,
+
+    pub const empty: Decryptor = .{
+        .key = .empty,
+        .chunk_index = 0,
+        .finished = true,
+    };
 
     pub fn init(
+        self: *Decryptor,
         file_key: *const wipe.Secret(stanza.FILE_KEY_LEN),
         nonce: *const [NONCE_LEN]u8,
-    ) Decryptor {
-        var dec = Decryptor{ .key = .empty };
-        derivePayloadKey(file_key, nonce, &dec.key);
-        return dec;
+    ) void {
+        self.key.deinit();
+        self.chunk_index = 0;
+        self.finished = false;
+        derivePayloadKey(file_key, nonce, &self.key);
     }
 
     pub fn deinit(self: *Decryptor) void {
@@ -199,13 +221,17 @@ pub const Decryptor = struct {
 
         errdefer wipe.slice(out[0..pt_len]);
         const aead_nonce = makeChunkNonce(self.chunk_index, is_final);
+        var key_copy: [PAYLOAD_KEY_LEN]u8 = undefined;
+        defer wipe.array(PAYLOAD_KEY_LEN, &key_copy);
+        @memcpy(&key_copy, self.key.asSlice());
+
         ChaCha20Poly1305.decrypt(
             out[0..pt_len],
             ciphertext[0..pt_len],
             ciphertext[pt_len..][0..TAG_LEN].*,
             "",
             aead_nonce,
-            self.key.asSlice()[0..PAYLOAD_KEY_LEN].*,
+            key_copy,
         ) catch return error.AuthenticationFailed;
 
         if (is_final) {
@@ -235,8 +261,9 @@ pub fn encryptPayload(
     }
 
     @memcpy(out[0..NONCE_LEN], nonce);
-    var enc = Encryptor.init(file_key, nonce);
+    var enc: Encryptor = .empty;
     defer enc.deinit();
+    enc.init(file_key, nonce);
 
     var src_pos: usize = 0;
     var dst_pos: usize = NONCE_LEN;
@@ -276,8 +303,9 @@ pub fn decryptPayload(
     }
 
     const nonce: *const [NONCE_LEN]u8 = payload[0..NONCE_LEN];
-    var dec = Decryptor.init(file_key, nonce);
+    var dec: Decryptor = .empty;
     defer dec.deinit();
+    dec.init(file_key, nonce);
 
     var src_pos: usize = NONCE_LEN;
     var dst_pos: usize = 0;
@@ -359,7 +387,7 @@ test "STREAM payload round-trip across empty, 64 KiB boundary, and multi-chunk s
     try std.testing.expect(wipe.isAllZero(&buf_dec));
 }
 
-test "STREAM rejects truncation, trailing data, chunk reordering, and non-zero empty final chunk" {
+test "STREAM rejects uninitialized/finished use, truncation, reordering, and non-zero empty final chunk" {
     const fk_raw: [stanza.FILE_KEY_LEN]u8 = @splat(0x77);
     var fk: wipe.Secret(stanza.FILE_KEY_LEN) = .empty;
     defer fk.deinit();
@@ -367,8 +395,15 @@ test "STREAM rejects truncation, trailing data, chunk reordering, and non-zero e
 
     const nonce: [NONCE_LEN]u8 = @splat(0x88);
 
-    // Payload shorter than NONCE_LEN + TAG_LEN must fail.
+    // Uninitialized .empty Encryptor/Decryptor must reject chunk operations.
     var out: [64]u8 = undefined;
+    var uninit_enc: Encryptor = .empty;
+    try std.testing.expectError(error.StreamFinished, uninit_enc.encryptChunk("", true, &out));
+    var uninit_dec: Decryptor = .empty;
+    const dummy_tag: [TAG_LEN]u8 = @splat(0);
+    try std.testing.expectError(error.StreamFinished, uninit_dec.decryptChunk(&dummy_tag, true, &out));
+
+    // Payload shorter than NONCE_LEN + TAG_LEN must fail.
     const too_short: [NONCE_LEN + TAG_LEN - 1]u8 = @splat(0);
     try std.testing.expectError(error.InvalidStream, decryptPayload(&fk, &too_short, &out));
 
@@ -379,8 +414,9 @@ test "STREAM rejects truncation, trailing data, chunk reordering, and non-zero e
     );
 
     // Encryptor must also reject empty final chunk when chunk_index > 0.
-    var enc = Encryptor.init(&fk, &nonce);
+    var enc: Encryptor = .empty;
     defer enc.deinit();
+    enc.init(&fk, &nonce);
     const full_pt: [CHUNK_SIZE]u8 = @splat(0x11);
     var chunk0_ct: [ENCRYPTED_CHUNK_SIZE]u8 = undefined;
     _ = try enc.encryptChunk(&full_pt, false, &chunk0_ct);
@@ -388,13 +424,15 @@ test "STREAM rejects truncation, trailing data, chunk reordering, and non-zero e
     try std.testing.expectError(error.EmptyFinalChunk, enc.encryptChunk("", true, &empty_ct));
 
     // Non-final chunk with wrong length must fail InvalidChunkSize.
-    var enc2 = Encryptor.init(&fk, &nonce);
+    var enc2: Encryptor = .empty;
     defer enc2.deinit();
+    enc2.init(&fk, &nonce);
     try std.testing.expectError(error.InvalidChunkSize, enc2.encryptChunk("short", false, &out));
 
     // Replaying chunk 0 as final chunk (truncating stream) must fail AuthenticationFailed (final flag mismatch).
-    var dec = Decryptor.init(&fk, &nonce);
+    var dec: Decryptor = .empty;
     defer dec.deinit();
+    dec.init(&fk, &nonce);
     var chunk0_pt: [CHUNK_SIZE]u8 = @splat(0xee);
     try std.testing.expectError(error.AuthenticationFailed, dec.decryptChunk(&chunk0_ct, true, &chunk0_pt));
     try std.testing.expect(wipe.isAllZero(&chunk0_pt));
