@@ -284,19 +284,20 @@ pub const RevocationStore = struct {
         return out[0..pos];
     }
 
-    /// Decodes a binary revocation store in place into caller-owned `out`.
+    /// Decodes a binary revocation store atomically into caller-owned `out`.
+    /// On any parse or validation error, `out` is left completely untouched so a
+    /// failed reload never drops active revocations or lowers `min_epoch`.
     pub fn decode(data: []const u8, out: *RevocationStore) Error!void {
         if (slicesOverlap(data, std.mem.asBytes(out))) return error.OverlappingBuffers;
-        out.* = .{};
-        errdefer out.* = .{};
 
         const header_len: usize = 4 + 1 + 8 + 2 + 2 + 2;
         if (data.len < header_len) return error.InvalidFormat;
         if (!std.mem.eql(u8, data[0..4], WIRE_MAGIC)) return error.InvalidFormat;
         if (data[4] != WIRE_VERSION) return error.UnsupportedVersion;
 
+        var tmp: RevocationStore = .{};
         var pos: usize = 5;
-        out.min_epoch = std.mem.readInt(u64, data[pos..][0..8], .little);
+        tmp.min_epoch = std.mem.readInt(u64, data[pos..][0..8], .little);
         pos += 8;
         const cap_n: usize = std.mem.readInt(u16, data[pos..][0..2], .little);
         pos += 2;
@@ -316,7 +317,7 @@ pub const RevocationStore = struct {
             pos += CAPSULE_ID_LEN;
             const exp = std.mem.readInt(u64, data[pos..][0..8], .little);
             pos += 8;
-            try out.revokeCapsule(id, exp);
+            try tmp.revokeCapsule(id, exp);
         }
         for (0..run_n) |_| {
             if (pos + 1 > data.len) return error.InvalidFormat;
@@ -327,7 +328,7 @@ pub const RevocationStore = struct {
             pos += len;
             const exp = std.mem.readInt(u64, data[pos..][0..8], .little);
             pos += 8;
-            try out.revokeRunner(s, exp);
+            try tmp.revokeRunner(s, exp);
         }
         for (0..tag_n) |_| {
             if (pos + 1 > data.len) return error.InvalidFormat;
@@ -338,9 +339,10 @@ pub const RevocationStore = struct {
             pos += len;
             const exp = std.mem.readInt(u64, data[pos..][0..8], .little);
             pos += 8;
-            try out.revokeTag(s, exp);
+            try tmp.revokeTag(s, exp);
         }
         if (pos != data.len) return error.InvalidFormat;
+        out.* = tmp;
     }
 };
 
@@ -389,6 +391,12 @@ test "RevocationStore supports capsule, runner, tag, global epoch, auto-pruning,
     const encoded = try store.encode(&wire);
     var restored: RevocationStore = .{};
     try RevocationStore.decode(encoded, &restored);
+    try std.testing.expectEqual(@as(u64, 5), restored.min_epoch);
+    try std.testing.expect(restored.isRevoked(5, &c2, "runner-b", &tags_gmail));
+    try std.testing.expect(restored.isRevoked(5, &c2, "runner-a", &tags_infra));
+
+    // Failed reload into live store must preserve active revocations and min_epoch
+    try std.testing.expectError(error.InvalidFormat, RevocationStore.decode(encoded[0 .. encoded.len - 3], &restored));
     try std.testing.expectEqual(@as(u64, 5), restored.min_epoch);
     try std.testing.expect(restored.isRevoked(5, &c2, "runner-b", &tags_gmail));
     try std.testing.expect(restored.isRevoked(5, &c2, "runner-a", &tags_infra));

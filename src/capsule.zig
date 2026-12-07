@@ -238,7 +238,6 @@ pub const ActionPayload = struct {
     /// 0 = long-term (non-expiring until explicitly revoked).
     expires_at: u64 = 0,
     high_privilege: bool = false,
-    max_uses: u32 = 0,
     require_pop: bool = false,
     pop_ed25519_pk: [POP_PK_LEN]u8 = @splat(0),
 
@@ -268,12 +267,14 @@ pub const ActionPayload = struct {
         self.high_privilege = false;
         self.issued_at = 0;
         self.expires_at = 0;
-        self.max_uses = 0;
     }
 
     pub fn setHeaderName(self: *ActionPayload, src: []const u8) Error!void {
         if (src.len > MAX_HEADER_NAME_LEN) return error.FieldTooLong;
         if (slicesOverlap(src, &self.header_name)) return error.OverlappingBuffers;
+        for (src) |ch| {
+            if (!isHttpTokenChar(ch)) return error.InvalidCapsule;
+        }
         wipe.array(MAX_HEADER_NAME_LEN, &self.header_name);
         if (src.len > 0) @memcpy(self.header_name[0..src.len], src);
         self.header_name_len = @intCast(src.len);
@@ -296,8 +297,9 @@ pub const ActionPayload = struct {
     }
 
     pub fn addAllowedPath(self: *ActionPayload, path: []const u8) Error!void {
-        if (path.len == 0 or path.len > MAX_PATH_LEN or path[0] != '/') return error.InvalidCapsule;
-        if (containsDotDot(path)) return error.InvalidCapsule;
+        if (path.len == 0 or path.len > MAX_PATH_LEN) return error.InvalidCapsule;
+        if (std.mem.indexOfAny(u8, path, "?#") != null) return error.InvalidCapsule;
+        if (!isSafePath(path)) return error.InvalidCapsule;
         const cur = @min(@as(usize, self.path_count), MAX_ALLOWED_PATHS);
         if (cur >= MAX_ALLOWED_PATHS) return error.TooManyCaveats;
         self.allowed_paths[cur] = .{ .len = @intCast(path.len) };
@@ -305,7 +307,7 @@ pub const ActionPayload = struct {
         self.path_count = @intCast(cur + 1);
     }
 
-    /// Evaluates method, host, and path-prefix caveats (fail closed on traversal).
+    /// Evaluates method, host, and path-prefix caveats (fail closed on sibling routes and traversal).
     pub fn evaluateRequest(self: *const ActionPayload, method: []const u8, host: []const u8, path: []const u8) Error!void {
         if (!self.method_mask.allows(method)) return error.MethodDenied;
 
@@ -319,12 +321,11 @@ pub const ActionPayload = struct {
         }
         if (!host_ok) return error.HostDenied;
 
-        if (path.len == 0 or path[0] != '/' or containsDotDot(path)) return error.PathDenied;
+        if (!isSafePath(path)) return error.PathDenied;
         var path_ok = false;
         const p_n = @min(@as(usize, self.path_count), MAX_ALLOWED_PATHS);
         for (self.allowed_paths[0..p_n]) |*slot| {
-            const prefix = slot.slice();
-            if (std.mem.startsWith(u8, path, prefix)) {
+            if (pathMatchesPrefix(path, slot.slice())) {
                 path_ok = true;
                 break;
             }
@@ -333,12 +334,57 @@ pub const ActionPayload = struct {
     }
 };
 
-fn containsDotDot(path: []const u8) bool {
-    var it = std.mem.splitScalar(u8, path, '/');
-    while (it.next()) |seg| {
-        if (std.mem.eql(u8, seg, "..")) return true;
+fn isHttpTokenChar(ch: u8) bool {
+    return (ch >= 'a' and ch <= 'z') or
+        (ch >= 'A' and ch <= 'Z') or
+        (ch >= '0' and ch <= '9') or
+        switch (ch) {
+            '!', '#', '$', '%', '&', '\'', '*', '+', '-', '.', '^', '_', '`', '|', '~' => true,
+            else => false,
+        };
+}
+
+fn hexNibble(ch: u8) ?u8 {
+    return switch (ch) {
+        '0'...'9' => ch - '0',
+        'a'...'f' => ch - 'a' + 10,
+        'A'...'F' => ch - 'A' + 10,
+        else => null,
+    };
+}
+
+fn isSafePath(path: []const u8) bool {
+    if (path.len == 0 or path[0] != '/') return false;
+    for (path) |ch| {
+        if (ch < 0x20 or ch == 0x7f or ch == '\\') return false;
     }
-    return false;
+    const path_only = path[0 .. std.mem.indexOfAny(u8, path, "?#") orelse path.len];
+    var it = std.mem.splitScalar(u8, path_only, '/');
+    while (it.next()) |seg| {
+        if (std.mem.eql(u8, seg, ".") or std.mem.eql(u8, seg, "..")) return false;
+    }
+    var i: usize = 0;
+    while (i < path_only.len) : (i += 1) {
+        if (path_only[i] == '%') {
+            if (i + 2 >= path_only.len) return false;
+            const hi = hexNibble(path_only[i + 1]) orelse return false;
+            const lo = hexNibble(path_only[i + 2]) orelse return false;
+            const decoded: u8 = (hi << 4) | lo;
+            if (decoded == '.' or decoded == '/' or decoded == '\\' or decoded == '%' or decoded < 0x20 or decoded == 0x7f) {
+                return false;
+            }
+            i += 2;
+        }
+    }
+    return true;
+}
+
+fn pathMatchesPrefix(path: []const u8, prefix: []const u8) bool {
+    if (prefix.len == 0) return false;
+    const path_only = path[0 .. std.mem.indexOfAny(u8, path, "?#") orelse path.len];
+    if (!std.mem.startsWith(u8, path_only, prefix)) return false;
+    if (prefix[prefix.len - 1] == '/') return true;
+    return path_only.len == prefix.len or path_only[prefix.len] == '/';
 }
 
 fn appendU16(out: []u8, pos: *usize, data: []const u8) Error!void {
@@ -365,7 +411,13 @@ fn encodeActionPayload(p: *const ActionPayload, header_hash: *const [HEADER_HASH
     var pos: usize = 0;
     errdefer wipe.slice(out[0..pos]);
 
-    const fixed = HEADER_HASH_LEN + 8 + 8 + 1 + 4 + 1 + POP_PK_LEN + 1 + 1;
+    const hdr_name = p.headerNameSlice();
+    if (p.inject_mode == .custom_header and hdr_name.len == 0) return error.InvalidCapsule;
+    for (hdr_name) |ch| {
+        if (!isHttpTokenChar(ch)) return error.InvalidCapsule;
+    }
+
+    const fixed = HEADER_HASH_LEN + 8 + 8 + 1 + 1 + POP_PK_LEN + 1 + 1;
     if (out.len < fixed) return error.OutputTooSmall;
 
     @memcpy(out[pos..][0..HEADER_HASH_LEN], header_hash);
@@ -376,8 +428,6 @@ fn encodeActionPayload(p: *const ActionPayload, header_hash: *const [HEADER_HASH
     pos += 8;
     out[pos] = @intFromBool(p.high_privilege);
     pos += 1;
-    std.mem.writeInt(u32, out[pos..][0..4], p.max_uses, .little);
-    pos += 4;
     out[pos] = @intFromBool(p.require_pop);
     pos += 1;
     @memcpy(out[pos..][0..POP_PK_LEN], &p.pop_ed25519_pk);
@@ -387,7 +437,7 @@ fn encodeActionPayload(p: *const ActionPayload, header_hash: *const [HEADER_HASH
     out[pos] = @backingInt(p.inject_mode);
     pos += 1;
 
-    try appendU16(out, &pos, p.headerNameSlice());
+    try appendU16(out, &pos, hdr_name);
 
     const h_n = @min(@as(usize, p.host_count), MAX_ALLOWED_HOSTS);
     if (pos + 1 > out.len) return error.OutputTooSmall;
@@ -416,7 +466,7 @@ fn decodeActionPayload(src: []const u8, out: *ActionPayload) Error!void {
     out.* = .{};
     errdefer out.deinit();
 
-    const fixed = HEADER_HASH_LEN + 8 + 8 + 1 + 4 + 1 + POP_PK_LEN + 1 + 1;
+    const fixed = HEADER_HASH_LEN + 8 + 8 + 1 + 1 + POP_PK_LEN + 1 + 1;
     if (src.len < fixed) return error.InvalidCapsule;
 
     var pos: usize = 0;
@@ -429,8 +479,6 @@ fn decodeActionPayload(src: []const u8, out: *ActionPayload) Error!void {
     if (src[pos] > 1) return error.InvalidCapsule;
     out.high_privilege = src[pos] == 1;
     pos += 1;
-    out.max_uses = std.mem.readInt(u32, src[pos..][0..4], .little);
-    pos += 4;
     if (src[pos] > 1) return error.InvalidCapsule;
     out.require_pop = src[pos] == 1;
     pos += 1;
@@ -441,7 +489,9 @@ fn decodeActionPayload(src: []const u8, out: *ActionPayload) Error!void {
     out.inject_mode = try InjectMode.fromByte(src[pos]);
     pos += 1;
 
-    try out.setHeaderName(try readU16(src, &pos, MAX_HEADER_NAME_LEN));
+    const decoded_hdr_name = try readU16(src, &pos, MAX_HEADER_NAME_LEN);
+    if (out.inject_mode == .custom_header and decoded_hdr_name.len == 0) return error.InvalidCapsule;
+    try out.setHeaderName(decoded_hdr_name);
 
     if (pos + 1 > src.len) return error.InvalidCapsule;
     const h_n: usize = src[pos];
@@ -476,7 +526,13 @@ pub fn sealCapsuleDeterministic(
     encaps_seeds: []const wipe.Secret(bundle.ENCAPS_SEED_LEN),
     out: []u8,
 ) Error![]u8 {
-    if (slicesOverlap(std.mem.asBytes(header), out) or slicesOverlap(std.mem.asBytes(payload), out)) {
+    if (slicesOverlap(std.mem.asBytes(header), out) or
+        slicesOverlap(std.mem.asBytes(payload), out) or
+        slicesOverlap(std.mem.sliceAsBytes(broker_recipients), out) or
+        slicesOverlap(file_key.asSlice(), out) or
+        slicesOverlap(payload_nonce, out) or
+        slicesOverlap(std.mem.sliceAsBytes(encaps_seeds), out))
+    {
         return error.OverlappingBuffers;
     }
 
@@ -545,6 +601,10 @@ pub fn unsealCheckedXWing(
         return error.OverlappingBuffers;
     }
 
+    out_payload.deinit();
+    out_payload.* = .{};
+    errdefer out_payload.deinit();
+
     const hdr_bytes = try peekHeader(capsule_bytes, out_header);
     var tag_slices_buf: [revocation.MAX_CLASS_TAGS][]const u8 = undefined;
     const tags = out_header.tagSlices(&tag_slices_buf);
@@ -559,7 +619,6 @@ pub fn unsealCheckedXWing(
     const plain = try vault.decodePaddedFrame(.record, frame);
 
     try decodeActionPayload(plain, out_payload);
-    errdefer out_payload.deinit();
 
     var actual_hdr_hash: [HEADER_HASH_LEN]u8 = undefined;
     std.crypto.hash.Blake3.hash(hdr_bytes, &actual_hdr_hash, .{});
@@ -684,13 +743,40 @@ test "Action Capsule seal, pre-unseal revocation, header tamper rejection, cavea
     const sig_bytes = sig.toBytes();
     try verifyPop(&out_pay, &out_hdr.capsule_id, "GET", "gmail.googleapis.com", "/gmail/v1/users/me/messages/123", 1_700_001_000, &pop_nonce, &sig_bytes, 1_700_001_005, 60);
 
-    // Tampering outer header fails closed with HeaderTampered
+    // Sibling routes, percent-encoded traversal, backslashes, and control chars must fail closed
+    try out_pay.evaluateRequest("GET", "gmail.googleapis.com", "/gmail/v1/users/me/messages");
+    try out_pay.evaluateRequest("GET", "gmail.googleapis.com", "/gmail/v1/users/me/messages?q=unread");
+    try std.testing.expectError(error.PathDenied, out_pay.evaluateRequest("GET", "gmail.googleapis.com", "/gmail/v1/users/me/messages-admin"));
+    try std.testing.expectError(error.PathDenied, out_pay.evaluateRequest("GET", "gmail.googleapis.com", "/gmail/v1/users/me/messages/%2e%2e/settings"));
+    try std.testing.expectError(error.PathDenied, out_pay.evaluateRequest("GET", "gmail.googleapis.com", "/gmail/v1/users/me/messages/%2E%2E/settings"));
+    try std.testing.expectError(error.PathDenied, out_pay.evaluateRequest("GET", "gmail.googleapis.com", "/gmail/v1/users/me/messages/%2fadmin"));
+    try std.testing.expectError(error.PathDenied, out_pay.evaluateRequest("GET", "gmail.googleapis.com", "/gmail/v1/users/me/messages\\admin"));
+
+    // Custom header name must reject CRLF, colons, spaces, and control characters
+    try std.testing.expectError(error.InvalidCapsule, out_pay.setHeaderName("X-Api-Key: a\r\nX-Admin"));
+    try std.testing.expectError(error.InvalidCapsule, out_pay.setHeaderName("X Bad"));
+    try out_pay.setHeaderName("X-Api-Key");
+
+    // Sealing must reject file_key overlapping outer header prefix of `out` without mutating it
+    var alias_buf: [vault.MAX_BUCKET_LEN + 4096]u8 = @splat(0x42);
+    const aliased_fk: *const wipe.Secret(stanza.FILE_KEY_LEN) = @ptrCast(&alias_buf[0]);
+    try std.testing.expectError(
+        error.OverlappingBuffers,
+        sealCapsuleDeterministic(&hdr, &payload, &recipients, aliased_fk, &nonce_stream, &seeds, &alias_buf),
+    );
+    try std.testing.expectEqual(@as(u8, 0x42), alias_buf[0]);
+
+    // Tampering outer header fails closed with HeaderTampered and wipes out_pay
     var tampered_wire: [vault.MAX_BUCKET_LEN + 4096]u8 = undefined;
     @memcpy(tampered_wire[0..capsule_bytes.len], capsule_bytes);
     tampered_wire[7] ^= 0x01; // flip a byte in outer capsule_id
     try std.testing.expectError(error.HeaderTampered, unsealCheckedXWing(tampered_wire[0..capsule_bytes.len], &rev, 1_700_001_000, &sk_broker, &out_hdr, &out_pay));
+    try std.testing.expectEqual(@as(usize, 0), out_pay.secret.len);
 
-    // Tag-based revocation rejects before unseal
+    // Re-unseal valid capsule, then verify early Revoked error wipes stale secret in out_payload
+    try unsealCheckedXWing(capsule_bytes, &rev, 1_700_001_000, &sk_broker, &out_hdr, &out_pay);
+    try std.testing.expectEqualStrings("1//refresh-token-secret", out_pay.secret.slice());
     try rev.revokeTag("gmail", 0);
     try std.testing.expectError(error.Revoked, unsealCheckedXWing(capsule_bytes, &rev, 1_700_001_000, &sk_broker, &out_hdr, &out_pay));
+    try std.testing.expectEqual(@as(usize, 0), out_pay.secret.len);
 }
