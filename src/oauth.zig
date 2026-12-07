@@ -12,7 +12,7 @@ pub const MAX_TOKEN_LEN: usize = 2048;
 pub const MAX_ACCESS_CACHE_ENTRIES: usize = 16;
 pub const MAX_REFRESH_LEASES: usize = 12;
 pub const LEASE_WIRE_MAGIC = "COL1";
-pub const LEASE_WIRE_VERSION: u8 = 1;
+pub const LEASE_WIRE_VERSION: u8 = 2;
 pub const MAX_LEASE_WIRE_LEN: usize = vault.MAX_BUCKET_LEN - vault.FRAME_HEADER_LEN;
 pub const MAX_JSON_NESTING: usize = 16;
 
@@ -191,13 +191,14 @@ pub const AccessTokenCache = struct {
     }
 
     pub fn purgeCapsule(self: *AccessTokenCache, capsule_id: *const revocation.CapsuleId) bool {
+        var purged = false;
         for (&self.entries) |*slot| {
             if (slot.active and std.mem.eql(u8, &slot.header.capsule_id, capsule_id)) {
                 slot.deinit();
-                return true;
+                purged = true;
             }
         }
-        return false;
+        return purged;
     }
 
     pub fn purgeExpired(self: *AccessTokenCache, now_unix: u64) usize {
@@ -345,13 +346,14 @@ pub const RefreshLeaseStore = struct {
     }
 
     pub fn purgeCapsule(self: *RefreshLeaseStore, capsule_id: *const revocation.CapsuleId) bool {
+        var purged = false;
         for (&self.leases) |*slot| {
             if (slot.active and std.mem.eql(u8, &slot.header.capsule_id, capsule_id)) {
                 slot.deinit();
-                return true;
+                purged = true;
             }
         }
-        return false;
+        return purged;
     }
 
     pub fn purgeRevoked(self: *RefreshLeaseStore, revocations: *const revocation.RevocationStore) usize {
@@ -943,4 +945,38 @@ test "OAuth form encoding and zero-heap JSON token response parsing" {
     var decoded: RefreshLeaseStore = .{};
     defer decoded.deinit();
     try std.testing.expectError(error.InvalidFormat, RefreshLeaseStore.decodePlaintext(encoded, &decoded));
+}
+
+test "purgeCapsule wipes all digest variants and v1 lease blobs return UnsupportedVersion" {
+    var cache: AccessTokenCache = .{};
+    defer cache.deinit();
+    var store: RefreshLeaseStore = .{};
+    defer store.deinit();
+
+    var hdr: capsule.CapsuleHeader = .{ .capsule_id = @splat(0x77), .epoch = 1 };
+    try hdr.setRunnerId("runner-multi-01");
+    const d1: [32]u8 = @splat(0x01);
+    const d2: [32]u8 = @splat(0x02);
+
+    try cache.putBound(&hdr, &d1, "ya29.tok1", 1_700_003_600, 1_700_000_000);
+    try cache.putBound(&hdr, &d2, "ya29.tok2", 1_700_003_600, 1_700_000_000);
+    try std.testing.expectEqual(@as(usize, 2), cache.activeCount());
+    try std.testing.expect(cache.purgeCapsule(&hdr.capsule_id));
+    try std.testing.expectEqual(@as(usize, 0), cache.activeCount());
+    try std.testing.expect(cache.getValidBound(&hdr.capsule_id, &d1, 1_700_001_000, 60) == null);
+    try std.testing.expect(cache.getValidBound(&hdr.capsule_id, &d2, 1_700_001_000, 60) == null);
+
+    _ = try store.setBound(&hdr, &d1, "rt_d1", 1_700_000_000);
+    _ = try store.setBound(&hdr, &d2, "rt_d2", 1_700_000_000);
+    try std.testing.expectEqual(@as(usize, 2), store.activeCount());
+    try std.testing.expect(store.purgeCapsule(&hdr.capsule_id));
+    try std.testing.expectEqual(@as(usize, 0), store.activeCount());
+    try std.testing.expect(store.getBound(&hdr.capsule_id, &d1) == null);
+    try std.testing.expect(store.getBound(&hdr.capsule_id, &d2) == null);
+
+    // Legacy v1 COL1 blob must fail with UnsupportedVersion rather than InvalidFormat
+    const legacy_v1 = [_]u8{ 'C', 'O', 'L', '1', 1, 0, 0 };
+    var out_store: RefreshLeaseStore = .{};
+    defer out_store.deinit();
+    try std.testing.expectError(error.UnsupportedVersion, RefreshLeaseStore.decodePlaintext(&legacy_v1, &out_store));
 }

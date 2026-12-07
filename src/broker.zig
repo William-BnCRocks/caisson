@@ -65,18 +65,29 @@ pub const PopReplayEntry = struct {
     active: bool = false,
     capsule_digest: [32]u8 = @splat(0),
     nonce: [capsule.POP_NONCE_LEN]u8 = @splat(0),
-    expires_at: u64 = 0,
+    proof_timestamp_unix: u64 = 0,
+    /// Last Unix second (inclusive) during which the proof remains valid.
+    valid_until_unix: u64 = 0,
 };
 
 /// Fixed-capacity replay cache keyed by `(capsule_digest, nonce)`.
+/// Retains each nonce strictly past `proof_timestamp_unix + max_pop_skew_secs`
+/// and tracks `pruned_up_to_ts` so neither backward clock steps nor later
+/// skew widening can admit a previously pruned proof.
 /// Fails closed with `error.StoreFull` if full of unexpired nonces.
 pub const PopReplayCache = struct {
     entries: [MAX_POP_REPLAY_ENTRIES]PopReplayEntry = @splat(.{}),
+    has_pruned: bool = false,
+    pruned_up_to_ts: u64 = 0,
 
     pub fn pruneExpired(self: *PopReplayCache, now_unix: u64) usize {
         var pruned: usize = 0;
         for (&self.entries) |*slot| {
-            if (slot.active and slot.expires_at <= now_unix) {
+            if (slot.active and now_unix > slot.valid_until_unix) {
+                if (!self.has_pruned or slot.proof_timestamp_unix > self.pruned_up_to_ts) {
+                    self.pruned_up_to_ts = slot.proof_timestamp_unix;
+                    self.has_pruned = true;
+                }
                 slot.* = .{};
                 pruned += 1;
             }
@@ -84,14 +95,17 @@ pub const PopReplayCache = struct {
         return pruned;
     }
 
-    pub fn checkAndRecord(
+    pub fn check(
         self: *PopReplayCache,
         capsule_digest: *const [32]u8,
         nonce: *const [capsule.POP_NONCE_LEN]u8,
+        proof_timestamp_unix: u64,
         now_unix: u64,
-        ttl_secs: u64,
     ) Error!void {
         _ = self.pruneExpired(now_unix);
+        if (self.has_pruned and proof_timestamp_unix <= self.pruned_up_to_ts) {
+            return error.PopReplay;
+        }
         for (&self.entries) |*slot| {
             if (slot.active and
                 std.crypto.timing_safe.eql([32]u8, slot.capsule_digest, capsule_digest.*) and
@@ -100,19 +114,42 @@ pub const PopReplayCache = struct {
                 return error.PopReplay;
             }
         }
-        const exp = std.math.add(u64, now_unix, @max(ttl_secs, 1)) catch std.math.maxInt(u64);
+    }
+
+    pub fn record(
+        self: *PopReplayCache,
+        capsule_digest: *const [32]u8,
+        nonce: *const [capsule.POP_NONCE_LEN]u8,
+        proof_timestamp_unix: u64,
+        now_unix: u64,
+        max_pop_skew_secs: u64,
+    ) Error!void {
+        try self.check(capsule_digest, nonce, proof_timestamp_unix, now_unix);
+        const valid_until = std.math.add(u64, proof_timestamp_unix, max_pop_skew_secs) catch std.math.maxInt(u64);
         for (&self.entries) |*slot| {
             if (!slot.active) {
                 slot.* = .{
                     .active = true,
                     .capsule_digest = capsule_digest.*,
                     .nonce = nonce.*,
-                    .expires_at = exp,
+                    .proof_timestamp_unix = proof_timestamp_unix,
+                    .valid_until_unix = valid_until,
                 };
                 return;
             }
         }
         return error.StoreFull;
+    }
+
+    pub fn checkAndRecord(
+        self: *PopReplayCache,
+        capsule_digest: *const [32]u8,
+        nonce: *const [capsule.POP_NONCE_LEN]u8,
+        proof_timestamp_unix: u64,
+        now_unix: u64,
+        max_pop_skew_secs: u64,
+    ) Error!void {
+        return self.record(capsule_digest, nonce, proof_timestamp_unix, now_unix, max_pop_skew_secs);
     }
 };
 
@@ -798,8 +835,7 @@ pub fn prepareAuthorizedRequest(
             out_audit.decision = .deny_pop;
             return error.InvalidPop;
         };
-        const replay_ttl = std.math.mul(u64, policy.max_pop_skew_secs, 2) catch std.math.maxInt(u64);
-        pop_replay.checkAndRecord(&capsule_digest, &proof.nonce, now_unix, replay_ttl) catch |err| {
+        pop_replay.check(&capsule_digest, &proof.nonce, proof.timestamp_unix, now_unix) catch |err| {
             out_audit.decision = .deny_pop;
             return err;
         };
@@ -961,6 +997,17 @@ pub fn prepareAuthorizedRequest(
     try appendBytes(out_wire, &pos, ": ");
     try appendBytes(out_wire, &pos, inj_val);
     try appendBytes(out_wire, &pos, "\r\n\r\n");
+
+    // Commit PoP nonce only when a request is actually forwarded so
+    // `.needs_oauth_refresh` and pre-forwarding errors (e.g. `OutputTooSmall`)
+    // do not consume the proof before the caller can retry.
+    if (payload.require_pop) {
+        const proof = pop.?;
+        pop_replay.record(&capsule_digest, &proof.nonce, proof.timestamp_unix, now_unix, policy.max_pop_skew_secs) catch |err| {
+            out_audit.decision = .deny_pop;
+            return err;
+        };
+    }
 
     out_audit.decision = .allow;
     out_plan.action = .forward_request;
@@ -1232,6 +1279,9 @@ test "broker sans-IO injection enforces SSRF, ports, PoP replay, capsule-bound O
     var cap1_digest: [32]u8 = undefined;
     computeCapsuleDigest(cap1, &cap1_digest);
     try access_cache.putBound(&hdr, &cap1_digest, "ya29.cap1_token", 1_700_005_000, 1_700_000_000);
+    // Positive check: cap1 forwards its own bound token
+    const cap1_req = try prepareAuthorizedRequest(cap1, &rev, &access_cache, &lease_store, &pop_replay, &sk_broker, .{}, 1_700_001_002, "GET", "https://api.example.com/v1/items", &pub_ips, &.{}, null, &out_wire, &audit_ev, &plan);
+    try std.testing.expect(std.mem.indexOf(u8, cap1_req, "Authorization: Bearer ya29.cap1_token\r\n") != null);
 
     var oauth_pay2: capsule.ActionPayload = .{ .issued_at = 1_700_000_001, .method_mask = .read_only, .inject_mode = .oauth_refresh };
     defer oauth_pay2.deinit();
@@ -1243,5 +1293,36 @@ test "broker sans-IO injection enforces SSRF, ports, PoP replay, capsule-bound O
     try std.testing.expectError(
         error.InvalidToken,
         prepareAuthorizedRequest(cap2, &rev, &access_cache, &lease_store, &pop_replay, &sk_broker, .{}, 1_700_001_002, "GET", "https://api.example.com/v1/items", &pub_ips, &.{}, null, &out_wire, &audit_ev, &plan),
+    );
+
+    // PoP upper-skew boundary, backward-clock, skew-widening, and OutputTooSmall retry
+    var replay2: PopReplayCache = .{};
+    const n2: [capsule.POP_NONCE_LEN]u8 = @splat(0x91);
+    var d2: [32]u8 = undefined;
+    computeBrokerPopDigest(&hdr.capsule_id, "GET", true, "api.example.com", 443, "/v1/items/42", "", 1_700_002_000, &n2, &d2);
+    const sig2 = try pop_kp.sign(&d2, null);
+    const proof2: PopProof = .{ .timestamp_unix = 1_700_002_000, .nonce = n2, .signature = sig2.toBytes() };
+
+    // OutputTooSmall must not consume the PoP nonce; retry with larger buffer succeeds
+    var tiny_wire: [16]u8 = @splat(0);
+    try std.testing.expectError(
+        error.OutputTooSmall,
+        prepareAuthorizedRequest(cap_bytes, &rev, &access_cache, &lease_store, &replay2, &sk_broker, .{}, 1_700_001_940, "GET", "https://api.example.com/v1/items/42", &pub_ips, &.{}, proof2, &tiny_wire, &audit_ev, &plan),
+    );
+    _ = try prepareAuthorizedRequest(cap_bytes, &rev, &access_cache, &lease_store, &replay2, &sk_broker, .{}, 1_700_001_940, "GET", "https://api.example.com/v1/items/42", &pub_ips, &.{}, proof2, &out_wire, &audit_ev, &plan);
+    // Replay at upper skew boundary (T + 60) must still fail with PopReplay
+    try std.testing.expectError(
+        error.PopReplay,
+        prepareAuthorizedRequest(cap_bytes, &rev, &access_cache, &lease_store, &replay2, &sk_broker, .{}, 1_700_002_060, "GET", "https://api.example.com/v1/items/42", &pub_ips, &.{}, proof2, &out_wire, &audit_ev, &plan),
+    );
+    // Prune at T + 61; neither backward clock jump nor wider skew policy may replay proof2
+    try std.testing.expectEqual(@as(usize, 1), replay2.pruneExpired(1_700_002_061));
+    try std.testing.expectError(
+        error.PopReplay,
+        prepareAuthorizedRequest(cap_bytes, &rev, &access_cache, &lease_store, &replay2, &sk_broker, .{}, 1_700_002_000, "GET", "https://api.example.com/v1/items/42", &pub_ips, &.{}, proof2, &out_wire, &audit_ev, &plan),
+    );
+    try std.testing.expectError(
+        error.PopReplay,
+        prepareAuthorizedRequest(cap_bytes, &rev, &access_cache, &lease_store, &replay2, &sk_broker, .{ .max_pop_skew_secs = 180 }, 1_700_002_100, "GET", "https://api.example.com/v1/items/42", &pub_ips, &.{}, proof2, &out_wire, &audit_ev, &plan),
     );
 }
