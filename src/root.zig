@@ -5,7 +5,7 @@ pub const stanza = @import("stanza.zig");
 pub const stream = @import("stream.zig");
 pub const bundle = @import("bundle.zig");
 
-pub const version = "0.1.0-dev";
+pub const version = "0.1.0";
 
 /// Returns the semantic version string of the Caisson kernel.
 pub fn versionSlice() []const u8 {
@@ -14,7 +14,7 @@ pub fn versionSlice() []const u8 {
 
 test "caisson root compiles and exposes version" {
     const std = @import("std");
-    try std.testing.expectEqualStrings("0.1.0-dev", versionSlice());
+    try std.testing.expectEqualStrings("0.1.0", versionSlice());
     _ = wipe;
     _ = bech32;
     _ = hpke;
