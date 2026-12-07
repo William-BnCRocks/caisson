@@ -2,7 +2,10 @@ const std = @import("std");
 const builtin = @import("builtin");
 const Io = std.Io;
 const caisson = @import("caisson");
-const stage2 = @import("stage2.zig");
+const vault_store = @import("vault_store.zig");
+const cmd_vault = @import("cmd_vault.zig");
+const cmd_capsule = @import("cmd_capsule.zig");
+const cmd_proxy = @import("cmd_proxy.zig");
 const adapters = @import("adapters.zig");
 
 const MAX_CLI_INPUT_BYTES: usize = 16 * 1024 * 1024;
@@ -610,37 +613,37 @@ pub fn main(init: std.process.Init) !void {
             };
             if (code != 0) std.process.exit(code);
         },
-        .vault => stage2.runVault(gpa, io, init.environ_map, args, stdout) catch |err| {
+        .vault => cmd_vault.runVault(gpa, io, init.environ_map, args, stdout) catch |err| {
             try stderr.print("caisson vault: {s}\n", .{@errorName(err)});
             try stderr.flush();
             std.process.exit(1);
         },
-        .import_secret => stage2.runImport(gpa, io, init.environ_map, args, stdout) catch |err| {
+        .import_secret => cmd_vault.runImport(gpa, io, init.environ_map, args, stdout) catch |err| {
             try stderr.print("caisson import: {s}\n", .{@errorName(err)});
             try stderr.flush();
             std.process.exit(1);
         },
-        .grant => stage2.runGrant(gpa, io, init.environ_map, args, stderr) catch |err| {
+        .grant => cmd_capsule.runGrant(gpa, io, init.environ_map, args, stderr) catch |err| {
             try stderr.print("caisson grant: {s}\n", .{@errorName(err)});
             try stderr.flush();
             std.process.exit(1);
         },
-        .revoke => stage2.runRevoke(gpa, io, args, stdout) catch |err| {
+        .revoke => cmd_capsule.runRevoke(gpa, io, args, stdout) catch |err| {
             try stderr.print("caisson revoke: {s}\n", .{@errorName(err)});
             try stderr.flush();
             std.process.exit(1);
         },
-        .gc => stage2.runGc(gpa, io, init.environ_map, args, stdout) catch |err| {
+        .gc => cmd_vault.runGc(gpa, io, init.environ_map, args, stdout) catch |err| {
             try stderr.print("caisson gc: {s}\n", .{@errorName(err)});
             try stderr.flush();
             std.process.exit(1);
         },
-        .rekey => stage2.runRekey(gpa, io, init.environ_map, args, stdout) catch |err| {
+        .rekey => cmd_vault.runRekey(gpa, io, init.environ_map, args, stdout) catch |err| {
             try stderr.print("caisson rekey: {s}\n", .{@errorName(err)});
             try stderr.flush();
             std.process.exit(1);
         },
-        .proxy => stage2.runProxy(gpa, io, init.environ_map, args, stdout) catch |err| {
+        .proxy => cmd_proxy.runProxy(gpa, io, init.environ_map, args, stdout) catch |err| {
             try stderr.print("caisson proxy: {s}\n", .{@errorName(err)});
             try stderr.flush();
             std.process.exit(1);
@@ -734,6 +737,9 @@ test "parseCommand recognizes Stage 2 commands and references submodules" {
     try std.testing.expectEqual(Command.gc, parseCommand(&.{ "caisson", "gc" }));
     try std.testing.expectEqual(Command.rekey, parseCommand(&.{ "caisson", "rekey" }));
     try std.testing.expectEqual(Command.proxy, parseCommand(&.{ "caisson", "proxy" }));
-    std.testing.refAllDecls(stage2);
+    std.testing.refAllDecls(vault_store);
+    std.testing.refAllDecls(cmd_vault);
+    std.testing.refAllDecls(cmd_capsule);
+    std.testing.refAllDecls(cmd_proxy);
     std.testing.refAllDecls(adapters);
 }
