@@ -13,7 +13,7 @@ pub const oauth = @import("oauth.zig");
 pub const audit_log = @import("audit_log.zig");
 pub const broker = @import("broker.zig");
 
-pub const version = "0.1.0";
+pub const version = "0.2.0";
 
 /// Returns the semantic version string of the Caisson kernel.
 pub fn versionSlice() []const u8 {
@@ -22,7 +22,7 @@ pub fn versionSlice() []const u8 {
 
 test "caisson root compiles and exposes version" {
     const std = @import("std");
-    try std.testing.expectEqualStrings("0.1.0", versionSlice());
+    try std.testing.expectEqualStrings("0.2.0", versionSlice());
     _ = wipe;
     _ = bech32;
     _ = hpke;

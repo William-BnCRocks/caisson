@@ -8,12 +8,12 @@ Instead of leaving plaintext `.env` files on disk, shelling out to external encr
 
 - **Post-Quantum Sealing in Pure Zig:** Encrypt and decrypt files to `age1pq1...` and hardware-backed `age1tagpq1...` recipients using Zig's standard library cryptography with zero external runtime dependencies.
 - **In-Memory Environment Runner:** Run services and scripts with decrypted secrets injected directly into process memory, leaving no plaintext `.env` files on disk.
-- **Secret-Blind Capability Proxy (Planned):** Give local processes and AI agents opaque handle tokens instead of raw API keys, injecting real credentials only on allowlisted outbound hosts.
+- **Secret-Blind Capability Broker & Blind-Blob Vault:** Store secrets in content-addressed post-quantum `age` blobs and issue scoped, revocable action capsules that inject credentials only on allowlisted outbound hosts and paths.
 - **Verified Against Reference Oracles:** Test every wire framing path against official C2SP `age` test vectors and live `age` decryption round-trips.
 
 ## Status & Requirements
 
-Release `v0.1.0` (Stage 1 post-quantum `age` v1.3 kernel, CLI, and verification suite). Requires **Zig 0.17.1+**.
+Release `v0.2.0` (post-quantum `age` v1.3 kernel, blind-blob vault, action capsules, sans-IO capability broker, and CLI with local Bitwarden/1Password adapters). Requires **Zig 0.17.1+**.
 
 ## Quick Start
 
