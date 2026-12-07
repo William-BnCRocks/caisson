@@ -11,6 +11,7 @@ pub const revocation = @import("revocation.zig");
 pub const capsule = @import("capsule.zig");
 pub const oauth = @import("oauth.zig");
 pub const audit_log = @import("audit_log.zig");
+pub const broker = @import("broker.zig");
 
 pub const version = "0.1.0";
 
@@ -35,4 +36,5 @@ test "caisson root compiles and exposes version" {
     _ = capsule;
     _ = oauth;
     _ = audit_log;
+    _ = broker;
 }
