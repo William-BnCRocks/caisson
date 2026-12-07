@@ -4,6 +4,7 @@ pub const hpke = @import("hpke.zig");
 pub const stanza = @import("stanza.zig");
 pub const stream = @import("stream.zig");
 pub const bundle = @import("bundle.zig");
+pub const otp = @import("otp.zig");
 
 pub const version = "0.1.0";
 
@@ -21,4 +22,5 @@ test "caisson root compiles and exposes version" {
     _ = stanza;
     _ = stream;
     _ = bundle;
+    _ = otp;
 }
