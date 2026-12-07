@@ -12,7 +12,7 @@ pub const MAX_TOKEN_LEN: usize = 2048;
 pub const MAX_ACCESS_CACHE_ENTRIES: usize = 16;
 pub const MAX_REFRESH_LEASES: usize = 12;
 pub const LEASE_WIRE_MAGIC = "COL1";
-pub const LEASE_WIRE_VERSION: u8 = 1;
+pub const LEASE_WIRE_VERSION: u8 = 2;
 pub const MAX_LEASE_WIRE_LEN: usize = vault.MAX_BUCKET_LEN - vault.FRAME_HEADER_LEN;
 pub const MAX_JSON_NESTING: usize = 16;
 
@@ -43,12 +43,14 @@ fn isValidTokenBytes(tok: []const u8) bool {
 pub const AccessTokenEntry = struct {
     active: bool = false,
     header: capsule.CapsuleHeader = .{},
+    capsule_digest: [32]u8 = @splat(0),
     expires_at: u64 = 0,
     token: vault.RedactedBuffer(MAX_TOKEN_LEN) = .{},
 
     pub fn deinit(self: *AccessTokenEntry) void {
         self.token.deinit();
         self.header = .{};
+        wipe.array(32, &self.capsule_digest);
         self.expires_at = 0;
         self.active = false;
     }
@@ -82,9 +84,24 @@ pub const AccessTokenCache = struct {
         now_unix: u64,
         skew_secs: u64,
     ) ?[]const u8 {
+        const zero_digest: [32]u8 = @splat(0);
+        return self.getValidBound(capsule_id, &zero_digest, now_unix, skew_secs);
+    }
+
+    /// Returns a cached access token slice bound to both `capsule_id` and `capsule_digest`.
+    pub fn getValidBound(
+        self: *const AccessTokenCache,
+        capsule_id: *const revocation.CapsuleId,
+        capsule_digest: *const [32]u8,
+        now_unix: u64,
+        skew_secs: u64,
+    ) ?[]const u8 {
         const threshold = std.math.add(u64, now_unix, skew_secs) catch return null;
         for (&self.entries) |*slot| {
-            if (slot.active and std.mem.eql(u8, &slot.header.capsule_id, capsule_id)) {
+            if (slot.active and
+                std.mem.eql(u8, &slot.header.capsule_id, capsule_id) and
+                std.crypto.timing_safe.eql([32]u8, slot.capsule_digest, capsule_digest.*))
+            {
                 if (slot.expires_at > threshold) {
                     return slot.token.slice();
                 }
@@ -95,11 +112,24 @@ pub const AccessTokenCache = struct {
     }
 
     /// Inserts or updates a cached access token for `header.capsule_id`.
-    /// Evicts expired entries first, then the soonest-expiring slot if full,
-    /// wiping any displaced secret before overwriting.
     pub fn put(
         self: *AccessTokenCache,
         header: *const capsule.CapsuleHeader,
+        access_token: []const u8,
+        expires_at: u64,
+        now_unix: u64,
+    ) Error!void {
+        const zero_digest: [32]u8 = @splat(0);
+        return self.putBound(header, &zero_digest, access_token, expires_at, now_unix);
+    }
+
+    /// Inserts or updates a cached access token bound to `(header.capsule_id, capsule_digest)`.
+    /// Evicts expired entries first, then the soonest-expiring slot if full,
+    /// wiping any displaced secret before overwriting.
+    pub fn putBound(
+        self: *AccessTokenCache,
+        header: *const capsule.CapsuleHeader,
+        capsule_digest: *const [32]u8,
         access_token: []const u8,
         expires_at: u64,
         now_unix: u64,
@@ -108,17 +138,22 @@ pub const AccessTokenCache = struct {
         if (expires_at <= now_unix) return error.InvalidToken;
         if (header.runnerIdSlice().len == 0) return error.InvalidIdentifier;
         if (slicesOverlap(access_token, std.mem.asBytes(self)) or
-            slicesOverlap(std.mem.asBytes(header), std.mem.asBytes(self)))
+            slicesOverlap(std.mem.asBytes(header), std.mem.asBytes(self)) or
+            slicesOverlap(capsule_digest, std.mem.asBytes(self)))
         {
             return error.OverlappingBuffers;
         }
 
-        // 1. Update existing slot for same capsule_id
+        // 1. Update existing slot for same (capsule_id, capsule_digest)
         for (&self.entries) |*slot| {
-            if (slot.active and std.mem.eql(u8, &slot.header.capsule_id, &header.capsule_id)) {
+            if (slot.active and
+                std.mem.eql(u8, &slot.header.capsule_id, &header.capsule_id) and
+                std.crypto.timing_safe.eql([32]u8, slot.capsule_digest, capsule_digest.*))
+            {
                 slot.token.deinit();
                 try slot.token.set(access_token);
                 slot.header = header.*;
+                slot.capsule_digest = capsule_digest.*;
                 slot.expires_at = expires_at;
                 return;
             }
@@ -133,6 +168,7 @@ pub const AccessTokenCache = struct {
                 slot.deinit();
                 try slot.token.set(access_token);
                 slot.header = header.*;
+                slot.capsule_digest = capsule_digest.*;
                 slot.expires_at = expires_at;
                 slot.active = true;
                 return;
@@ -149,18 +185,20 @@ pub const AccessTokenCache = struct {
         self.entries[victim].deinit();
         try self.entries[victim].token.set(access_token);
         self.entries[victim].header = header.*;
+        self.entries[victim].capsule_digest = capsule_digest.*;
         self.entries[victim].expires_at = expires_at;
         self.entries[victim].active = true;
     }
 
     pub fn purgeCapsule(self: *AccessTokenCache, capsule_id: *const revocation.CapsuleId) bool {
+        var purged = false;
         for (&self.entries) |*slot| {
             if (slot.active and std.mem.eql(u8, &slot.header.capsule_id, capsule_id)) {
                 slot.deinit();
-                return true;
+                purged = true;
             }
         }
-        return false;
+        return purged;
     }
 
     pub fn purgeExpired(self: *AccessTokenCache, now_unix: u64) usize {
@@ -194,6 +232,7 @@ pub const AccessTokenCache = struct {
 pub const RefreshLease = struct {
     active: bool = false,
     header: capsule.CapsuleHeader = .{},
+    capsule_digest: [32]u8 = @splat(0),
     rotated_at: u64 = 0,
     generation: u64 = 0,
     refresh_token: vault.RedactedBuffer(MAX_TOKEN_LEN) = .{},
@@ -201,6 +240,7 @@ pub const RefreshLease = struct {
     pub fn deinit(self: *RefreshLease) void {
         self.refresh_token.deinit();
         self.header = .{};
+        wipe.array(32, &self.capsule_digest);
         self.rotated_at = 0;
         self.generation = 0;
         self.active = false;
@@ -228,8 +268,20 @@ pub const RefreshLeaseStore = struct {
     }
 
     pub fn get(self: *const RefreshLeaseStore, capsule_id: *const revocation.CapsuleId) ?[]const u8 {
+        const zero_digest: [32]u8 = @splat(0);
+        return self.getBound(capsule_id, &zero_digest);
+    }
+
+    pub fn getBound(
+        self: *const RefreshLeaseStore,
+        capsule_id: *const revocation.CapsuleId,
+        capsule_digest: *const [32]u8,
+    ) ?[]const u8 {
         for (&self.leases) |*slot| {
-            if (slot.active and std.mem.eql(u8, &slot.header.capsule_id, capsule_id)) {
+            if (slot.active and
+                std.mem.eql(u8, &slot.header.capsule_id, capsule_id) and
+                std.crypto.timing_safe.eql([32]u8, slot.capsule_digest, capsule_digest.*))
+            {
                 return slot.refresh_token.slice();
             }
         }
@@ -242,20 +294,36 @@ pub const RefreshLeaseStore = struct {
         refresh_token: []const u8,
         now_unix: u64,
     ) Error!u64 {
+        const zero_digest: [32]u8 = @splat(0);
+        return self.setBound(header, &zero_digest, refresh_token, now_unix);
+    }
+
+    pub fn setBound(
+        self: *RefreshLeaseStore,
+        header: *const capsule.CapsuleHeader,
+        capsule_digest: *const [32]u8,
+        refresh_token: []const u8,
+        now_unix: u64,
+    ) Error!u64 {
         if (!isValidTokenBytes(refresh_token)) return error.InvalidToken;
         if (header.runnerIdSlice().len == 0) return error.InvalidIdentifier;
         if (slicesOverlap(refresh_token, std.mem.asBytes(self)) or
-            slicesOverlap(std.mem.asBytes(header), std.mem.asBytes(self)))
+            slicesOverlap(std.mem.asBytes(header), std.mem.asBytes(self)) or
+            slicesOverlap(capsule_digest, std.mem.asBytes(self)))
         {
             return error.OverlappingBuffers;
         }
 
         for (&self.leases) |*slot| {
-            if (slot.active and std.mem.eql(u8, &slot.header.capsule_id, &header.capsule_id)) {
+            if (slot.active and
+                std.mem.eql(u8, &slot.header.capsule_id, &header.capsule_id) and
+                std.crypto.timing_safe.eql([32]u8, slot.capsule_digest, capsule_digest.*))
+            {
                 const next_gen = std.math.add(u64, slot.generation, 1) catch return error.InvalidFormat;
                 slot.refresh_token.deinit();
                 try slot.refresh_token.set(refresh_token);
                 slot.header = header.*;
+                slot.capsule_digest = capsule_digest.*;
                 slot.rotated_at = now_unix;
                 slot.generation = next_gen;
                 return slot.generation;
@@ -267,6 +335,7 @@ pub const RefreshLeaseStore = struct {
                 slot.deinit();
                 try slot.refresh_token.set(refresh_token);
                 slot.header = header.*;
+                slot.capsule_digest = capsule_digest.*;
                 slot.rotated_at = now_unix;
                 slot.generation = 1;
                 slot.active = true;
@@ -277,13 +346,14 @@ pub const RefreshLeaseStore = struct {
     }
 
     pub fn purgeCapsule(self: *RefreshLeaseStore, capsule_id: *const revocation.CapsuleId) bool {
+        var purged = false;
         for (&self.leases) |*slot| {
             if (slot.active and std.mem.eql(u8, &slot.header.capsule_id, capsule_id)) {
                 slot.deinit();
-                return true;
+                purged = true;
             }
         }
-        return false;
+        return purged;
     }
 
     pub fn purgeRevoked(self: *RefreshLeaseStore, revocations: *const revocation.RevocationStore) usize {
@@ -324,13 +394,15 @@ pub const RefreshLeaseStore = struct {
             const tok = slot.refresh_token.slice();
             if (!isValidTokenBytes(tok)) return error.InvalidToken;
 
-            const needed = 2 + hdr_bytes.len + 8 + 8 + 2 + tok.len;
+            const needed = 2 + hdr_bytes.len + 32 + 8 + 8 + 2 + tok.len;
             if (pos + needed > cap) return error.OutputTooSmall;
 
             std.mem.writeInt(u16, out[pos..][0..2], @intCast(hdr_bytes.len), .little);
             pos += 2;
             @memcpy(out[pos..][0..hdr_bytes.len], hdr_bytes);
             pos += hdr_bytes.len;
+            @memcpy(out[pos..][0..32], &slot.capsule_digest);
+            pos += 32;
             std.mem.writeInt(u64, out[pos..][0..8], slot.rotated_at, .little);
             pos += 8;
             std.mem.writeInt(u64, out[pos..][0..8], slot.generation, .little);
@@ -370,13 +442,19 @@ pub const RefreshLeaseStore = struct {
             if (consumed != hdr_len) return error.InvalidFormat;
             pos += hdr_len;
 
+            if (pos + 32 + 8 + 8 + 2 > src.len) return error.InvalidFormat;
+            var digest: [32]u8 = undefined;
+            @memcpy(&digest, src[pos..][0..32]);
+            pos += 32;
+
             for (tmp.leases[0..idx]) |*prev| {
-                if (std.mem.eql(u8, &prev.header.capsule_id, &hdr.capsule_id)) {
+                if (std.mem.eql(u8, &prev.header.capsule_id, &hdr.capsule_id) and
+                    std.mem.eql(u8, &prev.capsule_digest, &digest))
+                {
                     return error.DuplicateCapsuleId;
                 }
             }
 
-            if (pos + 8 + 8 + 2 > src.len) return error.InvalidFormat;
             const rotated_at = std.mem.readInt(u64, src[pos..][0..8], .little);
             pos += 8;
             const generation = std.mem.readInt(u64, src[pos..][0..8], .little);
@@ -393,6 +471,7 @@ pub const RefreshLeaseStore = struct {
 
             tmp.leases[idx].active = true;
             tmp.leases[idx].header = hdr;
+            tmp.leases[idx].capsule_digest = digest;
             tmp.leases[idx].rotated_at = rotated_at;
             tmp.leases[idx].generation = generation;
             try tmp.leases[idx].refresh_token.set(tok);
@@ -861,9 +940,43 @@ test "OAuth form encoding and zero-heap JSON token response parsing" {
     var plain_wire: [256]u8 = undefined;
     const encoded = try store.encodePlaintext(&plain_wire);
     const hdr_len: usize = std.mem.readInt(u16, encoded[7..9], .little);
-    const gen_off = 9 + hdr_len + 8;
+    const gen_off = 9 + hdr_len + 32 + 8;
     std.mem.writeInt(u64, encoded[gen_off..][0..8], std.math.maxInt(u64), .little);
     var decoded: RefreshLeaseStore = .{};
     defer decoded.deinit();
     try std.testing.expectError(error.InvalidFormat, RefreshLeaseStore.decodePlaintext(encoded, &decoded));
+}
+
+test "purgeCapsule wipes all digest variants and v1 lease blobs return UnsupportedVersion" {
+    var cache: AccessTokenCache = .{};
+    defer cache.deinit();
+    var store: RefreshLeaseStore = .{};
+    defer store.deinit();
+
+    var hdr: capsule.CapsuleHeader = .{ .capsule_id = @splat(0x77), .epoch = 1 };
+    try hdr.setRunnerId("runner-multi-01");
+    const d1: [32]u8 = @splat(0x01);
+    const d2: [32]u8 = @splat(0x02);
+
+    try cache.putBound(&hdr, &d1, "ya29.tok1", 1_700_003_600, 1_700_000_000);
+    try cache.putBound(&hdr, &d2, "ya29.tok2", 1_700_003_600, 1_700_000_000);
+    try std.testing.expectEqual(@as(usize, 2), cache.activeCount());
+    try std.testing.expect(cache.purgeCapsule(&hdr.capsule_id));
+    try std.testing.expectEqual(@as(usize, 0), cache.activeCount());
+    try std.testing.expect(cache.getValidBound(&hdr.capsule_id, &d1, 1_700_001_000, 60) == null);
+    try std.testing.expect(cache.getValidBound(&hdr.capsule_id, &d2, 1_700_001_000, 60) == null);
+
+    _ = try store.setBound(&hdr, &d1, "rt_d1", 1_700_000_000);
+    _ = try store.setBound(&hdr, &d2, "rt_d2", 1_700_000_000);
+    try std.testing.expectEqual(@as(usize, 2), store.activeCount());
+    try std.testing.expect(store.purgeCapsule(&hdr.capsule_id));
+    try std.testing.expectEqual(@as(usize, 0), store.activeCount());
+    try std.testing.expect(store.getBound(&hdr.capsule_id, &d1) == null);
+    try std.testing.expect(store.getBound(&hdr.capsule_id, &d2) == null);
+
+    // Legacy v1 COL1 blob must fail with UnsupportedVersion rather than InvalidFormat
+    const legacy_v1 = [_]u8{ 'C', 'O', 'L', '1', 1, 0, 0 };
+    var out_store: RefreshLeaseStore = .{};
+    defer out_store.deinit();
+    try std.testing.expectError(error.UnsupportedVersion, RefreshLeaseStore.decodePlaintext(&legacy_v1, &out_store));
 }
