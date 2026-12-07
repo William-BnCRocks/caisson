@@ -13,7 +13,7 @@ Instead of leaving plaintext `.env` files on disk, shelling out to external encr
 
 ## Status & Requirements
 
-Early development (`v0.1.0` in progress). Requires **Zig 0.17.1+**.
+Release `v0.1.0` (Stage 1 post-quantum `age` v1.3 kernel, CLI, and verification suite). Requires **Zig 0.17.1+**.
 
 ## Quick Start
 
