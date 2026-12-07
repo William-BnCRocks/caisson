@@ -8,7 +8,7 @@ Instead of leaving plaintext `.env` files on disk, shelling out to external encr
 
 - **Post-Quantum Sealing in Pure Zig:** Encrypt and decrypt files to `age1pq1...` and hardware-backed `age1tagpq1...` recipients using Zig's standard library cryptography with zero external runtime dependencies.
 - **In-Memory Environment Runner:** Run services and scripts with decrypted secrets injected directly into process memory, leaving no plaintext `.env` files on disk.
-- **Secret-Blind Capability Broker & Blind-Blob Vault:** Store secrets in content-addressed post-quantum `age` blobs and issue scoped, revocable action capsules that inject credentials only on allowlisted outbound hosts and paths.
+- **Secret-Blind Capability Broker & Blind-Blob Vault:** Store secrets in content-addressed post-quantum `age` blobs and issue scoped, revocable action capsules that inject credentials only on allowlisted outbound hosts and paths (`caisson proxy` enforces revocation when passed `--revocations <file>`).
 - **Verified Against Reference Oracles:** Test every wire framing path against official C2SP `age` test vectors and live `age` decryption round-trips.
 
 ## Status & Requirements
@@ -47,8 +47,8 @@ const opened = try caisson.bundle.unsealXWing(sealed, &secret_key, pt_buf);
 ## Roadmap
 
 1. **v0.1.0:** Pure-Zig post-quantum `age` v1.3 sealing kernel (`age1pq1...` and `age1tagpq1...`), thin `caisson seal` / `caisson run` CLI, and full test-vector and oracle verification.
-2. **v0.2.0:** Local secret-blind capability daemon and HTTP header-injection proxy for allowlisted outbound hosts.
-3. **v0.3.0:** Optional local desktop vault UI and passkey integration over the same encrypted store.
+2. **v0.2.0:** Content-addressed blind-blob vault, OTP, revocable action capsules, sans-IO capability broker, and single-shot `caisson proxy` CLI with local Bitwarden/1Password adapters.
+3. **v0.3.0:** Persistent local capability daemon, hardware-backed/passkey unlock, and optional local desktop vault UI over the same encrypted store.
 
 ## Security
 
