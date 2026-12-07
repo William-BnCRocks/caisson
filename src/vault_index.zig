@@ -1,5 +1,6 @@
 const std = @import("std");
 const wipe = @import("wipe.zig");
+const bech32 = @import("bech32.zig");
 const hpke = @import("hpke.zig");
 const stanza = @import("stanza.zig");
 const stream = @import("stream.zig");
@@ -7,11 +8,16 @@ const bundle = @import("bundle.zig");
 const vault = @import("vault.zig");
 
 pub const MAX_INDEX_ENTRIES: usize = 256;
+pub const RECIPIENTS_DIGEST_LEN: usize = 32;
+const RECIPIENTS_TRAILER_LEN: usize = 1 + RECIPIENTS_DIGEST_LEN;
+const RECIPIENTS_TRAILER_TAG: u8 = 0x01;
 pub const MAX_INDEX_PAYLOAD_LEN: usize = vault.MAX_BUCKET_LEN - vault.FRAME_HEADER_LEN;
 const ENTRY_FIXED_LEN: usize = vault.RECORD_ID_LEN + vault.BLOB_ID_LEN + 1 + 8 + 8 + 2 + 2 + 2;
 
 pub const Error = vault.Error || error{
     IndexFull,
+    UnauthenticatedRecipients,
+    RecipientConfigTampered,
 };
 
 fn slicesOverlap(a: []const u8, b: []const u8) bool {
@@ -24,6 +30,13 @@ fn slicesOverlap(a: []const u8, b: []const u8) bool {
 
 fn entryPayloadLen(title_len: usize, url_len: usize, tags_len: usize) usize {
     return ENTRY_FIXED_LEN + title_len + url_len + tags_len;
+}
+
+fn isVaultBucketLen(len: usize) bool {
+    for (vault.BUCKET_SIZES) |bucket| {
+        if (len == bucket) return true;
+    }
+    return false;
 }
 
 /// Lightweight metadata entry stored in the disposable encrypted local index.
@@ -70,10 +83,25 @@ pub const IndexEntry = struct {
 pub const VaultIndex = struct {
     entries: [MAX_INDEX_ENTRIES]IndexEntry = @splat(.{}),
     count: u16 = 0,
+    recipients_digest: [RECIPIENTS_DIGEST_LEN]u8 = @splat(0),
+    has_recipients_digest: bool = false,
 
     pub fn deinit(self: *VaultIndex) void {
         for (&self.entries) |*e| e.deinit();
         self.count = 0;
+        wipe.array(RECIPIENTS_DIGEST_LEN, &self.recipients_digest);
+        self.has_recipients_digest = false;
+    }
+
+    /// Verifies that `recipients` matches the authenticated canonical recipient
+    /// digest bound inside this unsealed `VaultIndex`. Fails closed if no digest
+    /// is present or if the canonical recipient set differs.
+    pub fn verifyRecipients(self: *const VaultIndex, recipients: []const bundle.Recipient) Error!void {
+        if (!self.has_recipients_digest) return error.UnauthenticatedRecipients;
+        const actual = try computeRecipientsDigest(recipients);
+        if (!std.crypto.timing_safe.eql([RECIPIENTS_DIGEST_LEN]u8, actual, self.recipients_digest)) {
+            return error.RecipientConfigTampered;
+        }
     }
 
     pub fn slice(self: *const VaultIndex) []const IndexEntry {
@@ -216,6 +244,63 @@ fn readU16Field(src: []const u8, pos: *usize, max_len: usize) Error![]const u8 {
     return s;
 }
 
+/// Computes a canonical, order-independent, deduplicated BLAKE3-256 digest of
+/// a vault's recipient set for binding into the authenticated `VaultIndex`.
+pub fn computeRecipientsDigest(recipients: []const bundle.Recipient) Error![RECIPIENTS_DIGEST_LEN]u8 {
+    if (recipients.len == 0) return error.NoRecipients;
+    if (recipients.len > bundle.MAX_RECIPIENTS) return error.TooManyRecipients;
+
+    const EncSlot = struct {
+        buf: [bech32.MAX_ENCODED_LEN]u8 = @splat(0),
+        len: u16 = 0,
+        fn slice(self: *const @This()) []const u8 {
+            return self.buf[0..self.len];
+        }
+    };
+
+    var slots: [bundle.MAX_RECIPIENTS]EncSlot = @splat(.{});
+    var count: usize = 0;
+    for (recipients) |r| {
+        var enc_buf: [bech32.MAX_ENCODED_LEN]u8 = undefined;
+        const encoded = switch (r) {
+            .mlkem768_x25519 => |pk| bech32.encodePqRecipient(&pk, &enc_buf) catch return error.InvalidFrame,
+            .mlkem768_p256_tag => |pk| bech32.encodeTagPqRecipient(&pk, &enc_buf) catch return error.InvalidFrame,
+        };
+        var dup = false;
+        for (slots[0..count]) |*existing| {
+            if (std.mem.eql(u8, existing.slice(), encoded)) {
+                dup = true;
+                break;
+            }
+        }
+        if (dup) continue;
+        @memcpy(slots[count].buf[0..encoded.len], encoded);
+        slots[count].len = @intCast(encoded.len);
+        count += 1;
+    }
+
+    // Insertion-sort canonical Bech32 recipient strings lexicographically.
+    var i: usize = 1;
+    while (i < count) : (i += 1) {
+        const key = slots[i];
+        var j: usize = i;
+        while (j > 0 and std.mem.lessThan(u8, key.slice(), slots[j - 1].slice())) : (j -= 1) {
+            slots[j] = slots[j - 1];
+        }
+        slots[j] = key;
+    }
+
+    var hasher = std.crypto.hash.Blake3.init(.{});
+    hasher.update("caisson/vault-recipients/v1\n");
+    for (slots[0..count]) |*slot| {
+        hasher.update(slot.slice());
+        hasher.update("\n");
+    }
+    var out: [RECIPIENTS_DIGEST_LEN]u8 = undefined;
+    hasher.final(&out);
+    return out;
+}
+
 /// Seals the local `VaultIndex` into a fixed-bucket padded C2SP age v1.3 blob.
 pub fn sealIndexDeterministic(
     index: *const VaultIndex,
@@ -257,16 +342,21 @@ pub fn sealIndexDeterministic(
         try appendU16Field(&payload_buf, &pos, entry.tagsSlice());
     }
 
-    var frame_buf: [vault.MAX_BUCKET_LEN]u8 = @splat(0);
+    const rec_digest = try computeRecipientsDigest(recipients);
+
+    var frame_buf: [vault.MAX_BUCKET_LEN + RECIPIENTS_TRAILER_LEN]u8 = @splat(0);
     defer wipe.array(frame_buf.len, &frame_buf);
-    const frame = try vault.encodePaddedFrame(.index, payload_buf[0..pos], &frame_buf);
+    const frame = try vault.encodePaddedFrame(.index, payload_buf[0..pos], frame_buf[0..vault.MAX_BUCKET_LEN]);
+    frame_buf[frame.len] = RECIPIENTS_TRAILER_TAG;
+    @memcpy(frame_buf[frame.len + 1 ..][0..RECIPIENTS_DIGEST_LEN], &rec_digest);
+    const sealed_plain = frame_buf[0 .. frame.len + RECIPIENTS_TRAILER_LEN];
 
     return bundle.sealDeterministic(
         recipients,
         file_key,
         payload_nonce,
         encaps_seeds,
-        frame,
+        sealed_plain,
         out,
     ) catch |err| return vault.mapBundleError(err);
 }
@@ -285,9 +375,18 @@ pub fn unsealIndexXWing(
     out_index.deinit();
     errdefer out_index.deinit();
 
-    var frame_buf: [vault.MAX_BUCKET_LEN]u8 = @splat(0);
+    var frame_buf: [vault.MAX_BUCKET_LEN + RECIPIENTS_TRAILER_LEN]u8 = @splat(0);
     defer wipe.array(frame_buf.len, &frame_buf);
-    const frame = bundle.unsealXWing(age_blob, sk_r, &frame_buf) catch |err| return vault.mapBundleError(err);
+    const plain = bundle.unsealXWing(age_blob, sk_r, &frame_buf) catch |err| return vault.mapBundleError(err);
+
+    var frame: []const u8 = plain;
+    if (plain.len > RECIPIENTS_TRAILER_LEN and isVaultBucketLen(plain.len - RECIPIENTS_TRAILER_LEN)) {
+        const trailer_start = plain.len - RECIPIENTS_TRAILER_LEN;
+        if (plain[trailer_start] != RECIPIENTS_TRAILER_TAG) return error.InvalidFrame;
+        @memcpy(&out_index.recipients_digest, plain[trailer_start + 1 ..][0..RECIPIENTS_DIGEST_LEN]);
+        out_index.has_recipients_digest = true;
+        frame = plain[0..trailer_start];
+    }
     const payload = try vault.decodePaddedFrame(.index, frame);
 
     if (payload.len < 2) return error.InvalidFrame;
@@ -456,4 +555,149 @@ test "VaultIndex enforces sealable byte budget and rejects duplicate record_ids 
     dup_idx.entries[0].record_id = @splat(0xee);
     dup_idx.entries[1].record_id = @splat(0xee);
     try std.testing.expectError(error.InvalidFrame, sealIndexDeterministic(&dup_idx, &recipients, &file_key, &nonce, &seeds, &out_buf));
+}
+
+test "VaultIndex binds and verifies canonical recipient configuration" {
+    var sk_a: wipe.Secret(32) = .empty;
+    defer sk_a.deinit();
+    @memset(sk_a.asMutSlice(), 0x31);
+    var pk_a: [hpke.XWing.PUBLIC_KEY_LEN]u8 = undefined;
+    try hpke.XWing.derivePublicKey(&sk_a, &pk_a);
+
+    var sk_b: wipe.Secret(32) = .empty;
+    defer sk_b.deinit();
+    @memset(sk_b.asMutSlice(), 0x32);
+    var pk_b: [hpke.XWing.PUBLIC_KEY_LEN]u8 = undefined;
+    try hpke.XWing.derivePublicKey(&sk_b, &pk_b);
+
+    var sk_c: wipe.Secret(32) = .empty;
+    defer sk_c.deinit();
+    @memset(sk_c.asMutSlice(), 0x33);
+    var pk_c: [hpke.XWing.PUBLIC_KEY_LEN]u8 = undefined;
+    try hpke.XWing.derivePublicKey(&sk_c, &pk_c);
+
+    const recs_ab = [_]bundle.Recipient{
+        .{ .mlkem768_x25519 = pk_a },
+        .{ .mlkem768_x25519 = pk_b },
+    };
+    const recs_ba_dup = [_]bundle.Recipient{
+        .{ .mlkem768_x25519 = pk_b },
+        .{ .mlkem768_x25519 = pk_a },
+        .{ .mlkem768_x25519 = pk_b },
+    };
+    const recs_abc = [_]bundle.Recipient{
+        .{ .mlkem768_x25519 = pk_a },
+        .{ .mlkem768_x25519 = pk_b },
+        .{ .mlkem768_x25519 = pk_c },
+    };
+
+    var idx: VaultIndex = .{};
+    defer idx.deinit();
+    try std.testing.expectError(error.UnauthenticatedRecipients, idx.verifyRecipients(&recs_ab));
+
+    var fk: wipe.Secret(stanza.FILE_KEY_LEN) = .empty;
+    defer fk.deinit();
+    @memset(fk.asMutSlice(), 0x41);
+    const nonce: [stream.NONCE_LEN]u8 = @splat(0x42);
+    var seeds = [_]wipe.Secret(bundle.ENCAPS_SEED_LEN){ .empty, .empty };
+    defer for (&seeds) |*sd| sd.deinit();
+    @memset(seeds[0].asMutSlice(), 0x43);
+    @memset(seeds[1].asMutSlice(), 0x44);
+
+    var out_buf: [vault.MAX_BUCKET_LEN + 4096]u8 = undefined;
+    const sealed = try sealIndexDeterministic(&idx, &recs_ab, &fk, &nonce, &seeds, &out_buf);
+
+    var opened: VaultIndex = .{};
+    defer opened.deinit();
+    try unsealIndexXWing(sealed, &sk_a, &opened);
+
+    try opened.verifyRecipients(&recs_ab);
+    try opened.verifyRecipients(&recs_ba_dup);
+    try std.testing.expectError(error.RecipientConfigTampered, opened.verifyRecipients(&recs_abc));
+}
+
+test "VaultIndex migrates full 32756-byte legacy index and preserves recipient count errors" {
+    var sk: wipe.Secret(hpke.XWing.SECRET_KEY_LEN) = .empty;
+    defer sk.deinit();
+    @memset(sk.asMutSlice(), 0x51);
+    var pk: [hpke.XWing.PUBLIC_KEY_LEN]u8 = undefined;
+    try hpke.XWing.derivePublicKey(&sk, &pk);
+
+    const recipients = [_]bundle.Recipient{.{ .mlkem768_x25519 = pk }};
+    var fk: wipe.Secret(stanza.FILE_KEY_LEN) = .empty;
+    defer fk.deinit();
+    @memset(fk.asMutSlice(), 0x52);
+    const nonce: [stream.NONCE_LEN]u8 = @splat(0x53);
+    var seeds = [_]wipe.Secret(bundle.ENCAPS_SEED_LEN){.empty};
+    defer seeds[0].deinit();
+    @memset(seeds[0].asMutSlice(), 0x54);
+
+    // Build an index that uses the exact full 32,756-byte legacy payload limit:
+    // 2 + 56 * 583 + (71 + 35) = 32,756 bytes.
+    var idx: VaultIndex = .{};
+    defer idx.deinit();
+    const max_title: [vault.MAX_TITLE_LEN]u8 = @splat('T');
+    const max_url: [vault.MAX_URL_LEN]u8 = @splat('U');
+    const max_tags: [vault.MAX_TAGS_LEN]u8 = @splat('G');
+    var i: usize = 0;
+    while (i < 56) : (i += 1) {
+        var r: vault.Record = .{ .id = @splat(0), .lamport = 1, .kind = .login };
+        defer r.deinit();
+        r.id[0] = @intCast(i);
+        try r.setTitle(&max_title);
+        try r.setUrl(&max_url);
+        try r.setTags(&max_tags);
+        try std.testing.expect(try idx.upsertFromRecord(@splat(@intCast(i)), &r));
+    }
+    var r_exact: vault.Record = .{ .id = @splat(0), .lamport = 1, .kind = .login };
+    defer r_exact.deinit();
+    r_exact.id[0] = 56;
+    const rem_title: [35]u8 = @splat('X');
+    try r_exact.setTitle(&rem_title);
+    try std.testing.expect(try idx.upsertFromRecord(@splat(56), &r_exact));
+    try std.testing.expectEqual(MAX_INDEX_PAYLOAD_LEN, idx.serializedPayloadLen());
+
+    // Construct a legacy unauthenticated 32,756-byte CSN2 index (no trailer),
+    // verify it unseals with has_recipients_digest == false, fails verifyRecipients,
+    // and migrates losslessly when re-sealed with the authenticated trailer.
+    var out_buf: [vault.MAX_BUCKET_LEN + 4096]u8 = undefined;
+    const sealed_auth = try sealIndexDeterministic(&idx, &recipients, &fk, &nonce, &seeds, &out_buf);
+    var plain_auth: [vault.MAX_BUCKET_LEN + RECIPIENTS_TRAILER_LEN]u8 = @splat(0);
+    const decrypted_auth = try bundle.unsealXWing(sealed_auth, &sk, &plain_auth);
+    try std.testing.expectEqual(vault.MAX_BUCKET_LEN + RECIPIENTS_TRAILER_LEN, decrypted_auth.len);
+
+    // Strip trailer to form an exact 32,768-byte legacy v0.2.0 CSN2 frame and re-seal via bundle.
+    var legacy_buf: [vault.MAX_BUCKET_LEN + 4096]u8 = undefined;
+    const legacy_blob = try bundle.sealDeterministic(
+        &recipients,
+        &fk,
+        &nonce,
+        &seeds,
+        decrypted_auth[0..vault.MAX_BUCKET_LEN],
+        &legacy_buf,
+    );
+
+    var legacy_opened: VaultIndex = .{};
+    defer legacy_opened.deinit();
+    try unsealIndexXWing(legacy_blob, &sk, &legacy_opened);
+    try std.testing.expectEqual(@as(usize, 57), legacy_opened.slice().len);
+    try std.testing.expect(!legacy_opened.has_recipients_digest);
+    try std.testing.expectError(error.UnauthenticatedRecipients, legacy_opened.verifyRecipients(&recipients));
+
+    // Re-seal the migrated legacy index at the exact 32,756-byte limit.
+    const migrated = try sealIndexDeterministic(&legacy_opened, &recipients, &fk, &nonce, &seeds, &out_buf);
+    var restored: VaultIndex = .{};
+    defer restored.deinit();
+    try unsealIndexXWing(migrated, &sk, &restored);
+    try std.testing.expectEqual(@as(usize, 57), restored.slice().len);
+    try restored.verifyRecipients(&recipients);
+
+    // Verify recipient count errors are preserved by sealIndexDeterministic & computeRecipientsDigest.
+    try std.testing.expectError(error.NoRecipients, computeRecipientsDigest(&.{}));
+    try std.testing.expectError(error.NoRecipients, sealIndexDeterministic(&idx, &.{}, &fk, &nonce, &.{}, &out_buf));
+
+    var too_many: [bundle.MAX_RECIPIENTS + 1]bundle.Recipient = undefined;
+    for (&too_many) |*slot| slot.* = .{ .mlkem768_x25519 = pk };
+    try std.testing.expectError(error.TooManyRecipients, computeRecipientsDigest(&too_many));
+    try std.testing.expectError(error.TooManyRecipients, sealIndexDeterministic(&idx, &too_many, &fk, &nonce, &seeds, &out_buf));
 }
