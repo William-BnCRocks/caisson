@@ -2,6 +2,8 @@ const std = @import("std");
 const builtin = @import("builtin");
 const Io = std.Io;
 const caisson = @import("caisson");
+const stage2 = @import("stage2.zig");
+const adapters = @import("adapters.zig");
 
 const MAX_CLI_INPUT_BYTES: usize = 16 * 1024 * 1024;
 const MAX_IDENTITY_FILE_BYTES: usize = 64 * 1024;
@@ -12,6 +14,13 @@ pub const Command = enum {
     seal,
     unseal,
     run,
+    vault,
+    import_secret,
+    grant,
+    revoke,
+    gc,
+    rekey,
+    proxy,
     help,
     version,
     unknown,
@@ -24,6 +33,13 @@ pub fn parseCommand(args: []const []const u8) Command {
     if (std.mem.eql(u8, first, "seal")) return .seal;
     if (std.mem.eql(u8, first, "unseal")) return .unseal;
     if (std.mem.eql(u8, first, "run")) return .run;
+    if (std.mem.eql(u8, first, "vault")) return .vault;
+    if (std.mem.eql(u8, first, "import")) return .import_secret;
+    if (std.mem.eql(u8, first, "grant")) return .grant;
+    if (std.mem.eql(u8, first, "revoke")) return .revoke;
+    if (std.mem.eql(u8, first, "gc")) return .gc;
+    if (std.mem.eql(u8, first, "rekey")) return .rekey;
+    if (std.mem.eql(u8, first, "proxy")) return .proxy;
     if (std.mem.eql(u8, first, "--version") or std.mem.eql(u8, first, "-V") or std.mem.eql(u8, first, "version")) {
         return .version;
     }
@@ -530,12 +546,19 @@ fn runExec(gpa: std.mem.Allocator, io: Io, env_map: *const std.process.Environ.M
 
 fn printHelp(stdout: *Io.Writer) !void {
     try stdout.print(
-        "caisson {s} — post-quantum age v1.3 sealing kernel\n" ++
+        "caisson {s} — post-quantum age v1.3 sealing kernel & capability vault\n" ++
             "usage:\n" ++
             "  caisson keygen [-o <identity-file>]\n" ++
             "  caisson seal -r <recipient> [-r ...] [-R <recipients-file>] [-i <in>] [-o <out>]\n" ++
             "  caisson unseal -k <identity-file> [-i <in>] [-o <out>]\n" ++
             "  caisson run -k <identity-file> [--] <bundle.age> -- <cmd> [args...]\n" ++
+            "  caisson vault <init|put|get|list> --dir <vault-dir> ...\n" ++
+            "  caisson import --from <bw|op> --ref <id-or-op-uri> --dir <vault-dir> ...\n" ++
+            "  caisson grant --broker-recipient <age1pq1...> --runner <id> --host <host> ...\n" ++
+            "  caisson revoke --file <revocations.bin> [--capsule <hex> | --runner <id> | --tag <tag> | --all <epoch>]\n" ++
+            "  caisson gc --dir <vault-dir> -k <identity-file> [--apply]\n" ++
+            "  caisson rekey --dir <vault-dir> -k <old-identity> -r <new-recipient> [-r ...]\n" ++
+            "  caisson proxy --capsule <capsule.csn1> -k <broker-id> --url <https://...> --resolved-ip <ip> [--dry-run]\n" ++
             "  caisson [--version | --help]\n",
         .{caisson.versionSlice()},
     );
@@ -584,6 +607,41 @@ pub fn main(init: std.process.Init) !void {
                 std.process.exit(1);
             };
             if (code != 0) std.process.exit(code);
+        },
+        .vault => stage2.runVault(gpa, io, init.environ_map, args, stdout) catch |err| {
+            try stderr.print("caisson vault: {s}\n", .{@errorName(err)});
+            try stderr.flush();
+            std.process.exit(1);
+        },
+        .import_secret => stage2.runImport(gpa, io, init.environ_map, args, stdout) catch |err| {
+            try stderr.print("caisson import: {s}\n", .{@errorName(err)});
+            try stderr.flush();
+            std.process.exit(1);
+        },
+        .grant => stage2.runGrant(gpa, io, init.environ_map, args, stderr) catch |err| {
+            try stderr.print("caisson grant: {s}\n", .{@errorName(err)});
+            try stderr.flush();
+            std.process.exit(1);
+        },
+        .revoke => stage2.runRevoke(gpa, io, args, stdout) catch |err| {
+            try stderr.print("caisson revoke: {s}\n", .{@errorName(err)});
+            try stderr.flush();
+            std.process.exit(1);
+        },
+        .gc => stage2.runGc(gpa, io, init.environ_map, args, stdout) catch |err| {
+            try stderr.print("caisson gc: {s}\n", .{@errorName(err)});
+            try stderr.flush();
+            std.process.exit(1);
+        },
+        .rekey => stage2.runRekey(gpa, io, init.environ_map, args, stdout) catch |err| {
+            try stderr.print("caisson rekey: {s}\n", .{@errorName(err)});
+            try stderr.flush();
+            std.process.exit(1);
+        },
+        .proxy => stage2.runProxy(gpa, io, init.environ_map, args, stdout) catch |err| {
+            try stderr.print("caisson proxy: {s}\n", .{@errorName(err)});
+            try stderr.flush();
+            std.process.exit(1);
         },
         .unknown => {
             try stderr.print("caisson: unknown command '{s}'\n", .{args[1]});
@@ -664,4 +722,16 @@ test "parseIdentityText and parseRecipientsText skip comments and decode PQ keys
     var count: usize = 0;
     try parseRecipientsText(rec_text, &recs, &count);
     try std.testing.expectEqual(@as(usize, 1), count);
+}
+
+test "parseCommand recognizes Stage 2 commands and references submodules" {
+    try std.testing.expectEqual(Command.vault, parseCommand(&.{ "caisson", "vault" }));
+    try std.testing.expectEqual(Command.import_secret, parseCommand(&.{ "caisson", "import" }));
+    try std.testing.expectEqual(Command.grant, parseCommand(&.{ "caisson", "grant" }));
+    try std.testing.expectEqual(Command.revoke, parseCommand(&.{ "caisson", "revoke" }));
+    try std.testing.expectEqual(Command.gc, parseCommand(&.{ "caisson", "gc" }));
+    try std.testing.expectEqual(Command.rekey, parseCommand(&.{ "caisson", "rekey" }));
+    try std.testing.expectEqual(Command.proxy, parseCommand(&.{ "caisson", "proxy" }));
+    std.testing.refAllDecls(stage2);
+    std.testing.refAllDecls(adapters);
 }
