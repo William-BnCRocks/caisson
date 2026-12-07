@@ -99,8 +99,10 @@ pub const AuditEvent = struct {
         if (slicesOverlap(src, &self.host)) return error.OverlappingBuffers;
         if (src.len == 0 or src.len > capsule.MAX_HOST_LEN) return error.InvalidField;
         for (src) |ch| {
-            // Reject control chars, whitespace, userinfo ('@'), and slashes.
-            if (ch <= 0x20 or ch == 0x7f or ch == '@' or ch == '/' or ch == '\\') return error.InvalidField;
+            // Reject non-ASCII, control chars, whitespace, userinfo ('@'), slashes, query ('?'), and fragment ('#').
+            if (ch <= 0x20 or ch >= 0x7f or ch == '@' or ch == '/' or ch == '\\' or ch == '?' or ch == '#') {
+                return error.InvalidField;
+            }
         }
         wipe.array(capsule.MAX_HOST_LEN, &self.host);
         @memcpy(self.host[0..src.len], src);
@@ -119,7 +121,7 @@ pub const AuditEvent = struct {
         const stripped = raw_path[0 .. std.mem.indexOfAny(u8, raw_path, "?#") orelse raw_path.len];
         const copy_len = @min(stripped.len, capsule.MAX_PATH_LEN);
         for (stripped[0..copy_len]) |ch| {
-            if (ch < 0x20 or ch == 0x7f) return error.InvalidField;
+            if (ch < 0x20 or ch >= 0x7f) return error.InvalidField;
         }
         wipe.array(capsule.MAX_PATH_LEN, &self.path_only);
         @memcpy(self.path_only[0..copy_len], stripped[0..copy_len]);
@@ -229,7 +231,7 @@ fn appendJsonEscaped(out: []u8, pos: *usize, s: []const u8) Error!void {
             '\r' => try appendRaw(out, pos, "\\r"),
             '\t' => try appendRaw(out, pos, "\\t"),
             else => {
-                if (ch < 0x20 or ch == 0x7f) {
+                if (ch < 0x20 or ch >= 0x7f) {
                     const esc = [_]u8{ '\\', 'u', '0', '0', hex[ch >> 4], hex[ch & 0x0f] };
                     try appendRaw(out, pos, &esc);
                 } else {
@@ -257,6 +259,9 @@ test "AuditEvent strips query/fragment credentials and formats canonical NDJSON"
 
     try std.testing.expectEqualStrings("/gmail/v1/users/me/messages", ev.pathSlice());
     try std.testing.expectError(error.InvalidField, ev.setHost("user:pass@evil.example"));
+    try std.testing.expectError(error.InvalidField, ev.setHost("api.example.com?api_key=SECRET#frag"));
+    try std.testing.expectError(error.InvalidField, ev.setHost("api.example.\xff"));
+    try std.testing.expectError(error.InvalidField, ev.setPath("/v1/\xff"));
 
     var line_buf: [MAX_NDJSON_LINE_LEN]u8 = undefined;
     const line = try ev.formatNdjsonLine(&line_buf);

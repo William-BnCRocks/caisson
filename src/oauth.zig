@@ -106,7 +106,12 @@ pub const AccessTokenCache = struct {
     ) Error!void {
         if (!isValidTokenBytes(access_token)) return error.InvalidToken;
         if (expires_at <= now_unix) return error.InvalidToken;
-        if (slicesOverlap(access_token, std.mem.asBytes(self))) return error.OverlappingBuffers;
+        if (header.runnerIdSlice().len == 0) return error.InvalidIdentifier;
+        if (slicesOverlap(access_token, std.mem.asBytes(self)) or
+            slicesOverlap(std.mem.asBytes(header), std.mem.asBytes(self)))
+        {
+            return error.OverlappingBuffers;
+        }
 
         // 1. Update existing slot for same capsule_id
         for (&self.entries) |*slot| {
@@ -239,15 +244,20 @@ pub const RefreshLeaseStore = struct {
     ) Error!u64 {
         if (!isValidTokenBytes(refresh_token)) return error.InvalidToken;
         if (header.runnerIdSlice().len == 0) return error.InvalidIdentifier;
-        if (slicesOverlap(refresh_token, std.mem.asBytes(self))) return error.OverlappingBuffers;
+        if (slicesOverlap(refresh_token, std.mem.asBytes(self)) or
+            slicesOverlap(std.mem.asBytes(header), std.mem.asBytes(self)))
+        {
+            return error.OverlappingBuffers;
+        }
 
         for (&self.leases) |*slot| {
             if (slot.active and std.mem.eql(u8, &slot.header.capsule_id, &header.capsule_id)) {
+                const next_gen = std.math.add(u64, slot.generation, 1) catch return error.InvalidFormat;
                 slot.refresh_token.deinit();
                 try slot.refresh_token.set(refresh_token);
                 slot.header = header.*;
                 slot.rotated_at = now_unix;
-                slot.generation += 1;
+                slot.generation = next_gen;
                 return slot.generation;
             }
         }
@@ -371,6 +381,7 @@ pub const RefreshLeaseStore = struct {
             pos += 8;
             const generation = std.mem.readInt(u64, src[pos..][0..8], .little);
             pos += 8;
+            if (generation == 0 or generation == std.math.maxInt(u64)) return error.InvalidFormat;
             const tok_len: usize = std.mem.readInt(u16, src[pos..][0..2], .little);
             pos += 2;
             if (tok_len == 0 or tok_len > MAX_TOKEN_LEN or pos + tok_len > src.len) {
@@ -680,8 +691,10 @@ pub fn parseTokenResponse(
 
     var has_access = false;
     var has_refresh = false;
+    var has_bearer_type = false;
     var expires_in: u64 = 0;
     var key_buf: [64]u8 = @splat(0);
+    var type_buf: [64]u8 = @splat(0);
 
     while (try readJsonKeyInto(&scanner, &key_buf)) |key| {
         if (std.mem.eql(u8, key, "access_token")) {
@@ -690,6 +703,10 @@ pub fn parseTokenResponse(
         } else if (std.mem.eql(u8, key, "refresh_token")) {
             try readJsonStringInto(&scanner, out_refresh);
             has_refresh = true;
+        } else if (std.mem.eql(u8, key, "token_type")) {
+            const tok_type = (try readJsonKeyInto(&scanner, &type_buf)) orelse return error.InvalidResponse;
+            if (!std.ascii.eqlIgnoreCase(tok_type, "Bearer")) return error.InvalidResponse;
+            has_bearer_type = true;
         } else if (std.mem.eql(u8, key, "expires_in")) {
             const num_tok = scanner.next() catch return error.InvalidResponse;
             switch (num_tok) {
@@ -705,7 +722,7 @@ pub fn parseTokenResponse(
 
     const eof = scanner.next() catch return error.InvalidResponse;
     if (eof != .end_of_document) return error.InvalidResponse;
-    if (!has_access or expires_in == 0) return error.InvalidResponse;
+    if (!has_access or !has_bearer_type or expires_in == 0) return error.InvalidResponse;
 
     const expires_at = std.math.add(u64, now_unix, expires_in) catch return error.InvalidResponse;
     return .{
@@ -813,8 +830,40 @@ test "OAuth form encoding and zero-heap JSON token response parsing" {
     try std.testing.expectEqualStrings("ya29.fresh", access.slice());
     try std.testing.expectEqualStrings("1//rotated", refresh.slice());
 
-    // Error on malformed JSON wipes prior tokens
-    try std.testing.expectError(error.InvalidResponse, parseTokenResponse("{\"expires_in\":3600}", 1_700_000_000, &access, &refresh));
+    // Missing or non-Bearer token_type must fail closed and wipe prior tokens
+    try std.testing.expectError(
+        error.InvalidResponse,
+        parseTokenResponse("{\"access_token\":\"ya29.x\",\"expires_in\":3600}", 1_700_000_000, &access, &refresh),
+    );
     try std.testing.expectEqual(@as(usize, 0), access.len);
     try std.testing.expectEqual(@as(usize, 0), refresh.len);
+    try std.testing.expectError(
+        error.InvalidResponse,
+        parseTokenResponse("{\"access_token\":\"ya29.x\",\"expires_in\":3600,\"token_type\":\"DPoP\"}", 1_700_000_000, &access, &refresh),
+    );
+
+    // Empty runner_id and aliased header pointers must be rejected
+    var cache: AccessTokenCache = .{};
+    defer cache.deinit();
+    const empty_hdr: capsule.CapsuleHeader = .{ .capsule_id = @splat(0x55), .epoch = 1 };
+    try std.testing.expectError(error.InvalidIdentifier, cache.put(&empty_hdr, "tok", 1_700_003_600, 1_700_000_000));
+
+    var valid_hdr: capsule.CapsuleHeader = .{ .capsule_id = @splat(0x55), .epoch = 1 };
+    try valid_hdr.setRunnerId("runner-01");
+    try cache.put(&valid_hdr, "tok", 1_700_003_600, 1_700_000_000);
+    try std.testing.expectError(error.OverlappingBuffers, cache.put(&cache.entries[0].header, "tok2", 1_700_003_700, 1_700_000_000));
+
+    // Max-u64 generation in wire bytes must be rejected on decode
+    var store: RefreshLeaseStore = .{};
+    defer store.deinit();
+    _ = try store.set(&valid_hdr, "rt_1", 1_700_000_000);
+    try std.testing.expectError(error.OverlappingBuffers, store.set(&store.leases[0].header, "rt_2", 1_700_000_100));
+    var plain_wire: [256]u8 = undefined;
+    const encoded = try store.encodePlaintext(&plain_wire);
+    const hdr_len: usize = std.mem.readInt(u16, encoded[7..9], .little);
+    const gen_off = 9 + hdr_len + 8;
+    std.mem.writeInt(u64, encoded[gen_off..][0..8], std.math.maxInt(u64), .little);
+    var decoded: RefreshLeaseStore = .{};
+    defer decoded.deinit();
+    try std.testing.expectError(error.InvalidFormat, RefreshLeaseStore.decodePlaintext(encoded, &decoded));
 }
