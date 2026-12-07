@@ -11,6 +11,22 @@ comptime {
     }
 }
 
+fn addFileTestRun(
+    b: *std.Build,
+    path: []const u8,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+) *std.Build.Step.Run {
+    const t = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path(path),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    return b.addRunArtifact(t);
+}
+
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
@@ -40,17 +56,41 @@ pub fn build(b: *std.Build) void {
     const run_step = b.step("run", "Run the caisson CLI");
     run_step.dependOn(&run_cmd.step);
 
-    // Per-package test steps
-    const core_tests = b.addTest(.{
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("src/root.zig"),
-            .target = target,
-            .optimize = optimize,
-        }),
-    });
-    const run_core_tests = b.addRunArtifact(core_tests);
-    const test_core_step = b.step("test-core", "Run core library unit tests");
+    // Core umbrella and per-subsystem test steps
+    const run_core_tests = addFileTestRun(b, "src/root.zig", target, optimize);
+    const test_core_step = b.step("test-core", "Run all core library unit tests");
     test_core_step.dependOn(&run_core_tests.step);
+
+    const test_age_step = b.step("test-age", "Run post-quantum age v1.3 kernel tests");
+    for ([_][]const u8{
+        "src/wipe.zig",
+        "src/bech32.zig",
+        "src/hpke.zig",
+        "src/stanza.zig",
+        "src/stream.zig",
+        "src/bundle.zig",
+        "src/root.zig",
+    }) |p| {
+        test_age_step.dependOn(&addFileTestRun(b, p, target, optimize).step);
+    }
+
+    const test_otp_step = b.step("test-otp", "Run HOTP/TOTP and otpauth URI tests");
+    test_otp_step.dependOn(&addFileTestRun(b, "src/otp.zig", target, optimize).step);
+
+    const test_vault_step = b.step("test-vault", "Run blind-blob vault and encrypted index tests");
+    test_vault_step.dependOn(&addFileTestRun(b, "src/vault.zig", target, optimize).step);
+    test_vault_step.dependOn(&addFileTestRun(b, "src/vault_index.zig", target, optimize).step);
+
+    const test_capsule_step = b.step("test-capsule", "Run action capsule and revocation store tests");
+    test_capsule_step.dependOn(&addFileTestRun(b, "src/capsule.zig", target, optimize).step);
+    test_capsule_step.dependOn(&addFileTestRun(b, "src/revocation.zig", target, optimize).step);
+
+    const test_oauth_step = b.step("test-oauth", "Run OAuth refresh lease and audit log tests");
+    test_oauth_step.dependOn(&addFileTestRun(b, "src/oauth.zig", target, optimize).step);
+    test_oauth_step.dependOn(&addFileTestRun(b, "src/audit_log.zig", target, optimize).step);
+
+    const test_broker_step = b.step("test-broker", "Run sans-IO capability broker tests");
+    test_broker_step.dependOn(&addFileTestRun(b, "src/broker.zig", target, optimize).step);
 
     const cli_tests = b.addTest(.{
         .root_module = cli_exe.root_module,
