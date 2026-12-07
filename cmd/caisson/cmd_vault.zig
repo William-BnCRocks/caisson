@@ -584,8 +584,8 @@ pub fn runRekey(
         rekeyed += 1;
     }
 
-    try store.saveVaultIndex(gpa, io, dir, new_index, recipients[0..rec_count], false);
     try store.saveVaultRecipients(gpa, io, dir, recipients[0..rec_count]);
+    try store.saveVaultIndex(gpa, io, dir, new_index, recipients[0..rec_count], false);
 
     // Remove old blobs sealed to the retired recipient set so the compromised
     // or retired key cannot decrypt leftover ciphertext files on disk.
