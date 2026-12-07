@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Block staged secrets, key material, and build caches (NUL-safe).
+while IFS= read -r -d '' path; do
+  base="${path##*/}"
+  case "$path" in
+    .zig-cache/*|zig-out/*|zig-pkg/*|*/.zig-cache/*|*/zig-out/*|*/zig-pkg/*)
+      echo "pre-commit: refusing to commit build cache path: $path" >&2
+      exit 1
+      ;;
+  esac
+  case "$base" in
+    .env.example)
+      ;;
+    .env|.env.*|*.agekey|*.pem|*.key|id_ed25519|id_rsa)
+      echo "pre-commit: refusing to commit secret/env file: $path" >&2
+      exit 1
+      ;;
+  esac
+done < <(git diff --cached --name-only --diff-filter=ACM -z)
