@@ -1523,6 +1523,21 @@ fn toIoIpAddress(ip: caisson.broker.IpAddr, port: u16) Io.net.IpAddress {
     };
 }
 
+/// Inserts `Connection: close\r\n` immediately before the terminating `\r\n\r\n`
+/// of a broker-serialized HTTP/1.1 request head so upstream servers close the
+/// socket after sending the response instead of holding keep-alive open.
+fn appendConnectionClose(wire_buf: []u8, wire_len: usize) ![]const u8 {
+    const conn_hdr = "Connection: close\r\n";
+    if (wire_len < 4 or !std.mem.eql(u8, wire_buf[wire_len - 4 .. wire_len], "\r\n\r\n")) {
+        return error.InvalidWireRequest;
+    }
+    if (wire_len + conn_hdr.len > wire_buf.len) return error.OutputTooSmall;
+    const insert_at = wire_len - 2;
+    @memcpy(wire_buf[insert_at..][0..conn_hdr.len], conn_hdr);
+    @memcpy(wire_buf[insert_at + conn_hdr.len ..][0..2], "\r\n");
+    return wire_buf[0 .. wire_len + conn_hdr.len];
+}
+
 fn parseHttpStatusCode(prefix: []const u8) u16 {
     // Expect "HTTP/1.x NNN"
     if (!std.mem.startsWith(u8, prefix, "HTTP/")) return 0;
@@ -1560,14 +1575,14 @@ fn forwardAuthorizedRequest(
 
         const net_read_buf = try gpa.alloc(u8, std.crypto.tls.Client.min_buffer_len);
         defer gpa.free(net_read_buf);
-        const net_write_buf = try gpa.alloc(u8, 4096);
+        const net_write_buf = try gpa.alloc(u8, std.crypto.tls.Client.min_buffer_len);
         defer {
             caisson.wipe.slice(net_write_buf);
             gpa.free(net_write_buf);
         }
         const tls_read_buf = try gpa.alloc(u8, std.crypto.tls.Client.min_buffer_len);
         defer gpa.free(tls_read_buf);
-        const tls_write_buf = try gpa.alloc(u8, 4096);
+        const tls_write_buf = try gpa.alloc(u8, std.crypto.tls.Client.min_buffer_len);
         defer {
             caisson.wipe.slice(tls_write_buf);
             gpa.free(tls_write_buf);
@@ -1597,7 +1612,7 @@ fn forwardAuthorizedRequest(
                 .write_buffer = tls_write_buf,
                 .entropy = &entropy,
                 .realtime_now = now_ts,
-                .allow_truncation_attacks = true,
+                .allow_truncation_attacks = false,
             },
         );
 
@@ -1757,18 +1772,6 @@ pub fn runProxy(
         };
     }
 
-    var has_connection_hdr = false;
-    for (headers[0..hdr_count]) |h| {
-        if (std.ascii.eqlIgnoreCase(h.name, "Connection")) {
-            has_connection_hdr = true;
-            break;
-        }
-    }
-    if (!has_connection_hdr and hdr_count < headers.len) {
-        headers[hdr_count] = .{ .name = "Connection", .value = "close" };
-        hdr_count += 1;
-    }
-
     var sk: caisson.wipe.Secret(caisson.bech32.PQ_IDENTITY_SEED_LEN) = .empty;
     defer sk.deinit();
     try loadIdentity(gpa, io, env_map, id_path, &sk);
@@ -1837,12 +1840,13 @@ pub fn runProxy(
     }
 
     if (final_err == null and !dry_run) {
+        const outbound_wire = try appendConnectionClose(out_wire, plan.wire_len);
         const status_code = forwardAuthorizedRequest(
             gpa,
             io,
             &plan,
             ips[0..ip_count],
-            out_wire[0..plan.wire_len],
+            outbound_wire,
             stdout,
         ) catch |err| {
             audit_ev.decision = .deny_invalid;
@@ -2105,6 +2109,7 @@ test "proxy forwards authorized HTTP request over loopback and honors --dry-run"
         srv: *Io.net.Server,
         io: Io,
         saw_bearer: bool = false,
+        saw_conn_close: bool = false,
 
         fn run(ctx: *@This()) void {
             const conn = ctx.srv.accept(ctx.io) catch return;
@@ -2117,6 +2122,9 @@ test "proxy forwards authorized HTTP request over loopback and honors --dry-run"
                 const line = r.interface.takeDelimiterInclusive('\n') catch break;
                 if (std.mem.eql(u8, line, "Authorization: Bearer tok_live_42\r\n")) {
                     ctx.saw_bearer = true;
+                }
+                if (std.mem.eql(u8, line, "Connection: close\r\n")) {
+                    ctx.saw_conn_close = true;
                 }
                 if (std.mem.eql(u8, line, "\r\n") or std.mem.eql(u8, line, "\n")) break;
             }
@@ -2140,6 +2148,7 @@ test "proxy forwards authorized HTTP request over loopback and honors --dry-run"
     srv_thread.join();
 
     try std.testing.expect(sctx.saw_bearer);
+    try std.testing.expect(sctx.saw_conn_close);
     try std.testing.expect(std.mem.indexOf(u8, out_writer.buffered(), "HTTP/1.1 200 OK") != null);
     try std.testing.expect(std.mem.endsWith(u8, out_writer.buffered(), "pong"));
 
