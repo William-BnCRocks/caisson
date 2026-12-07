@@ -1,5 +1,6 @@
 const std = @import("std");
 const wipe = @import("wipe.zig");
+const bech32 = @import("bech32.zig");
 const hpke = @import("hpke.zig");
 const stanza = @import("stanza.zig");
 const stream = @import("stream.zig");
@@ -7,11 +8,16 @@ const bundle = @import("bundle.zig");
 const vault = @import("vault.zig");
 
 pub const MAX_INDEX_ENTRIES: usize = 256;
-pub const MAX_INDEX_PAYLOAD_LEN: usize = vault.MAX_BUCKET_LEN - vault.FRAME_HEADER_LEN;
+pub const RECIPIENTS_DIGEST_LEN: usize = 32;
+const RECIPIENTS_TRAILER_LEN: usize = 1 + RECIPIENTS_DIGEST_LEN;
+const RECIPIENTS_TRAILER_TAG: u8 = 0x01;
+pub const MAX_INDEX_PAYLOAD_LEN: usize = vault.MAX_BUCKET_LEN - vault.FRAME_HEADER_LEN - RECIPIENTS_TRAILER_LEN;
 const ENTRY_FIXED_LEN: usize = vault.RECORD_ID_LEN + vault.BLOB_ID_LEN + 1 + 8 + 8 + 2 + 2 + 2;
 
 pub const Error = vault.Error || error{
     IndexFull,
+    UnauthenticatedRecipients,
+    RecipientConfigTampered,
 };
 
 fn slicesOverlap(a: []const u8, b: []const u8) bool {
@@ -70,10 +76,25 @@ pub const IndexEntry = struct {
 pub const VaultIndex = struct {
     entries: [MAX_INDEX_ENTRIES]IndexEntry = @splat(.{}),
     count: u16 = 0,
+    recipients_digest: [RECIPIENTS_DIGEST_LEN]u8 = @splat(0),
+    has_recipients_digest: bool = false,
 
     pub fn deinit(self: *VaultIndex) void {
         for (&self.entries) |*e| e.deinit();
         self.count = 0;
+        wipe.array(RECIPIENTS_DIGEST_LEN, &self.recipients_digest);
+        self.has_recipients_digest = false;
+    }
+
+    /// Verifies that `recipients` matches the authenticated canonical recipient
+    /// digest bound inside this unsealed `VaultIndex`. Fails closed if no digest
+    /// is present or if the canonical recipient set differs.
+    pub fn verifyRecipients(self: *const VaultIndex, recipients: []const bundle.Recipient) Error!void {
+        if (!self.has_recipients_digest) return error.UnauthenticatedRecipients;
+        const actual = try computeRecipientsDigest(recipients);
+        if (!std.crypto.timing_safe.eql([RECIPIENTS_DIGEST_LEN]u8, actual, self.recipients_digest)) {
+            return error.RecipientConfigTampered;
+        }
     }
 
     pub fn slice(self: *const VaultIndex) []const IndexEntry {
@@ -216,6 +237,62 @@ fn readU16Field(src: []const u8, pos: *usize, max_len: usize) Error![]const u8 {
     return s;
 }
 
+/// Computes a canonical, order-independent, deduplicated BLAKE3-256 digest of
+/// a vault's recipient set for binding into the authenticated `VaultIndex`.
+pub fn computeRecipientsDigest(recipients: []const bundle.Recipient) Error![RECIPIENTS_DIGEST_LEN]u8 {
+    if (recipients.len == 0 or recipients.len > bundle.MAX_RECIPIENTS) return error.InvalidFrame;
+
+    const EncSlot = struct {
+        buf: [bech32.MAX_ENCODED_LEN]u8 = @splat(0),
+        len: u16 = 0,
+        fn slice(self: *const @This()) []const u8 {
+            return self.buf[0..self.len];
+        }
+    };
+
+    var slots: [bundle.MAX_RECIPIENTS]EncSlot = @splat(.{});
+    var count: usize = 0;
+    for (recipients) |r| {
+        var enc_buf: [bech32.MAX_ENCODED_LEN]u8 = undefined;
+        const encoded = switch (r) {
+            .mlkem768_x25519 => |pk| bech32.encodePqRecipient(&pk, &enc_buf) catch return error.InvalidFrame,
+            .mlkem768_p256_tag => |pk| bech32.encodeTagPqRecipient(&pk, &enc_buf) catch return error.InvalidFrame,
+        };
+        var dup = false;
+        for (slots[0..count]) |*existing| {
+            if (std.mem.eql(u8, existing.slice(), encoded)) {
+                dup = true;
+                break;
+            }
+        }
+        if (dup) continue;
+        @memcpy(slots[count].buf[0..encoded.len], encoded);
+        slots[count].len = @intCast(encoded.len);
+        count += 1;
+    }
+
+    // Insertion-sort canonical Bech32 recipient strings lexicographically.
+    var i: usize = 1;
+    while (i < count) : (i += 1) {
+        const key = slots[i];
+        var j: usize = i;
+        while (j > 0 and std.mem.lessThan(u8, key.slice(), slots[j - 1].slice())) : (j -= 1) {
+            slots[j] = slots[j - 1];
+        }
+        slots[j] = key;
+    }
+
+    var hasher = std.crypto.hash.Blake3.init(.{});
+    hasher.update("caisson/vault-recipients/v1\n");
+    for (slots[0..count]) |*slot| {
+        hasher.update(slot.slice());
+        hasher.update("\n");
+    }
+    var out: [RECIPIENTS_DIGEST_LEN]u8 = undefined;
+    hasher.final(&out);
+    return out;
+}
+
 /// Seals the local `VaultIndex` into a fixed-bucket padded C2SP age v1.3 blob.
 pub fn sealIndexDeterministic(
     index: *const VaultIndex,
@@ -256,6 +333,13 @@ pub fn sealIndexDeterministic(
         try appendU16Field(&payload_buf, &pos, entry.urlSlice());
         try appendU16Field(&payload_buf, &pos, entry.tagsSlice());
     }
+
+    const rec_digest = try computeRecipientsDigest(recipients);
+    if (pos + RECIPIENTS_TRAILER_LEN > payload_buf.len) return error.RecordTooLarge;
+    payload_buf[pos] = RECIPIENTS_TRAILER_TAG;
+    pos += 1;
+    @memcpy(payload_buf[pos..][0..RECIPIENTS_DIGEST_LEN], &rec_digest);
+    pos += RECIPIENTS_DIGEST_LEN;
 
     var frame_buf: [vault.MAX_BUCKET_LEN]u8 = @splat(0);
     defer wipe.array(frame_buf.len, &frame_buf);
@@ -329,6 +413,12 @@ pub fn unsealIndexXWing(
         out_index.count = @intCast(i + 1);
     }
 
+    if (pos + RECIPIENTS_TRAILER_LEN == payload.len and payload[pos] == RECIPIENTS_TRAILER_TAG) {
+        pos += 1;
+        @memcpy(&out_index.recipients_digest, payload[pos..][0..RECIPIENTS_DIGEST_LEN]);
+        out_index.has_recipients_digest = true;
+        pos += RECIPIENTS_DIGEST_LEN;
+    }
     if (pos != payload.len) return error.InvalidFrame;
 }
 
@@ -456,4 +546,63 @@ test "VaultIndex enforces sealable byte budget and rejects duplicate record_ids 
     dup_idx.entries[0].record_id = @splat(0xee);
     dup_idx.entries[1].record_id = @splat(0xee);
     try std.testing.expectError(error.InvalidFrame, sealIndexDeterministic(&dup_idx, &recipients, &file_key, &nonce, &seeds, &out_buf));
+}
+
+test "VaultIndex binds and verifies canonical recipient configuration" {
+    var sk_a: wipe.Secret(32) = .empty;
+    defer sk_a.deinit();
+    @memset(sk_a.asMutSlice(), 0x31);
+    var pk_a: [hpke.XWing.PUBLIC_KEY_LEN]u8 = undefined;
+    try hpke.XWing.derivePublicKey(&sk_a, &pk_a);
+
+    var sk_b: wipe.Secret(32) = .empty;
+    defer sk_b.deinit();
+    @memset(sk_b.asMutSlice(), 0x32);
+    var pk_b: [hpke.XWing.PUBLIC_KEY_LEN]u8 = undefined;
+    try hpke.XWing.derivePublicKey(&sk_b, &pk_b);
+
+    var sk_c: wipe.Secret(32) = .empty;
+    defer sk_c.deinit();
+    @memset(sk_c.asMutSlice(), 0x33);
+    var pk_c: [hpke.XWing.PUBLIC_KEY_LEN]u8 = undefined;
+    try hpke.XWing.derivePublicKey(&sk_c, &pk_c);
+
+    const recs_ab = [_]bundle.Recipient{
+        .{ .mlkem768_x25519 = pk_a },
+        .{ .mlkem768_x25519 = pk_b },
+    };
+    const recs_ba_dup = [_]bundle.Recipient{
+        .{ .mlkem768_x25519 = pk_b },
+        .{ .mlkem768_x25519 = pk_a },
+        .{ .mlkem768_x25519 = pk_b },
+    };
+    const recs_abc = [_]bundle.Recipient{
+        .{ .mlkem768_x25519 = pk_a },
+        .{ .mlkem768_x25519 = pk_b },
+        .{ .mlkem768_x25519 = pk_c },
+    };
+
+    var idx: VaultIndex = .{};
+    defer idx.deinit();
+    try std.testing.expectError(error.UnauthenticatedRecipients, idx.verifyRecipients(&recs_ab));
+
+    var fk: wipe.Secret(stanza.FILE_KEY_LEN) = .empty;
+    defer fk.deinit();
+    @memset(fk.asMutSlice(), 0x41);
+    const nonce: [stream.NONCE_LEN]u8 = @splat(0x42);
+    var seeds = [_]wipe.Secret(bundle.ENCAPS_SEED_LEN){ .empty, .empty };
+    defer for (&seeds) |*sd| sd.deinit();
+    @memset(seeds[0].asMutSlice(), 0x43);
+    @memset(seeds[1].asMutSlice(), 0x44);
+
+    var out_buf: [vault.MAX_BUCKET_LEN + 4096]u8 = undefined;
+    const sealed = try sealIndexDeterministic(&idx, &recs_ab, &fk, &nonce, &seeds, &out_buf);
+
+    var opened: VaultIndex = .{};
+    defer opened.deinit();
+    try unsealIndexXWing(sealed, &sk_a, &opened);
+
+    try opened.verifyRecipients(&recs_ab);
+    try opened.verifyRecipients(&recs_ba_dup);
+    try std.testing.expectError(error.RecipientConfigTampered, opened.verifyRecipients(&recs_abc));
 }

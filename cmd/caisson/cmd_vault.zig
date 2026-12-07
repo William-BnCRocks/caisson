@@ -139,15 +139,6 @@ pub fn runVault(
         var vlock = try store.acquireVaultLock(gpa, io, dir);
         defer vlock.release();
 
-        var canon_buf: [caisson.bundle.MAX_RECIPIENTS]caisson.bundle.Recipient = undefined;
-        const recipients = try store.resolveCanonicalVaultRecipients(
-            gpa,
-            io,
-            dir,
-            cli_recipients[0..cli_rec_count],
-            &canon_buf,
-        );
-
         const index = try gpa.create(caisson.vault_index.VaultIndex);
         index.* = .{};
         defer {
@@ -155,6 +146,16 @@ pub fn runVault(
             gpa.destroy(index);
         }
         try store.loadVaultIndex(gpa, io, dir, &sk, index);
+
+        var canon_buf: [caisson.bundle.MAX_RECIPIENTS]caisson.bundle.Recipient = undefined;
+        const recipients = try store.resolveCanonicalVaultRecipients(
+            gpa,
+            io,
+            dir,
+            index,
+            cli_recipients[0..cli_rec_count],
+            &canon_buf,
+        );
 
         const rec = try gpa.create(caisson.vault.Record);
         rec.* = .{ .kind = kind, .updated_at = store.nowUnix(io) };
@@ -364,15 +365,6 @@ pub fn runImport(
     var vlock = try store.acquireVaultLock(gpa, io, dir);
     defer vlock.release();
 
-    var canon_buf: [caisson.bundle.MAX_RECIPIENTS]caisson.bundle.Recipient = undefined;
-    const recipients = try store.resolveCanonicalVaultRecipients(
-        gpa,
-        io,
-        dir,
-        cli_recipients[0..cli_rec_count],
-        &canon_buf,
-    );
-
     const index = try gpa.create(caisson.vault_index.VaultIndex);
     index.* = .{};
     defer {
@@ -380,6 +372,16 @@ pub fn runImport(
         gpa.destroy(index);
     }
     try store.loadVaultIndex(gpa, io, dir, &sk, index);
+
+    var canon_buf: [caisson.bundle.MAX_RECIPIENTS]caisson.bundle.Recipient = undefined;
+    const recipients = try store.resolveCanonicalVaultRecipients(
+        gpa,
+        io,
+        dir,
+        index,
+        cli_recipients[0..cli_rec_count],
+        &canon_buf,
+    );
 
     const rec = try gpa.create(caisson.vault.Record);
     rec.* = .{ .kind = kind, .updated_at = store.nowUnix(io) };
@@ -698,4 +700,22 @@ test "vault init refuses overwrite, put updates existing name, rekey removes old
     out_writer = Io.Writer.fixed(&out_buf);
     try runVault(gpa, io, &env_map, &.{ "caisson", "vault", "get", "--dir", vault_dir, "-k", id_b_path, "--name", "api" }, &out_writer);
     try std.testing.expectEqualStrings("rotated-value\n", out_writer.buffered());
+
+    // 5. Tampering with recipients.txt (appending retired key A) fails closed on vault put.
+    const rec_path = try std.fs.path.join(gpa, &.{ vault_dir, "recipients.txt" });
+    defer gpa.free(rec_path);
+    const tampered = try std.fmt.allocPrint(gpa, "{s}\n{s}\n", .{ rec_b_str, rec_a_str });
+    defer gpa.free(tampered);
+    try store.writeAtomicFile(gpa, io, rec_path, tampered, false);
+    try std.testing.expectError(
+        error.RecipientConfigTampered,
+        runVault(gpa, io, &env_map, &.{ "caisson", "vault", "put", "--dir", vault_dir, "-k", id_b_path, "--name", "api2", "-i", sec1_path }, &out_writer),
+    );
+
+    // 6. Deleting recipients.txt fails closed even when -r is passed on the CLI.
+    try Io.Dir.cwd().deleteFile(io, rec_path);
+    try std.testing.expectError(
+        error.MissingRecipientsConfig,
+        runVault(gpa, io, &env_map, &.{ "caisson", "vault", "put", "--dir", vault_dir, "-k", id_b_path, "-r", rec_b_str, "--name", "api2", "-i", sec1_path }, &out_writer),
+    );
 }

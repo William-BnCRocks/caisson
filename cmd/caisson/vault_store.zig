@@ -296,20 +296,17 @@ pub fn resolveCanonicalVaultRecipients(
     gpa: std.mem.Allocator,
     io: Io,
     vault_dir: []const u8,
+    index: *const caisson.vault_index.VaultIndex,
     cli_recipients: []const caisson.bundle.Recipient,
     out_buf: *[caisson.bundle.MAX_RECIPIENTS]caisson.bundle.Recipient,
 ) ![]const caisson.bundle.Recipient {
     var canon_count: usize = 0;
     loadVaultRecipients(gpa, io, vault_dir, out_buf, &canon_count) catch |err| switch (err) {
-        error.FileNotFound => {
-            if (cli_recipients.len == 0) return error.NoRecipients;
-            try validateVaultRecipients(cli_recipients);
-            @memcpy(out_buf[0..cli_recipients.len], cli_recipients);
-            return out_buf[0..cli_recipients.len];
-        },
+        error.FileNotFound => return error.MissingRecipientsConfig,
         else => return err,
     };
     try validateVaultRecipients(out_buf[0..canon_count]);
+    try index.verifyRecipients(out_buf[0..canon_count]);
     if (cli_recipients.len > 0 and !recipientsSetEqual(cli_recipients, out_buf[0..canon_count])) {
         return error.RecipientSetMismatch;
     }
