@@ -59,6 +59,46 @@ pub fn main(init: std.process.Init) !void {
     try stdout.flush();
 }
 
+fn mapSourceTarget(full_path: []const u8, default_target: []const u8) []const u8 {
+    if (std.mem.eql(u8, full_path, "src/freestanding_check.zig")) {
+        return "zig build audit (freestanding)";
+    }
+    if (std.mem.eql(u8, full_path, "tests/oracle_age.zig")) {
+        return "zig build oracle -Doracle=true";
+    }
+    if (std.mem.eql(u8, full_path, "src/otp.zig")) {
+        return "zig build test-otp";
+    }
+    if (std.mem.eql(u8, full_path, "src/vault.zig") or
+        std.mem.eql(u8, full_path, "src/vault_index.zig"))
+    {
+        return "zig build test-vault";
+    }
+    if (std.mem.eql(u8, full_path, "src/capsule.zig") or
+        std.mem.eql(u8, full_path, "src/revocation.zig"))
+    {
+        return "zig build test-capsule";
+    }
+    if (std.mem.eql(u8, full_path, "src/oauth.zig") or
+        std.mem.eql(u8, full_path, "src/audit_log.zig"))
+    {
+        return "zig build test-oauth";
+    }
+    if (std.mem.eql(u8, full_path, "src/broker.zig")) {
+        return "zig build test-broker";
+    }
+    if (std.mem.eql(u8, full_path, "src/wipe.zig") or
+        std.mem.eql(u8, full_path, "src/bech32.zig") or
+        std.mem.eql(u8, full_path, "src/hpke.zig") or
+        std.mem.eql(u8, full_path, "src/stanza.zig") or
+        std.mem.eql(u8, full_path, "src/stream.zig") or
+        std.mem.eql(u8, full_path, "src/bundle.zig"))
+    {
+        return "zig build test-age";
+    }
+    return default_target;
+}
+
 fn collectDir(
     gpa: std.mem.Allocator,
     io: Io,
@@ -89,12 +129,7 @@ fn collectDir(
         defer gpa.free(content);
 
         const counts = countLines(content);
-        const mapped = if (std.mem.eql(u8, full_path, "src/freestanding_check.zig"))
-            "zig build audit (freestanding)"
-        else if (std.mem.eql(u8, full_path, "tests/oracle_age.zig"))
-            "zig build oracle -Doracle=true"
-        else
-            target;
+        const mapped = mapSourceTarget(full_path, target);
 
         try entries.append(gpa, .{
             .path = full_path,
@@ -174,4 +209,14 @@ test "countLines ignores braces inside strings and comments" {
     const counts = countLines(sample);
     try std.testing.expectEqual(@as(usize, 1), counts.code);
     try std.testing.expectEqual(@as(usize, 4), counts.tests);
+}
+
+test "mapSourceTarget maps each subsystem to its per-package test target" {
+    try std.testing.expectEqualStrings("zig build test-age", mapSourceTarget("src/bundle.zig", "zig build test-core"));
+    try std.testing.expectEqualStrings("zig build test-otp", mapSourceTarget("src/otp.zig", "zig build test-core"));
+    try std.testing.expectEqualStrings("zig build test-vault", mapSourceTarget("src/vault.zig", "zig build test-core"));
+    try std.testing.expectEqualStrings("zig build test-capsule", mapSourceTarget("src/capsule.zig", "zig build test-core"));
+    try std.testing.expectEqualStrings("zig build test-oauth", mapSourceTarget("src/oauth.zig", "zig build test-core"));
+    try std.testing.expectEqualStrings("zig build test-broker", mapSourceTarget("src/broker.zig", "zig build test-core"));
+    try std.testing.expectEqualStrings("zig build test-core", mapSourceTarget("src/root.zig", "zig build test-core"));
 }
