@@ -52,21 +52,58 @@ pub fn parseCommand(args: []const []const u8) Command {
     return .unknown;
 }
 
+pub const MAX_ALLOW_ENV_RULES: usize = 64;
+
 pub const RunArgs = struct {
     identity_path: ?[]const u8 = null,
     bundle_path: []const u8,
     child_argv: []const []const u8,
+    allow_keys: [MAX_ALLOW_ENV_RULES][]const u8 = @splat(""),
+    allow_key_count: usize = 0,
+    allow_prefixes: [MAX_ALLOW_ENV_RULES][]const u8 = @splat(""),
+    allow_prefix_count: usize = 0,
+
+    pub fn allowKeysSlice(self: *const RunArgs) []const []const u8 {
+        return self.allow_keys[0..self.allow_key_count];
+    }
+
+    pub fn allowPrefixesSlice(self: *const RunArgs) []const []const u8 {
+        return self.allow_prefixes[0..self.allow_prefix_count];
+    }
 };
 
-/// Parses `caisson run [-k <identity-file>] [--] <bundle.age> -- <cmd> [args...]`.
+/// Parses `caisson run [-k <identity-file>] [--allow-key <KEY>] [--allow-prefix <PREFIX>] [--] <bundle.age> -- <cmd> [args...]`.
 pub fn parseRunArgs(args: []const []const u8) !RunArgs {
     var identity_path: ?[]const u8 = null;
+    var allow_keys: [MAX_ALLOW_ENV_RULES][]const u8 = @splat("");
+    var allow_key_count: usize = 0;
+    var allow_prefixes: [MAX_ALLOW_ENV_RULES][]const u8 = @splat("");
+    var allow_prefix_count: usize = 0;
+
     var i: usize = 2;
     while (i < args.len) {
         const arg = args[i];
         if (std.mem.eql(u8, arg, "-k") or std.mem.eql(u8, arg, "--identity")) {
             if (i + 1 >= args.len) return error.MissingFlagValue;
             identity_path = args[i + 1];
+            i += 2;
+        } else if (std.mem.eql(u8, arg, "--allow-key")) {
+            if (i + 1 >= args.len) return error.MissingFlagValue;
+            const key = args[i + 1];
+            if (!caisson.bundle.isValidEnvKey(key)) return error.InvalidKey;
+            if (isBlockedEnvKey(key)) return error.BlockedEnvKey;
+            if (allow_key_count >= MAX_ALLOW_ENV_RULES) return error.TooManyAllowRules;
+            allow_keys[allow_key_count] = key;
+            allow_key_count += 1;
+            i += 2;
+        } else if (std.mem.eql(u8, arg, "--allow-prefix")) {
+            if (i + 1 >= args.len) return error.MissingFlagValue;
+            const prefix = args[i + 1];
+            if (!caisson.bundle.isValidEnvKey(prefix)) return error.InvalidKey;
+            if (isBlockedEnvKey(prefix)) return error.BlockedEnvKey;
+            if (allow_prefix_count >= MAX_ALLOW_ENV_RULES) return error.TooManyAllowRules;
+            allow_prefixes[allow_prefix_count] = prefix;
+            allow_prefix_count += 1;
             i += 2;
         } else if (std.mem.eql(u8, arg, "--")) {
             i += 1;
@@ -85,53 +122,217 @@ pub fn parseRunArgs(args: []const []const u8) !RunArgs {
     if (i >= args.len or !std.mem.eql(u8, args[i], "--")) return error.MissingCommandSeparator;
     i += 1;
     if (i >= args.len) return error.MissingCommand;
+    if (args[i].len == 0 or std.mem.indexOfScalar(u8, args[i], 0) != null) return error.InvalidCommand;
 
     return .{
         .identity_path = identity_path,
         .bundle_path = bundle_path,
         .child_argv = args[i..],
+        .allow_keys = allow_keys,
+        .allow_key_count = allow_key_count,
+        .allow_prefixes = allow_prefixes,
+        .allow_prefix_count = allow_prefix_count,
     };
 }
 
-/// Returns true if `key` is a dynamic-linker, loader, or interpreter startup hook variable
-/// that must never be injected from an unauthenticated age-encrypted manifest.
+/// Returns true if `key` is a dynamic-linker, executable-selection, shell,
+/// TLS/proxy, or runtime startup hook variable that must never be injected
+/// from an age-encrypted manifest.
 pub fn isBlockedEnvKey(key: []const u8) bool {
-    if (key.len >= 3 and std.ascii.eqlIgnoreCase(key[0..3], "LD_")) return true;
-    if (key.len >= 5 and std.ascii.eqlIgnoreCase(key[0..5], "DYLD_")) return true;
+    const blocked_prefixes = [_][]const u8{
+        "LD_",
+        "DYLD_",
+        "BASH_FUNC_",
+        "CORECLR_",
+        "COR_PROFILER",
+        "NPM_CONFIG_",
+        "CAISSON_",
+        "XDG_",
+    };
+    for (blocked_prefixes) |prefix| {
+        if (key.len >= prefix.len and std.ascii.eqlIgnoreCase(key[0..prefix.len], prefix)) return true;
+    }
 
     const blocked_exact = [_][]const u8{
+        // Executable selection & OS/shell startup
         "PATH",
+        "PATHEXT",
+        "COMSPEC",
+        "SYSTEMROOT",
+        "SYSTEMDRIVE",
+        "WINDIR",
+        "PROGRAMFILES",
+        "PROGRAMDATA",
+        "APPDATA",
+        "LOCALAPPDATA",
+        "HOMEDRIVE",
+        "HOMEPATH",
+        "USERPROFILE",
+        "PSMODULEPATH",
+        "HOME",
+        "SHELL",
         "IFS",
         "ENV",
         "BASH_ENV",
-        "ZDOTDIR",
-        "HOME",
-        "USERPROFILE",
+        "BASHOPTS",
         "SHELLOPTS",
+        "ZDOTDIR",
+        "CDPATH",
+        "FPATH",
+        "GLOBIGNORE",
+        "HISTFILE",
         "PS4",
         "PROMPT_COMMAND",
-        "PYTHONPATH",
-        "PYTHONSTARTUP",
-        "PYTHONHOME",
-        "NODE_OPTIONS",
-        "NODE_PATH",
-        "RUBYOPT",
-        "PERL5OPT",
-        "PERL5LIB",
+        "TMPDIR",
+        "TMP",
+        "TEMP",
+        "EDITOR",
+        "VISUAL",
+        "PAGER",
+        "BROWSER",
+        "MANPAGER",
+        "LESSOPEN",
+        "LESSCLOSE",
+        // C library & resolver hooks
+        "GLIBC_TUNABLES",
+        "MALLOC_CHECK_",
+        "MALLOC_TRACE",
         "GCONV_PATH",
+        "GETCONF_DIR",
+        "LOCPATH",
+        "NLSPATH",
+        "NIS_PATH",
         "HOSTALIASES",
         "LOCALDOMAIN",
         "RES_OPTIONS",
-        "TMPDIR",
+        "RESOLV_HOST_CONF",
+        // TLS, CA trust, and proxy redirection
         "SSLKEYLOGFILE",
-        "SYSTEMROOT",
-        "COMSPEC",
-        "PATHEXT",
+        "OPENSSL_CONF",
+        "OPENSSL_CONF_INCLUDE",
+        "OPENSSL_ENGINES",
+        "OPENSSL_MODULES",
+        "SSL_CERT_FILE",
+        "SSL_CERT_DIR",
+        "CURL_CA_BUNDLE",
+        "REQUESTS_CA_BUNDLE",
+        "NODE_EXTRA_CA_CERTS",
+        "NODE_TLS_REJECT_UNAUTHORIZED",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "NO_PROXY",
+        "FTP_PROXY",
+        "CURL_HOME",
+        "WGETRC",
+        "NETRC",
+        // Language runtime & interpreter hooks
+        "PYTHONPATH",
+        "PYTHONSTARTUP",
+        "PYTHONHOME",
+        "PYTHONUSERBASE",
+        "PYTHONEXECUTABLE",
+        "PYTHONBREAKPOINT",
+        "PYTHONINSPECT",
+        "NODE_OPTIONS",
+        "NODE_PATH",
+        "RUBYOPT",
+        "RUBYLIB",
+        "RUBYPATH",
+        "GEM_PATH",
+        "GEM_HOME",
+        "PERL5OPT",
+        "PERL5LIB",
+        "PERLLIB",
+        "PERL5DB",
+        "PERL5SHELL",
+        "PHP_INI_SCAN_DIR",
+        "PHPRC",
+        "LUA_PATH",
+        "LUA_CPATH",
+        "LUA_INIT",
+        "JAVA_TOOL_OPTIONS",
+        "_JAVA_OPTIONS",
+        "JDK_JAVA_OPTIONS",
+        "CLASSPATH",
+        "JAVA_HOME",
+        "GRADLE_OPTS",
+        "MAVEN_OPTS",
+        "DOTNET_STARTUP_HOOKS",
+        "DOTNET_ADDITIONAL_DEPS",
+        "COR_ENABLE_PROFILING",
+        "GOFLAGS",
+        "GOPATH",
+        "GOROOT",
+        "GOCACHE",
+        "GOMODCACHE",
+        "RUSTFLAGS",
+        "RUSTC_WRAPPER",
+        "CARGO_HOME",
+        "ZIG_GLOBAL_CACHE_DIR",
+        "ZIG_LOCAL_CACHE_DIR",
+        "ZIG_LIB_DIR",
+        "CC",
+        "CXX",
+        "AR",
+        "LD",
+        "MAKEFLAGS",
+        "CMAKE_TOOLCHAIN_FILE",
+        "AWKPATH",
+        // Git & askpass execution hooks
+        "GIT_SSH",
+        "GIT_SSH_COMMAND",
+        "GIT_EXEC_PATH",
+        "GIT_TEMPLATE_DIR",
+        "GIT_CONFIG_PARAMETERS",
+        "GIT_CONFIG_COUNT",
+        "GIT_CONFIG_GLOBAL",
+        "GIT_CONFIG_SYSTEM",
+        "GIT_ASKPASS",
+        "GIT_PROXY_COMMAND",
+        "GIT_EXTERNAL_DIFF",
+        "GIT_PAGER",
+        "GIT_EDITOR",
+        "GIT_SEQUENCE_EDITOR",
+        "SSH_ASKPASS",
+        "SUDO_ASKPASS",
     };
     for (blocked_exact) |name| {
         if (std.ascii.eqlIgnoreCase(key, name)) return true;
     }
     return false;
+}
+
+/// Validates manifest environment entries against the privileged startup denylist
+/// and any caller-supplied `--allow-key` / `--allow-prefix` contract rules.
+pub fn validateManifestEnvKeys(
+    entries: []const caisson.bundle.Entry,
+    allow_keys: []const []const u8,
+    allow_prefixes: []const []const u8,
+) !void {
+    const has_contract = allow_keys.len > 0 or allow_prefixes.len > 0;
+    for (entries) |entry| {
+        if (!caisson.bundle.isValidEnvKey(entry.key)) return error.InvalidKey;
+        if (isBlockedEnvKey(entry.key)) return error.BlockedEnvKey;
+        if (has_contract) {
+            var allowed = false;
+            for (allow_keys) |k| {
+                if (std.mem.eql(u8, entry.key, k)) {
+                    allowed = true;
+                    break;
+                }
+            }
+            if (!allowed) {
+                for (allow_prefixes) |prefix| {
+                    if (std.mem.startsWith(u8, entry.key, prefix)) {
+                        allowed = true;
+                        break;
+                    }
+                }
+            }
+            if (!allowed) return error.DisallowedEnvKey;
+        }
+    }
 }
 
 /// Extracts the first `AGE-SECRET-KEY-PQ-1...` identity from an identity file's text
@@ -516,9 +717,7 @@ fn runExec(gpa: std.mem.Allocator, io: Io, env_map: *const std.process.Environ.M
         storage_buf,
     );
 
-    for (entries) |entry| {
-        if (isBlockedEnvKey(entry.key)) return error.BlockedEnvKey;
-    }
+    try validateManifestEnvKeys(entries, parsed_args.allowKeysSlice(), parsed_args.allowPrefixesSlice());
 
     var child_env = try env_map.clone(gpa);
     defer {
@@ -554,7 +753,7 @@ fn printHelp(stdout: *Io.Writer) !void {
             "  caisson keygen [-o <identity-file>]\n" ++
             "  caisson seal -r <recipient> [-r ...] [-R <recipients-file>] [-i <in>] [-o <out>]\n" ++
             "  caisson unseal -k <identity-file> [-i <in>] [-o <out>]\n" ++
-            "  caisson run -k <identity-file> [--] <bundle.age> -- <cmd> [args...]\n" ++
+            "  caisson run -k <identity-file> [--allow-key <KEY>] [--allow-prefix <PREFIX>] [--] <bundle.age> -- <cmd> [args...]\n" ++
             "  caisson vault <init|put|get|list> --dir <vault-dir> ...\n" ++
             "  caisson import --from <bw|op> --ref <id-or-op-uri> --dir <vault-dir> ...\n" ++
             "  caisson grant --broker-recipient <age1pq1...> --runner <id> --host <host> ...\n" ++
@@ -683,17 +882,83 @@ test "parseRunArgs handles flags, optional bundle separator, and command argv" {
     try std.testing.expectError(error.MissingCommand, parseRunArgs(&.{ "caisson", "run", "secrets.age", "--" }));
 }
 
-test "isBlockedEnvKey blocks loader and interpreter hooks case-insensitively" {
+test "isBlockedEnvKey blocks loader, shell, proxy, and runtime startup hooks" {
     try std.testing.expect(isBlockedEnvKey("LD_PRELOAD"));
     try std.testing.expect(isBlockedEnvKey("ld_library_path"));
     try std.testing.expect(isBlockedEnvKey("DYLD_INSERT_LIBRARIES"));
     try std.testing.expect(isBlockedEnvKey("BASH_ENV"));
+    try std.testing.expect(isBlockedEnvKey("BASH_FUNC_evil"));
+    try std.testing.expect(isBlockedEnvKey("GLIBC_TUNABLES"));
+    try std.testing.expect(isBlockedEnvKey("JAVA_TOOL_OPTIONS"));
+    try std.testing.expect(isBlockedEnvKey("DOTNET_STARTUP_HOOKS"));
+    try std.testing.expect(isBlockedEnvKey("CORECLR_PROFILER"));
+    try std.testing.expect(isBlockedEnvKey("GIT_SSH_COMMAND"));
+    try std.testing.expect(isBlockedEnvKey("OPENSSL_CONF"));
+    try std.testing.expect(isBlockedEnvKey("HTTPS_PROXY"));
+    try std.testing.expect(isBlockedEnvKey("CAISSON_IDENTITY"));
     try std.testing.expect(isBlockedEnvKey("NODE_OPTIONS"));
     try std.testing.expect(isBlockedEnvKey("PATH"));
     try std.testing.expect(isBlockedEnvKey("HOME"));
     try std.testing.expect(isBlockedEnvKey("USERPROFILE"));
+    try std.testing.expect(isBlockedEnvKey("XDG_CONFIG_HOME"));
+
+    // Ordinary application secrets remain permitted.
     try std.testing.expect(!isBlockedEnvKey("API_KEY"));
     try std.testing.expect(!isBlockedEnvKey("DATABASE_URL"));
+    try std.testing.expect(!isBlockedEnvKey("GITHUB_TOKEN"));
+    try std.testing.expect(!isBlockedEnvKey("GIT_TOKEN"));
+    try std.testing.expect(!isBlockedEnvKey("STRIPE_SECRET_KEY"));
+}
+
+test "parseRunArgs and validateManifestEnvKeys enforce application env contract" {
+    const r = try parseRunArgs(&.{
+        "caisson",
+        "run",
+        "-k",
+        "id.txt",
+        "--allow-key",
+        "DATABASE_URL",
+        "--allow-prefix",
+        "APP_",
+        "secrets.age",
+        "--",
+        "env",
+    });
+    try std.testing.expectEqual(@as(usize, 1), r.allowKeysSlice().len);
+    try std.testing.expectEqual(@as(usize, 1), r.allowPrefixesSlice().len);
+
+    // Caller cannot allow-list a blocked startup hook.
+    try std.testing.expectError(
+        error.BlockedEnvKey,
+        parseRunArgs(&.{ "caisson", "run", "--allow-key", "LD_PRELOAD", "secrets.age", "--", "env" }),
+    );
+    try std.testing.expectError(
+        error.BlockedEnvKey,
+        parseRunArgs(&.{ "caisson", "run", "--allow-prefix", "CAISSON_", "secrets.age", "--", "env" }),
+    );
+
+    const ok_entries = [_]caisson.bundle.Entry{
+        .{ .key = "DATABASE_URL", .value = "postgres://localhost/app" },
+        .{ .key = "APP_API_KEY", .value = "sk-live-123" },
+    };
+    try validateManifestEnvKeys(&ok_entries, r.allowKeysSlice(), r.allowPrefixesSlice());
+    try validateManifestEnvKeys(&ok_entries, &.{}, &.{});
+
+    const out_of_contract = [_]caisson.bundle.Entry{
+        .{ .key = "OTHER_SECRET", .value = "nope" },
+    };
+    try std.testing.expectError(
+        error.DisallowedEnvKey,
+        validateManifestEnvKeys(&out_of_contract, r.allowKeysSlice(), r.allowPrefixesSlice()),
+    );
+
+    const blocked_entry = [_]caisson.bundle.Entry{
+        .{ .key = "GLIBC_TUNABLES", .value = "glibc.malloc.check=1" },
+    };
+    try std.testing.expectError(
+        error.BlockedEnvKey,
+        validateManifestEnvKeys(&blocked_entry, &.{}, &.{}),
+    );
 }
 
 test "parseIdentityText and parseRecipientsText skip comments and decode PQ keys" {
@@ -742,4 +1007,127 @@ test "parseCommand recognizes Stage 2 commands and references submodules" {
     std.testing.refAllDecls(cmd_capsule);
     std.testing.refAllDecls(cmd_proxy);
     std.testing.refAllDecls(adapters);
+}
+
+test "runExec injects ordinary secrets and rejects blocked or out-of-contract manifest keys" {
+    if (builtin.os.tag == .windows) return;
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const tmp_len = try tmp.dir.realPath(io, &dir_buf);
+    const tmp_path = dir_buf[0..tmp_len];
+
+    var sk: caisson.wipe.Secret(caisson.bech32.PQ_IDENTITY_SEED_LEN) = .empty;
+    defer sk.deinit();
+    @memset(sk.asMutSlice(), 0x61);
+    var pk: [caisson.hpke.XWing.PUBLIC_KEY_LEN]u8 = undefined;
+    try caisson.hpke.XWing.derivePublicKey(&sk, &pk);
+
+    var id_buf: [256]u8 = undefined;
+    const id_str = try caisson.bech32.encodePqIdentity(&sk, &id_buf);
+    const id_path = try std.fs.path.join(gpa, &.{ tmp_path, "id.txt" });
+    defer gpa.free(id_path);
+    try vault_store.writeAtomicFile(gpa, io, id_path, id_str, true);
+
+    const recipients = [_]caisson.bundle.Recipient{.{ .mlkem768_x25519 = pk }};
+    var fk: caisson.wipe.Secret(caisson.stanza.FILE_KEY_LEN) = .empty;
+    defer fk.deinit();
+    @memset(fk.asMutSlice(), 0x62);
+    const nonce: [caisson.stream.NONCE_LEN]u8 = @splat(0x63);
+    var seeds = [_]caisson.wipe.Secret(caisson.bundle.ENCAPS_SEED_LEN){.empty};
+    defer seeds[0].deinit();
+    @memset(seeds[0].asMutSlice(), 0x64);
+
+    var manifest_scratch: [4096]u8 = undefined;
+    var sealed_buf: [8192]u8 = undefined;
+
+    // 1. Ordinary secret manifest succeeds and injects API_KEY into child env.
+    const ok_entries = [_]caisson.bundle.Entry{
+        .{ .key = "API_KEY", .value = "secret-value-42" },
+    };
+    const ok_plain = try caisson.bundle.formatManifest(&ok_entries, &manifest_scratch);
+    const ok_blob = try caisson.bundle.sealDeterministic(
+        &recipients,
+        &fk,
+        &nonce,
+        &seeds,
+        ok_plain,
+        &sealed_buf,
+    );
+    const ok_path = try std.fs.path.join(gpa, &.{ tmp_path, "ok.age" });
+    defer gpa.free(ok_path);
+    try vault_store.writeAtomicFile(gpa, io, ok_path, ok_blob, true);
+
+    var env_map: std.process.Environ.Map = .init(gpa);
+    defer env_map.deinit();
+    try env_map.put("PATH", "/usr/bin:/bin");
+
+    const code_ok = try runExec(gpa, io, &env_map, &.{
+        "caisson",
+        "run",
+        "-k",
+        id_path,
+        "--allow-key",
+        "API_KEY",
+        ok_path,
+        "--",
+        "/bin/sh",
+        "-c",
+        "test \"$API_KEY\" = \"secret-value-42\"",
+    });
+    try std.testing.expectEqual(@as(u8, 0), code_ok);
+
+    // 2. Out-of-contract key is rejected before spawning child.
+    try std.testing.expectError(
+        error.DisallowedEnvKey,
+        runExec(gpa, io, &env_map, &.{
+            "caisson",
+            "run",
+            "-k",
+            id_path,
+            "--allow-key",
+            "OTHER_KEY",
+            ok_path,
+            "--",
+            "/bin/sh",
+            "-c",
+            "true",
+        }),
+    );
+
+    // 3. Privileged startup hook in manifest is rejected before spawning child.
+    const bad_entries = [_]caisson.bundle.Entry{
+        .{ .key = "GLIBC_TUNABLES", .value = "glibc.malloc.check=1" },
+    };
+    const bad_plain = try caisson.bundle.formatManifest(&bad_entries, &manifest_scratch);
+    const bad_blob = try caisson.bundle.sealDeterministic(
+        &recipients,
+        &fk,
+        &nonce,
+        &seeds,
+        bad_plain,
+        &sealed_buf,
+    );
+    const bad_path = try std.fs.path.join(gpa, &.{ tmp_path, "bad.age" });
+    defer gpa.free(bad_path);
+    try vault_store.writeAtomicFile(gpa, io, bad_path, bad_blob, true);
+
+    try std.testing.expectError(
+        error.BlockedEnvKey,
+        runExec(gpa, io, &env_map, &.{
+            "caisson",
+            "run",
+            "-k",
+            id_path,
+            bad_path,
+            "--",
+            "/bin/sh",
+            "-c",
+            "true",
+        }),
+    );
 }
