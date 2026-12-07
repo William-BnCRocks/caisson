@@ -24,6 +24,7 @@ pub const Error = capsule.Error || oauth.Error || audit_log.Error || otp.Error |
     RedirectDenied,
     PortDenied,
     PopReplay,
+    InvalidReplayStore,
 };
 
 pub const IpAddr = union(enum) {
@@ -150,6 +151,90 @@ pub const PopReplayCache = struct {
         max_pop_skew_secs: u64,
     ) Error!void {
         return self.record(capsule_digest, nonce, proof_timestamp_unix, now_unix, max_pop_skew_secs);
+    }
+
+    pub const WIRE_MAGIC = "CPR1";
+    pub const WIRE_VERSION: u8 = 1;
+    pub const WIRE_HEADER_LEN: usize = 4 + 1 + 1 + 8 + 2;
+    pub const WIRE_ENTRY_LEN: usize = 32 + capsule.POP_NONCE_LEN + 8 + 8;
+    pub const MAX_WIRE_LEN: usize = WIRE_HEADER_LEN + MAX_POP_REPLAY_ENTRIES * WIRE_ENTRY_LEN;
+
+    /// Serializes active replay entries and the pruned high-water mark into `out`.
+    pub fn encode(self: *const PopReplayCache, out: []u8) Error![]u8 {
+        var count: usize = 0;
+        for (&self.entries) |*slot| {
+            if (slot.active) count += 1;
+        }
+        const total = WIRE_HEADER_LEN + count * WIRE_ENTRY_LEN;
+        if (out.len < total) return error.OutputTooSmall;
+
+        var pos: usize = 0;
+        @memcpy(out[pos..][0..4], WIRE_MAGIC);
+        pos += 4;
+        out[pos] = WIRE_VERSION;
+        pos += 1;
+        out[pos] = if (self.has_pruned) 1 else 0;
+        pos += 1;
+        std.mem.writeInt(u64, out[pos..][0..8], self.pruned_up_to_ts, .little);
+        pos += 8;
+        std.mem.writeInt(u16, out[pos..][0..2], @intCast(count), .little);
+        pos += 2;
+
+        for (&self.entries) |*slot| {
+            if (!slot.active) continue;
+            @memcpy(out[pos..][0..32], &slot.capsule_digest);
+            pos += 32;
+            @memcpy(out[pos..][0..capsule.POP_NONCE_LEN], &slot.nonce);
+            pos += capsule.POP_NONCE_LEN;
+            std.mem.writeInt(u64, out[pos..][0..8], slot.proof_timestamp_unix, .little);
+            pos += 8;
+            std.mem.writeInt(u64, out[pos..][0..8], slot.valid_until_unix, .little);
+            pos += 8;
+        }
+        return out[0..pos];
+    }
+
+    /// Decodes a persisted replay cache from `src` in place into `out`.
+    /// Fails closed on truncated, trailing, duplicate, or corrupted entries.
+    pub fn decode(src: []const u8, out: *PopReplayCache) Error!void {
+        out.* = .{};
+        errdefer out.* = .{};
+
+        if (src.len < WIRE_HEADER_LEN) return error.InvalidReplayStore;
+        if (!std.mem.eql(u8, src[0..4], WIRE_MAGIC)) return error.InvalidReplayStore;
+        if (src[4] != WIRE_VERSION) return error.InvalidReplayStore;
+        if (src[5] > 1) return error.InvalidReplayStore;
+
+        const has_pruned = src[5] == 1;
+        const pruned_up_to_ts = std.mem.readInt(u64, src[6..14], .little);
+        const count: usize = std.mem.readInt(u16, src[14..16], .little);
+        if (count > MAX_POP_REPLAY_ENTRIES) return error.InvalidReplayStore;
+        if (src.len != WIRE_HEADER_LEN + count * WIRE_ENTRY_LEN) return error.InvalidReplayStore;
+
+        out.has_pruned = has_pruned;
+        out.pruned_up_to_ts = pruned_up_to_ts;
+
+        var pos: usize = WIRE_HEADER_LEN;
+        for (0..count) |i| {
+            var entry: PopReplayEntry = .{ .active = true };
+            @memcpy(&entry.capsule_digest, src[pos..][0..32]);
+            pos += 32;
+            @memcpy(&entry.nonce, src[pos..][0..capsule.POP_NONCE_LEN]);
+            pos += capsule.POP_NONCE_LEN;
+            entry.proof_timestamp_unix = std.mem.readInt(u64, src[pos..][0..8], .little);
+            pos += 8;
+            entry.valid_until_unix = std.mem.readInt(u64, src[pos..][0..8], .little);
+            pos += 8;
+            if (entry.valid_until_unix < entry.proof_timestamp_unix) return error.InvalidReplayStore;
+            for (out.entries[0..i]) |*prev| {
+                if (std.crypto.timing_safe.eql([32]u8, prev.capsule_digest, entry.capsule_digest) and
+                    std.crypto.timing_safe.eql([capsule.POP_NONCE_LEN]u8, prev.nonce, entry.nonce))
+                {
+                    return error.InvalidReplayStore;
+                }
+            }
+            out.entries[i] = entry;
+        }
     }
 };
 
@@ -1325,4 +1410,33 @@ test "broker sans-IO injection enforces SSRF, ports, PoP replay, capsule-bound O
         error.PopReplay,
         prepareAuthorizedRequest(cap_bytes, &rev, &access_cache, &lease_store, &replay2, &sk_broker, .{ .max_pop_skew_secs = 180 }, 1_700_002_100, "GET", "https://api.example.com/v1/items/42", &pub_ips, &.{}, proof2, &out_wire, &audit_ev, &plan),
     );
+}
+
+test "PopReplayCache binary encode/decode preserves entries, pruned watermark, and rejects corruption" {
+    var cache: PopReplayCache = .{};
+    const cap_a: [32]u8 = @splat(0xaa);
+    const n1: [capsule.POP_NONCE_LEN]u8 = @splat(0x11);
+    const n2: [capsule.POP_NONCE_LEN]u8 = @splat(0x22);
+
+    try cache.record(&cap_a, &n1, 1_700_000_000, 1_700_000_000, 60);
+    // Advance past n1 expiry so pruneExpired updates pruned_up_to_ts.
+    try cache.record(&cap_a, &n2, 1_700_000_100, 1_700_000_100, 60);
+
+    var wire_buf: [PopReplayCache.MAX_WIRE_LEN]u8 = undefined;
+    const encoded = try cache.encode(&wire_buf);
+
+    var restored: PopReplayCache = .{};
+    try PopReplayCache.decode(encoded, &restored);
+    try std.testing.expect(restored.has_pruned);
+    try std.testing.expectEqual(@as(u64, 1_700_000_000), restored.pruned_up_to_ts);
+    // Replaying n2 or a timestamp <= pruned_up_to_ts fails closed after reload.
+    try std.testing.expectError(error.PopReplay, restored.check(&cap_a, &n2, 1_700_000_105, 1_700_000_105));
+    try std.testing.expectError(error.PopReplay, restored.check(&cap_a, &@as([capsule.POP_NONCE_LEN]u8, @splat(0x33)), 1_700_000_000, 1_700_000_105));
+
+    // Corrupted magic / truncated buffer fails closed.
+    var bad_buf: [PopReplayCache.WIRE_HEADER_LEN + PopReplayCache.WIRE_ENTRY_LEN]u8 = undefined;
+    @memcpy(bad_buf[0..encoded.len], encoded);
+    bad_buf[0] ^= 0xff;
+    try std.testing.expectError(error.InvalidReplayStore, PopReplayCache.decode(bad_buf[0..encoded.len], &restored));
+    try std.testing.expectError(error.InvalidReplayStore, PopReplayCache.decode(encoded[0 .. encoded.len - 1], &restored));
 }
