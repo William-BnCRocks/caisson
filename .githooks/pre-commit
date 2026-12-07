@@ -18,4 +18,4 @@ while IFS= read -r -d '' path; do
       exit 1
       ;;
   esac
-done < <(git diff --cached --name-only --diff-filter=ACM -z)
+done < <(git diff --cached --name-only --diff-filter=ACMR -z)
