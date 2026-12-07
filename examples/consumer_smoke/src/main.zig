@@ -59,6 +59,7 @@ fn runStage2Checks(
     caisson.otp.parseUri("otpauth://totp/Example:alice?secret=JBSWY3DPEHPK3PXP&issuer=Example", &otp_cfg) catch @panic("otp parseUri failed");
     const code = caisson.otp.totp(otp_cfg.algorithm, otp_cfg.secret.slice(), 59, otp_cfg.period, otp_cfg.digits) catch @panic("totp failed");
     var code_buf: [10]u8 = undefined;
+    defer caisson.wipe.slice(&code_buf);
     _ = caisson.otp.formatCode(code, otp_cfg.digits, &code_buf) catch @panic("formatCode failed");
     if (caisson.otp.decodeBase32("INVALID!BASE32", &code_buf)) |_| {
         @panic("expected invalid base32 error");
@@ -81,10 +82,9 @@ fn runStage2Checks(
     file_key.copyFrom(&fk_raw);
     const nonce: [caisson.stream.NONCE_LEN]u8 = @splat(0x44);
     const bundle_seed_raw: [caisson.bundle.ENCAPS_SEED_LEN]u8 = @splat(0x5b);
-    var bundle_seed: caisson.wipe.Secret(caisson.bundle.ENCAPS_SEED_LEN) = .empty;
-    defer bundle_seed.deinit();
-    bundle_seed.copyFrom(&bundle_seed_raw);
-    const seeds = [_]caisson.wipe.Secret(caisson.bundle.ENCAPS_SEED_LEN){bundle_seed};
+    var seeds = [_]caisson.wipe.Secret(caisson.bundle.ENCAPS_SEED_LEN){.empty};
+    defer seeds[0].deinit();
+    seeds[0].copyFrom(&bundle_seed_raw);
 
     const blob_buf = gpa.alloc(u8, caisson.vault.MAX_BUCKET_LEN + 4096) catch @panic("alloc blob_buf");
     defer {
@@ -236,7 +236,7 @@ fn runStage2Checks(
 
 fn runUnderConsumerStack() void {
     var debug_alloc: std.heap.DebugAllocator(.{}) = .init;
-    defer _ = debug_alloc.deinit();
+    defer if (debug_alloc.deinit() != .ok) @panic("consumer_smoke leaked memory");
     const gpa = debug_alloc.allocator();
 
     const raw: [32]u8 = @splat(0xa5);

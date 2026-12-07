@@ -69,7 +69,6 @@ pub fn build(b: *std.Build) void {
         "src/stanza.zig",
         "src/stream.zig",
         "src/bundle.zig",
-        "src/root.zig",
     }) |p| {
         test_age_step.dependOn(&addFileTestRun(b, p, target, optimize).step);
     }
