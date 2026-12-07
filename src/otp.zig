@@ -38,6 +38,7 @@ pub const Error = error{
     LabelTooLong,
     IssuerTooLong,
     BufferTooSmall,
+    OverlappingBuffers,
     InvalidSkew,
 };
 
@@ -49,8 +50,17 @@ pub const SecretBuffer = struct {
     storage: Storage = .{ .bytes = @splat(0) },
     len: u8 = 0,
 
+    pub fn set(self: *SecretBuffer, src: []const u8) Error!void {
+        if (src.len == 0 or src.len > max_secret_bytes) return error.InvalidSecret;
+        if (slicesOverlap(src, &self.storage.bytes)) return error.OverlappingBuffers;
+        wipe.array(max_secret_bytes, &self.storage.bytes);
+        @memcpy(self.storage.bytes[0..src.len], src);
+        self.len = @intCast(src.len);
+    }
+
     pub fn slice(self: *const SecretBuffer) []const u8 {
-        return self.storage.bytes[0..self.len];
+        const clamped: usize = @min(@as(usize, self.len), max_secret_bytes);
+        return self.storage.bytes[0..clamped];
     }
 
     pub fn deinit(self: *SecretBuffer) void {
@@ -84,14 +94,41 @@ pub const Config = struct {
         self.issuer_len = 0;
     }
 
+    pub fn setLabel(self: *Config, src: []const u8) Error!void {
+        if (src.len > max_label_len) return error.LabelTooLong;
+        if (slicesOverlap(src, &self.label)) return error.OverlappingBuffers;
+        wipe.array(max_label_len, &self.label);
+        if (src.len > 0) @memcpy(self.label[0..src.len], src);
+        self.label_len = @intCast(src.len);
+    }
+
+    pub fn setIssuer(self: *Config, src: []const u8) Error!void {
+        if (src.len > max_issuer_len) return error.IssuerTooLong;
+        if (slicesOverlap(src, &self.issuer)) return error.OverlappingBuffers;
+        wipe.array(max_issuer_len, &self.issuer);
+        if (src.len > 0) @memcpy(self.issuer[0..src.len], src);
+        self.issuer_len = @intCast(src.len);
+    }
+
     pub fn labelSlice(self: *const Config) []const u8 {
-        return self.label[0..self.label_len];
+        const clamped: usize = @min(@as(usize, self.label_len), max_label_len);
+        return self.label[0..clamped];
     }
 
     pub fn issuerSlice(self: *const Config) []const u8 {
-        return self.issuer[0..self.issuer_len];
+        const clamped: usize = @min(@as(usize, self.issuer_len), max_issuer_len);
+        return self.issuer[0..clamped];
     }
 };
+
+fn slicesOverlap(a: []const u8, b: []const u8) bool {
+    if (a.len == 0 or b.len == 0) return false;
+    const a_start = @intFromPtr(a.ptr);
+    const a_end = a_start + a.len;
+    const b_start = @intFromPtr(b.ptr);
+    const b_end = b_start + b.len;
+    return a_start < b_end and b_start < a_end;
+}
 
 /// Computes an RFC 4226 HOTP code for `secret` at `counter`.
 pub fn hotp(algorithm: Algorithm, secret: []const u8, counter: u64, digits: Digits) Error!u32 {
@@ -105,24 +142,36 @@ pub fn hotp(algorithm: Algorithm, secret: []const u8, counter: u64, digits: Digi
 
     const digest_len: usize = switch (algorithm) {
         .sha1 => blk: {
-            var mac: [std.crypto.auth.hmac.HmacSha1.mac_length]u8 = undefined;
-            std.crypto.auth.hmac.HmacSha1.create(&mac, &counter_be, secret);
+            const Hmac = std.crypto.auth.hmac.HmacSha1;
+            var state = Hmac.init(secret);
+            defer wipe.value(Hmac, &state);
+            state.update(&counter_be);
+            var mac: [Hmac.mac_length]u8 = undefined;
+            defer wipe.array(mac.len, &mac);
+            state.final(&mac);
             @memcpy(digest_buf[0..mac.len], &mac);
-            wipe.array(mac.len, &mac);
             break :blk mac.len;
         },
         .sha256 => blk: {
-            var mac: [std.crypto.auth.hmac.sha2.HmacSha256.mac_length]u8 = undefined;
-            std.crypto.auth.hmac.sha2.HmacSha256.create(&mac, &counter_be, secret);
+            const Hmac = std.crypto.auth.hmac.sha2.HmacSha256;
+            var state = Hmac.init(secret);
+            defer wipe.value(Hmac, &state);
+            state.update(&counter_be);
+            var mac: [Hmac.mac_length]u8 = undefined;
+            defer wipe.array(mac.len, &mac);
+            state.final(&mac);
             @memcpy(digest_buf[0..mac.len], &mac);
-            wipe.array(mac.len, &mac);
             break :blk mac.len;
         },
         .sha512 => blk: {
-            var mac: [std.crypto.auth.hmac.sha2.HmacSha512.mac_length]u8 = undefined;
-            std.crypto.auth.hmac.sha2.HmacSha512.create(&mac, &counter_be, secret);
+            const Hmac = std.crypto.auth.hmac.sha2.HmacSha512;
+            var state = Hmac.init(secret);
+            defer wipe.value(Hmac, &state);
+            state.update(&counter_be);
+            var mac: [Hmac.mac_length]u8 = undefined;
+            defer wipe.array(mac.len, &mac);
+            state.final(&mac);
             @memcpy(digest_buf[0..mac.len], &mac);
-            wipe.array(mac.len, &mac);
             break :blk mac.len;
         },
     };
@@ -207,8 +256,10 @@ pub fn verifyTotp(
 }
 
 /// Decodes an RFC 4648 Base32 string (case-insensitive, optional `=` padding)
-/// into `out`, returning the decoded slice.
+/// into `out`, returning the decoded slice. Rejects overlapping buffers and
+/// wipes partial decoded bytes and accumulator state on error.
 pub fn decodeBase32(encoded: []const u8, out: []u8) Error![]const u8 {
+    if (slicesOverlap(encoded, out)) return error.OverlappingBuffers;
     if (encoded.len == 0) return error.InvalidBase32;
 
     var unpadded_len: usize = encoded.len;
@@ -221,7 +272,10 @@ pub fn decodeBase32(encoded: []const u8, out: []u8) Error![]const u8 {
     if (unpadded_len == 0) return error.InvalidBase32;
 
     var out_idx: usize = 0;
+    errdefer wipe.slice(out[0..out_idx]);
+
     var acc: u32 = 0;
+    defer wipe.value(u32, &acc);
     var bits: u5 = 0;
 
     for (encoded[0..unpadded_len]) |ch| {
@@ -251,9 +305,15 @@ fn base32CharValue(ch: u8) ?u5 {
     return null;
 }
 
-/// Parses an `otpauth://` URI into a bounded `Config`.
-pub fn parseUri(uri: []const u8) Error!Config {
+/// Parses an `otpauth://` URI in place into caller-owned `out`, ensuring no
+/// by-value stack copies of decoded secret material occur. Rejects fragments,
+/// unknown query keys, malformed percent escapes, and HOTP URIs without `counter`.
+pub fn parseUri(uri: []const u8, out: *Config) Error!void {
+    out.* = .{};
+    errdefer out.deinit();
+
     if (uri.len == 0 or uri.len > max_uri_len) return error.InvalidUri;
+    if (std.mem.indexOfScalar(u8, uri, '#') != null) return error.InvalidUri;
 
     const scheme = "otpauth://";
     if (!std.mem.startsWith(u8, uri, scheme)) return error.InvalidUri;
@@ -263,13 +323,10 @@ pub fn parseUri(uri: []const u8) Error!Config {
     const kind_str = after_scheme[0..slash_idx];
     const rest = after_scheme[slash_idx + 1 ..];
 
-    var cfg: Config = .{};
-    errdefer cfg.deinit();
-
     if (std.mem.eql(u8, kind_str, "totp")) {
-        cfg.kind = .totp;
+        out.kind = .totp;
     } else if (std.mem.eql(u8, kind_str, "hotp")) {
-        cfg.kind = .hotp;
+        out.kind = .hotp;
     } else {
         return error.UnsupportedKind;
     }
@@ -279,12 +336,17 @@ pub fn parseUri(uri: []const u8) Error!Config {
     const query = rest[q_idx + 1 ..];
 
     if (raw_label.len > 0) {
-        const decoded_label = decodePercent(raw_label, &cfg.label) catch |err| switch (err) {
+        const decoded_label = decodePercent(raw_label, &out.label) catch |err| switch (err) {
             error.BufferTooSmall => return error.LabelTooLong,
             else => return err,
         };
-        cfg.label_len = @intCast(decoded_label.len);
+        out.label_len = @intCast(decoded_label.len);
     }
+
+    var key_buf: [max_uri_len]u8 = @splat(0);
+    defer wipe.array(key_buf.len, &key_buf);
+    var val_buf: [max_uri_len]u8 = @splat(0);
+    defer wipe.array(val_buf.len, &val_buf);
 
     var seen_secret = false;
     var seen_algorithm = false;
@@ -297,29 +359,32 @@ pub fn parseUri(uri: []const u8) Error!Config {
     while (param_it.next()) |param| {
         if (param.len == 0) continue;
         const eq_idx = std.mem.indexOfScalar(u8, param, '=') orelse return error.InvalidUri;
-        const key = param[0..eq_idx];
-        const val = param[eq_idx + 1 ..];
+        const raw_key = param[0..eq_idx];
+        const raw_val = param[eq_idx + 1 ..];
+
+        const key = try decodePercent(raw_key, &key_buf);
+        const val = try decodePercent(raw_val, &val_buf);
 
         if (std.mem.eql(u8, key, "secret")) {
             if (seen_secret) return error.DuplicateParameter;
             seen_secret = true;
-            const decoded = decodeBase32(val, &cfg.secret.storage.bytes) catch |err| switch (err) {
+            const decoded = decodeBase32(val, &out.secret.storage.bytes) catch |err| switch (err) {
                 error.BufferTooSmall => return error.InvalidSecret,
                 else => return err,
             };
             if (decoded.len == 0) return error.InvalidSecret;
-            cfg.secret.len = @intCast(decoded.len);
+            out.secret.len = @intCast(decoded.len);
         } else if (std.mem.eql(u8, key, "algorithm")) {
             if (seen_algorithm) return error.DuplicateParameter;
             seen_algorithm = true;
-            cfg.algorithm = parseAlgorithm(val) orelse return error.UnsupportedAlgorithm;
+            out.algorithm = parseAlgorithm(val) orelse return error.UnsupportedAlgorithm;
         } else if (std.mem.eql(u8, key, "digits")) {
             if (seen_digits) return error.DuplicateParameter;
             seen_digits = true;
             if (std.mem.eql(u8, val, "6")) {
-                cfg.digits = .six;
+                out.digits = .six;
             } else if (std.mem.eql(u8, val, "8")) {
-                cfg.digits = .eight;
+                out.digits = .eight;
             } else {
                 return error.UnsupportedDigits;
             }
@@ -328,24 +393,23 @@ pub fn parseUri(uri: []const u8) Error!Config {
             seen_period = true;
             const p = std.fmt.parseInt(u32, val, 10) catch return error.InvalidPeriod;
             if (p == 0 or p > max_period_seconds) return error.InvalidPeriod;
-            cfg.period = p;
+            out.period = p;
         } else if (std.mem.eql(u8, key, "counter")) {
+            if (out.kind != .hotp) return error.InvalidUri;
             if (seen_counter) return error.DuplicateParameter;
             seen_counter = true;
-            cfg.counter = std.fmt.parseInt(u64, val, 10) catch return error.InvalidCounter;
+            out.counter = std.fmt.parseInt(u64, val, 10) catch return error.InvalidCounter;
         } else if (std.mem.eql(u8, key, "issuer")) {
             if (seen_issuer) return error.DuplicateParameter;
             seen_issuer = true;
-            const decoded_issuer = decodePercent(val, &cfg.issuer) catch |err| switch (err) {
-                error.BufferTooSmall => return error.IssuerTooLong,
-                else => return err,
-            };
-            cfg.issuer_len = @intCast(decoded_issuer.len);
+            try out.setIssuer(val);
+        } else {
+            return error.InvalidUri;
         }
     }
 
     if (!seen_secret) return error.MissingSecret;
-    return cfg;
+    if (out.kind == .hotp and !seen_counter) return error.InvalidCounter;
 }
 
 fn parseAlgorithm(val: []const u8) ?Algorithm {
@@ -358,6 +422,7 @@ fn parseAlgorithm(val: []const u8) ?Algorithm {
 fn decodePercent(src: []const u8, out: []u8) Error![]const u8 {
     var idx: usize = 0;
     var out_idx: usize = 0;
+    errdefer wipe.slice(out[0..out_idx]);
     while (idx < src.len) {
         if (out_idx >= out.len) return error.BufferTooSmall;
         const ch = src[idx];
@@ -428,7 +493,8 @@ test "RFC 6238 Appendix B TOTP test vectors (SHA1, SHA256, SHA512)" {
 
 test "otpauth URI parsing, formatting, skew verification, and redaction" {
     const uri = "otpauth://totp/Example%3Aalice%40example.com?secret=JBSWY3DPEHPK3PXP&issuer=Example%20Co&algorithm=SHA256&digits=6&period=30";
-    var cfg = try parseUri(uri);
+    var cfg: Config = .{};
+    try parseUri(uri, &cfg);
     defer cfg.deinit();
 
     try std.testing.expectEqual(Kind.totp, cfg.kind);
@@ -454,13 +520,53 @@ test "otpauth URI parsing, formatting, skew verification, and redaction" {
     try std.testing.expectEqualStrings("[REDACTED]", red);
 }
 
-test "decodeBase32 and parseUri reject malformed inputs" {
-    var out: [64]u8 = undefined;
-    try std.testing.expectError(error.InvalidBase32, decodeBase32("", &out));
-    try std.testing.expectError(error.InvalidBase32, decodeBase32("JBSWY3D1", &out)); // '1' invalid
-    try std.testing.expectError(error.InvalidBase32, decodeBase32("JBSWY3D=", &out)); // non-zero pad or bad len
-    try std.testing.expectError(error.MissingSecret, parseUri("otpauth://totp/acct?issuer=Ex"));
-    try std.testing.expectError(error.UnsupportedKind, parseUri("otpauth://webauthn/acct?secret=JBSWY3DPEHPK3PXP"));
-    try std.testing.expectError(error.UnsupportedDigits, parseUri("otpauth://totp/acct?secret=JBSWY3DPEHPK3PXP&digits=7"));
-    try std.testing.expectError(error.InvalidPeriod, parseUri("otpauth://totp/acct?secret=JBSWY3DPEHPK3PXP&period=0"));
+test "otpauth percent-encoded query parameters and explicit HOTP counter=0" {
+    var cfg: Config = .{};
+    try parseUri("otpauth://totp/acct?secret=MY%3D%3D%3D%3D%3D%3D&per%69od=60&digits=%38", &cfg);
+    defer cfg.deinit();
+    try std.testing.expectEqualStrings("f", cfg.secret.slice());
+    try std.testing.expectEqual(@as(u32, 60), cfg.period);
+    try std.testing.expectEqual(Digits.eight, cfg.digits);
+
+    var hotp_cfg: Config = .{};
+    try parseUri("otpauth://hotp/acct?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ&counter=0", &hotp_cfg);
+    defer hotp_cfg.deinit();
+    try std.testing.expectEqual(Kind.hotp, hotp_cfg.kind);
+    try std.testing.expectEqual(@as(u64, 0), hotp_cfg.counter);
+    try std.testing.expectEqual(@as(u32, 755224), try hotp(hotp_cfg.algorithm, hotp_cfg.secret.slice(), hotp_cfg.counter, hotp_cfg.digits));
+}
+
+test "decodeBase32 wipes output on error and rejects overlapping buffers" {
+    var out: [4]u8 = @splat(0);
+    try std.testing.expectError(error.InvalidBase32, decodeBase32("MY!", &out));
+    try std.testing.expect(wipe.isAllZero(&out));
+
+    var tiny: [1]u8 = @splat(0);
+    try std.testing.expectError(error.BufferTooSmall, decodeBase32("MZXQ", &tiny));
+    try std.testing.expect(wipe.isAllZero(&tiny));
+
+    var overlap: [16]u8 = "JBSWY3DPEHPK3PXP".*;
+    try std.testing.expectError(error.OverlappingBuffers, decodeBase32(overlap[0..16], overlap[2..12]));
+}
+
+test "parseUri fails closed on fragments, unknown/duplicate keys, missing HOTP counter, and clamped lengths" {
+    var cfg: Config = .{};
+    try std.testing.expectError(error.MissingSecret, parseUri("otpauth://totp/acct?issuer=Ex", &cfg));
+    try std.testing.expectError(error.UnsupportedKind, parseUri("otpauth://webauthn/acct?secret=JBSWY3DPEHPK3PXP", &cfg));
+    try std.testing.expectError(error.UnsupportedDigits, parseUri("otpauth://totp/acct?secret=JBSWY3DPEHPK3PXP&digits=7", &cfg));
+    try std.testing.expectError(error.InvalidPeriod, parseUri("otpauth://totp/acct?secret=JBSWY3DPEHPK3PXP&period=0", &cfg));
+    try std.testing.expectError(error.InvalidCounter, parseUri("otpauth://hotp/acct?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ", &cfg));
+    try std.testing.expectError(error.InvalidUri, parseUri("otpauth://totp/acct?secret=JBSWY3DPEHPK3PXP&counter=0", &cfg));
+    try std.testing.expectError(error.InvalidUri, parseUri("otpauth://totp/acct?issuer=Example#x&secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ", &cfg));
+    try std.testing.expectError(error.InvalidUri, parseUri("otpauth://totp/acct?secret=JBSWY3DPEHPK3PXP&perod=60", &cfg));
+    try std.testing.expectError(error.DuplicateParameter, parseUri("otpauth://totp/acct?secret=JBSWY3DPEHPK3PXP&period=30&per%69od=60", &cfg));
+
+    // Corrupt public length fields clamp safely instead of panicking or reading OOB.
+    var bad: Config = .{};
+    bad.secret.len = 200;
+    bad.label_len = 250;
+    bad.issuer_len = 200;
+    try std.testing.expectEqual(max_secret_bytes, bad.secret.slice().len);
+    try std.testing.expectEqual(max_label_len, bad.labelSlice().len);
+    try std.testing.expectEqual(max_issuer_len, bad.issuerSlice().len);
 }
