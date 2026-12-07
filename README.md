@@ -29,9 +29,19 @@ Embed Caisson in a Zig project:
 ```zig
 const caisson = @import("caisson");
 
-var writer = try caisson.encrypt.initWriter(out_writer, &.{recipient});
-try writer.writeAll(plaintext);
-try writer.finish();
+// Supply fresh CSPRNG material for `file_key`, `nonce`, and `encaps_seeds`.
+const recipients = [_]caisson.bundle.Recipient{
+    .{ .mlkem768_x25519 = recipient_pk },
+};
+const sealed = try caisson.bundle.sealDeterministic(
+    &recipients,
+    &file_key,
+    &nonce,
+    &encaps_seeds,
+    plaintext,
+    sealed_buf,
+);
+const opened = try caisson.bundle.unsealXWing(sealed, &secret_key, pt_buf);
 ```
 
 ## Roadmap
