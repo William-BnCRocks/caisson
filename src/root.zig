@@ -5,6 +5,8 @@ pub const stanza = @import("stanza.zig");
 pub const stream = @import("stream.zig");
 pub const bundle = @import("bundle.zig");
 pub const otp = @import("otp.zig");
+pub const vault = @import("vault.zig");
+pub const vault_index = @import("vault_index.zig");
 
 pub const version = "0.1.0";
 
@@ -23,4 +25,6 @@ test "caisson root compiles and exposes version" {
     _ = stream;
     _ = bundle;
     _ = otp;
+    _ = vault;
+    _ = vault_index;
 }
