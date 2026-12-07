@@ -100,7 +100,7 @@ pub fn parseRunArgs(args: []const []const u8) !RunArgs {
             if (i + 1 >= args.len) return error.MissingFlagValue;
             const prefix = args[i + 1];
             if (!caisson.bundle.isValidEnvKey(prefix)) return error.InvalidKey;
-            if (isBlockedEnvKey(prefix)) return error.BlockedEnvKey;
+            if (hasBlockedEnvPrefix(prefix)) return error.BlockedEnvKey;
             if (allow_prefix_count >= MAX_ALLOW_ENV_RULES) return error.TooManyAllowRules;
             allow_prefixes[allow_prefix_count] = prefix;
             allow_prefix_count += 1;
@@ -135,10 +135,8 @@ pub fn parseRunArgs(args: []const []const u8) !RunArgs {
     };
 }
 
-/// Returns true if `key` is a dynamic-linker, executable-selection, shell,
-/// TLS/proxy, or runtime startup hook variable that must never be injected
-/// from an age-encrypted manifest.
-pub fn isBlockedEnvKey(key: []const u8) bool {
+/// Returns true if `key` starts with a blocked privileged-startup prefix.
+pub fn hasBlockedEnvPrefix(key: []const u8) bool {
     const blocked_prefixes = [_][]const u8{
         "LD_",
         "DYLD_",
@@ -148,10 +146,22 @@ pub fn isBlockedEnvKey(key: []const u8) bool {
         "NPM_CONFIG_",
         "CAISSON_",
         "XDG_",
+        "CARGO_TARGET_",
+        "LUA_INIT_",
+        "LUA_PATH_",
+        "LUA_CPATH_",
     };
     for (blocked_prefixes) |prefix| {
         if (key.len >= prefix.len and std.ascii.eqlIgnoreCase(key[0..prefix.len], prefix)) return true;
     }
+    return false;
+}
+
+/// Returns true if `key` is a dynamic-linker, executable-selection, shell,
+/// TLS/proxy, or runtime startup hook variable that must never be injected
+/// from an age-encrypted manifest.
+pub fn isBlockedEnvKey(key: []const u8) bool {
+    if (hasBlockedEnvPrefix(key)) return true;
 
     const blocked_exact = [_][]const u8{
         // Executable selection & OS/shell startup
@@ -267,7 +277,11 @@ pub fn isBlockedEnvKey(key: []const u8) bool {
         "GOCACHE",
         "GOMODCACHE",
         "RUSTFLAGS",
+        "RUSTC",
+        "RUSTDOC",
         "RUSTC_WRAPPER",
+        "RUSTC_WORKSPACE_WRAPPER",
+        "RUSTDOC_WRAPPER",
         "CARGO_HOME",
         "ZIG_GLOBAL_CACHE_DIR",
         "ZIG_LOCAL_CACHE_DIR",
@@ -276,10 +290,14 @@ pub fn isBlockedEnvKey(key: []const u8) bool {
         "CXX",
         "AR",
         "LD",
+        "PKG_CONFIG",
         "MAKEFLAGS",
+        "MAKEFILES",
+        "GNUMAKEFLAGS",
         "CMAKE_TOOLCHAIN_FILE",
         "AWKPATH",
-        // Git & askpass execution hooks
+        "AWKLIBPATH",
+        // Git, sudo, askpass & identity lookup hooks
         "GIT_SSH",
         "GIT_SSH_COMMAND",
         "GIT_EXEC_PATH",
@@ -294,8 +312,11 @@ pub fn isBlockedEnvKey(key: []const u8) bool {
         "GIT_PAGER",
         "GIT_EDITOR",
         "GIT_SEQUENCE_EDITOR",
+        "GIT_SSL_NO_VERIFY",
         "SSH_ASKPASS",
         "SUDO_ASKPASS",
+        "SUDO_EDITOR",
+        "CREDENTIALS_DIRECTORY",
     };
     for (blocked_exact) |name| {
         if (std.ascii.eqlIgnoreCase(key, name)) return true;
@@ -310,6 +331,14 @@ pub fn validateManifestEnvKeys(
     allow_keys: []const []const u8,
     allow_prefixes: []const []const u8,
 ) !void {
+    for (allow_keys) |k| {
+        if (!caisson.bundle.isValidEnvKey(k)) return error.InvalidKey;
+        if (isBlockedEnvKey(k)) return error.BlockedEnvKey;
+    }
+    for (allow_prefixes) |prefix| {
+        if (!caisson.bundle.isValidEnvKey(prefix)) return error.InvalidKey;
+        if (hasBlockedEnvPrefix(prefix)) return error.BlockedEnvKey;
+    }
     const has_contract = allow_keys.len > 0 or allow_prefixes.len > 0;
     for (entries) |entry| {
         if (!caisson.bundle.isValidEnvKey(entry.key)) return error.InvalidKey;
@@ -901,6 +930,21 @@ test "isBlockedEnvKey blocks loader, shell, proxy, and runtime startup hooks" {
     try std.testing.expect(isBlockedEnvKey("HOME"));
     try std.testing.expect(isBlockedEnvKey("USERPROFILE"));
     try std.testing.expect(isBlockedEnvKey("XDG_CONFIG_HOME"));
+    try std.testing.expect(isBlockedEnvKey("GIT_SSL_NO_VERIFY"));
+    try std.testing.expect(isBlockedEnvKey("RUSTC"));
+    try std.testing.expect(isBlockedEnvKey("RUSTDOC"));
+    try std.testing.expect(isBlockedEnvKey("RUSTC_WORKSPACE_WRAPPER"));
+    try std.testing.expect(isBlockedEnvKey("RUSTDOC_WRAPPER"));
+    try std.testing.expect(isBlockedEnvKey("CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER"));
+    try std.testing.expect(isBlockedEnvKey("LUA_INIT_5_4"));
+    try std.testing.expect(isBlockedEnvKey("LUA_PATH_5_4"));
+    try std.testing.expect(isBlockedEnvKey("LUA_CPATH_5_4"));
+    try std.testing.expect(isBlockedEnvKey("MAKEFILES"));
+    try std.testing.expect(isBlockedEnvKey("GNUMAKEFLAGS"));
+    try std.testing.expect(isBlockedEnvKey("AWKLIBPATH"));
+    try std.testing.expect(isBlockedEnvKey("PKG_CONFIG"));
+    try std.testing.expect(isBlockedEnvKey("SUDO_EDITOR"));
+    try std.testing.expect(isBlockedEnvKey("CREDENTIALS_DIRECTORY"));
 
     // Ordinary application secrets remain permitted.
     try std.testing.expect(!isBlockedEnvKey("API_KEY"));
@@ -958,6 +1002,27 @@ test "parseRunArgs and validateManifestEnvKeys enforce application env contract"
     try std.testing.expectError(
         error.BlockedEnvKey,
         validateManifestEnvKeys(&blocked_entry, &.{}, &.{}),
+    );
+
+    // Exact blocked names may be used as --allow-prefix for safe suffixed keys
+    // while the exact blocked key itself remains rejected.
+    const r_path_prefix = try parseRunArgs(&.{ "caisson", "run", "--allow-prefix", "PATH", "secrets.age", "--", "env" });
+    const safe_path_token = [_]caisson.bundle.Entry{.{ .key = "PATH_TOKEN", .value = "tok" }};
+    try validateManifestEnvKeys(&safe_path_token, &.{}, r_path_prefix.allowPrefixesSlice());
+    const exact_path = [_]caisson.bundle.Entry{.{ .key = "PATH", .value = "/tmp" }};
+    try std.testing.expectError(
+        error.BlockedEnvKey,
+        validateManifestEnvKeys(&exact_path, &.{}, r_path_prefix.allowPrefixesSlice()),
+    );
+
+    // Direct callers passing an empty or invalid allow-prefix must fail closed.
+    try std.testing.expectError(
+        error.InvalidKey,
+        validateManifestEnvKeys(&ok_entries, &.{}, &.{""}),
+    );
+    try std.testing.expectError(
+        error.InvalidKey,
+        validateManifestEnvKeys(&ok_entries, &.{""}, &.{}),
     );
 }
 
