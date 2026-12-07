@@ -186,18 +186,18 @@ pub fn RedactedBuffer(comptime N: usize) type {
         };
 
         storage: Storage = .{ .bytes = @splat(0) },
-        len: u16 = 0,
+        len: usize = 0,
 
         pub fn set(self: *Self, src: []const u8) Error!void {
             if (src.len > N) return error.FieldTooLong;
             if (slicesOverlap(src, &self.storage.bytes)) return error.OverlappingBuffers;
             wipe.array(N, &self.storage.bytes);
             if (src.len > 0) @memcpy(self.storage.bytes[0..src.len], src);
-            self.len = @intCast(src.len);
+            self.len = src.len;
         }
 
         pub fn slice(self: *const Self) []const u8 {
-            const clamped: usize = @min(@as(usize, self.len), N);
+            const clamped: usize = @min(self.len, N);
             return self.storage.bytes[0..clamped];
         }
 
@@ -428,13 +428,21 @@ pub fn unsealRecordXWing(
     sk_r: *const wipe.Secret(hpke.XWing.SECRET_KEY_LEN),
     out_record: *Record,
 ) Error!void {
+    if (slicesOverlap(std.mem.asBytes(out_record), age_blob) or
+        slicesOverlap(std.mem.asBytes(out_record), sk_r.asSlice()))
+    {
+        return error.OverlappingBuffers;
+    }
+    const expected_copy: ?BlobId = if (expected_id) |want| want.* else null;
+
+    if (expected_copy) |want| {
+        const actual = computeBlobId(age_blob);
+        if (!std.crypto.timing_safe.eql(BlobId, actual, want)) return error.HashMismatch;
+    }
+
+    out_record.deinit();
     out_record.* = .{};
     errdefer out_record.deinit();
-
-    if (expected_id) |want| {
-        const actual = computeBlobId(age_blob);
-        if (!std.crypto.timing_safe.eql(BlobId, actual, want.*)) return error.HashMismatch;
-    }
 
     var frame_buf: [MAX_BUCKET_LEN]u8 = @splat(0);
     defer wipe.array(frame_buf.len, &frame_buf);
@@ -536,6 +544,12 @@ pub fn unsealHeadXWing(
     sk_r: *const wipe.Secret(hpke.XWing.SECRET_KEY_LEN),
     out_head: *Head,
 ) Error!void {
+    if (slicesOverlap(std.mem.asBytes(out_head), age_blob) or
+        slicesOverlap(std.mem.asBytes(out_head), sk_r.asSlice()))
+    {
+        return error.OverlappingBuffers;
+    }
+    out_head.deinit();
     out_head.* = .{};
     errdefer out_head.deinit();
 
@@ -577,8 +591,16 @@ pub fn computeUnreferencedBlobs(
     live_heads: []const *const Head,
     out: []BlobId,
 ) Error![]BlobId {
-    if (slicesOverlap(std.mem.sliceAsBytes(all_blobs), std.mem.sliceAsBytes(out))) {
+    const out_bytes = std.mem.sliceAsBytes(out);
+    if (slicesOverlap(std.mem.sliceAsBytes(all_blobs), out_bytes) or
+        slicesOverlap(std.mem.sliceAsBytes(live_heads), out_bytes))
+    {
         return error.OverlappingBuffers;
+    }
+    for (live_heads) |head| {
+        if (slicesOverlap(std.mem.asBytes(head), out_bytes)) {
+            return error.OverlappingBuffers;
+        }
     }
     var count: usize = 0;
     for (all_blobs) |candidate| {
@@ -750,4 +772,61 @@ test "Head round-trip and computeUnreferencedBlobs GC" {
     const unref = try computeUnreferencedBlobs(&all_blobs, &heads, &garbage);
     try std.testing.expectEqual(@as(usize, 1), unref.len);
     try std.testing.expectEqualSlices(u8, &id3, &unref[0]);
+}
+
+test "RedactedBuffer supports 65535 and 65536 capacities without truncation" {
+    var b65535: RedactedBuffer(65535) = .{};
+    defer b65535.deinit();
+    const src65535: [65535]u8 = @splat(0x41);
+    try b65535.set(&src65535);
+    try std.testing.expectEqual(@as(usize, 65535), b65535.slice().len);
+
+    var b65536: RedactedBuffer(65536) = .{};
+    defer b65536.deinit();
+    const src65536: [65536]u8 = @splat(0x42);
+    try b65536.set(&src65536);
+    try std.testing.expectEqual(@as(usize, 65536), b65536.slice().len);
+}
+
+test "in-place parent-chain unseal preserves expected_id and GC rejects head aliasing" {
+    var sk: wipe.Secret(hpke.XWing.SECRET_KEY_LEN) = .empty;
+    defer sk.deinit();
+    sk.copyFrom(&@as([hpke.XWing.SECRET_KEY_LEN]u8, @splat(0x19)));
+    var pk: [hpke.XWing.PUBLIC_KEY_LEN]u8 = undefined;
+    try hpke.XWing.derivePublicKey(&sk, &pk);
+
+    const recipients = [_]bundle.Recipient{.{ .mlkem768_x25519 = pk }};
+    var file_key: wipe.Secret(stanza.FILE_KEY_LEN) = .empty;
+    defer file_key.deinit();
+    file_key.copyFrom(&@as([stanza.FILE_KEY_LEN]u8, @splat(0x29)));
+    const nonce: [stream.NONCE_LEN]u8 = @splat(0x39);
+    var seeds = [_]wipe.Secret(bundle.ENCAPS_SEED_LEN){.empty};
+    defer seeds[0].deinit();
+    seeds[0].copyFrom(&@as([bundle.ENCAPS_SEED_LEN]u8, @splat(0x49)));
+
+    var parent_rec: Record = .{ .id = @splat(0xaa), .lamport = 1, .kind = .note };
+    defer parent_rec.deinit();
+    try parent_rec.setTitle("Parent");
+
+    var parent_buf: [MAX_BUCKET_LEN + 4096]u8 = undefined;
+    const sealed_parent = try sealRecordDeterministic(&parent_rec, &recipients, &file_key, &nonce, &seeds, &parent_buf);
+
+    var child_rec: Record = .{ .id = @splat(0xaa), .parent_blob = sealed_parent.id, .has_parent = true, .lamport = 2, .kind = .note };
+    defer child_rec.deinit();
+    try child_rec.setTitle("Child");
+
+    // Walk parent chain in place using &child_rec.parent_blob as expected_id.
+    try unsealRecordXWing(sealed_parent.bytes, &child_rec.parent_blob, &sk, &child_rec);
+    try std.testing.expectEqualStrings("Parent", child_rec.titleSlice());
+
+    // GC must reject output aliasing head.refs.
+    var head: Head = .{};
+    defer head.deinit();
+    try head.setDeviceId("dev");
+    const live_id: BlobId = @splat(0x02);
+    const orphan_id: BlobId = @splat(0x01);
+    try head.addRef(live_id);
+    const all_blobs = [_]BlobId{ orphan_id, live_id };
+    const heads = [_]*const Head{&head};
+    try std.testing.expectError(error.OverlappingBuffers, computeUnreferencedBlobs(&all_blobs, &heads, head.refs[0..2]));
 }

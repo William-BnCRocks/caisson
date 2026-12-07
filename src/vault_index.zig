@@ -7,10 +7,24 @@ const bundle = @import("bundle.zig");
 const vault = @import("vault.zig");
 
 pub const MAX_INDEX_ENTRIES: usize = 256;
+pub const MAX_INDEX_PAYLOAD_LEN: usize = vault.MAX_BUCKET_LEN - vault.FRAME_HEADER_LEN;
+const ENTRY_FIXED_LEN: usize = vault.RECORD_ID_LEN + vault.BLOB_ID_LEN + 1 + 8 + 8 + 2 + 2 + 2;
 
 pub const Error = vault.Error || error{
     IndexFull,
 };
+
+fn slicesOverlap(a: []const u8, b: []const u8) bool {
+    if (a.len == 0 or b.len == 0) return false;
+    const a_start = @intFromPtr(a.ptr);
+    const b_start = @intFromPtr(b.ptr);
+    return (a_start >= b_start and a_start - b_start < b.len) or
+        (b_start >= a_start and b_start - a_start < a.len);
+}
+
+fn entryPayloadLen(title_len: usize, url_len: usize, tags_len: usize) usize {
+    return ENTRY_FIXED_LEN + title_len + url_len + tags_len;
+}
 
 /// Lightweight metadata entry stored in the disposable encrypted local index.
 /// Intentionally holds zero secret or OTP bytes.
@@ -75,18 +89,43 @@ pub const VaultIndex = struct {
         return false;
     }
 
+    /// Returns the exact serialized payload size in bytes for all current entries.
+    pub fn serializedPayloadLen(self: *const VaultIndex) usize {
+        var total: usize = 2;
+        for (self.slice()) |*entry| {
+            total += entryPayloadLen(entry.titleSlice().len, entry.urlSlice().len, entry.tagsSlice().len);
+        }
+        return total;
+    }
+
     /// Inserts or updates a record's metadata using deterministic LWW conflict
     /// resolution ordered by `(lamport, updated_at, blob_id)`.
+    /// Enforces `MAX_INDEX_PAYLOAD_LEN` so every accepted index is guaranteed sealable.
     pub fn upsertFromRecord(
         self: *VaultIndex,
         blob_id: vault.BlobId,
         record: *const vault.Record,
     ) Error!bool {
         const cur_count = @min(@as(usize, self.count), MAX_INDEX_ENTRIES);
+        const cur_bytes = self.serializedPayloadLen();
+        const new_entry_bytes = entryPayloadLen(
+            record.titleSlice().len,
+            record.urlSlice().len,
+            record.tagsSlice().len,
+        );
+
         for (self.entries[0..cur_count]) |*existing| {
             if (std.mem.eql(u8, &existing.record_id, &record.id)) {
                 if (!isNewer(record.lamport, record.updated_at, &blob_id, existing)) {
                     return false;
+                }
+                const old_entry_bytes = entryPayloadLen(
+                    existing.titleSlice().len,
+                    existing.urlSlice().len,
+                    existing.tagsSlice().len,
+                );
+                if (cur_bytes - old_entry_bytes + new_entry_bytes > MAX_INDEX_PAYLOAD_LEN) {
+                    return error.IndexFull;
                 }
                 populateEntry(existing, blob_id, record);
                 return true;
@@ -94,6 +133,7 @@ pub const VaultIndex = struct {
         }
 
         if (cur_count >= MAX_INDEX_ENTRIES) return error.IndexFull;
+        if (cur_bytes + new_entry_bytes > MAX_INDEX_PAYLOAD_LEN) return error.IndexFull;
         populateEntry(&self.entries[cur_count], blob_id, record);
         self.count = @intCast(cur_count + 1);
         return true;
@@ -190,6 +230,11 @@ pub fn sealIndexDeterministic(
 
     var pos: usize = 0;
     const entries = index.slice();
+    for (entries, 0..) |*a, i| {
+        for (entries[i + 1 ..]) |*b| {
+            if (std.mem.eql(u8, &a.record_id, &b.record_id)) return error.InvalidFrame;
+        }
+    }
     std.mem.writeInt(u16, payload_buf[pos..][0..2], @intCast(entries.len), .little);
     pos += 2;
 
@@ -232,6 +277,11 @@ pub fn unsealIndexXWing(
     sk_r: *const wipe.Secret(hpke.XWing.SECRET_KEY_LEN),
     out_index: *VaultIndex,
 ) Error!void {
+    if (slicesOverlap(std.mem.asBytes(out_index), age_blob) or
+        slicesOverlap(std.mem.asBytes(out_index), sk_r.asSlice()))
+    {
+        return error.OverlappingBuffers;
+    }
     out_index.deinit();
     errdefer out_index.deinit();
 
@@ -252,6 +302,9 @@ pub fn unsealIndexXWing(
         var entry = &out_index.entries[i];
         @memcpy(&entry.record_id, payload[pos..][0..vault.RECORD_ID_LEN]);
         pos += vault.RECORD_ID_LEN;
+        for (out_index.entries[0..i]) |*prev| {
+            if (std.mem.eql(u8, &prev.record_id, &entry.record_id)) return error.InvalidFrame;
+        }
         @memcpy(&entry.blob_id, payload[pos..][0..vault.BLOB_ID_LEN]);
         pos += vault.BLOB_ID_LEN;
         entry.kind = try vault.RecordKind.fromByte(payload[pos]);
@@ -343,4 +396,64 @@ test "VaultIndex LWW conflict resolution, tombstone hiding, search, and encrypte
     try unsealIndexXWing(sealed, &sk, &restored);
     try std.testing.expectEqual(@as(usize, 2), restored.slice().len);
     try std.testing.expectEqualStrings("GitHub Work", restored.slice()[0].titleSlice());
+}
+
+test "VaultIndex enforces sealable byte budget and rejects duplicate record_ids on seal" {
+    var idx: VaultIndex = .{};
+    defer idx.deinit();
+
+    const max_title: [vault.MAX_TITLE_LEN]u8 = @splat('T');
+    const max_url: [vault.MAX_URL_LEN]u8 = @splat('U');
+    const max_tags: [vault.MAX_TAGS_LEN]u8 = @splat('G');
+
+    // 56 max-length entries fit (2 + 56 * 583 = 32650 <= 32756); 57th must return IndexFull.
+    var i: usize = 0;
+    while (i < 56) : (i += 1) {
+        var r: vault.Record = .{ .id = @splat(0), .lamport = 1, .kind = .login };
+        defer r.deinit();
+        r.id[0] = @intCast(i);
+        try r.setTitle(&max_title);
+        try r.setUrl(&max_url);
+        try r.setTags(&max_tags);
+        const bid: vault.BlobId = @splat(@intCast(i));
+        try std.testing.expect(try idx.upsertFromRecord(bid, &r));
+    }
+
+    var r57: vault.Record = .{ .id = @splat(0), .lamport = 1, .kind = .login };
+    defer r57.deinit();
+    r57.id[0] = 56;
+    try r57.setTitle(&max_title);
+    try r57.setUrl(&max_url);
+    try r57.setTags(&max_tags);
+    try std.testing.expectError(error.IndexFull, idx.upsertFromRecord(@splat(56), &r57));
+
+    // The 56-entry index must seal cleanly.
+    var sk: wipe.Secret(hpke.XWing.SECRET_KEY_LEN) = .empty;
+    defer sk.deinit();
+    sk.copyFrom(&@as([hpke.XWing.SECRET_KEY_LEN]u8, @splat(0x2a)));
+    var pk: [hpke.XWing.PUBLIC_KEY_LEN]u8 = undefined;
+    try hpke.XWing.derivePublicKey(&sk, &pk);
+    const recipients = [_]bundle.Recipient{.{ .mlkem768_x25519 = pk }};
+    var file_key: wipe.Secret(stanza.FILE_KEY_LEN) = .empty;
+    defer file_key.deinit();
+    file_key.copyFrom(&@as([stanza.FILE_KEY_LEN]u8, @splat(0x3b)));
+    const nonce: [stream.NONCE_LEN]u8 = @splat(0x4c);
+    var seeds = [_]wipe.Secret(bundle.ENCAPS_SEED_LEN){.empty};
+    defer seeds[0].deinit();
+    seeds[0].copyFrom(&@as([bundle.ENCAPS_SEED_LEN]u8, @splat(0x5d)));
+
+    var out_buf: [vault.MAX_BUCKET_LEN + 4096]u8 = undefined;
+    const sealed = try sealIndexDeterministic(&idx, &recipients, &file_key, &nonce, &seeds, &out_buf);
+    var restored: VaultIndex = .{};
+    defer restored.deinit();
+    try unsealIndexXWing(sealed, &sk, &restored);
+    try std.testing.expectEqual(@as(usize, 56), restored.slice().len);
+
+    // Manually injected duplicate record_id must fail closed on seal.
+    var dup_idx: VaultIndex = .{};
+    defer dup_idx.deinit();
+    dup_idx.count = 2;
+    dup_idx.entries[0].record_id = @splat(0xee);
+    dup_idx.entries[1].record_id = @splat(0xee);
+    try std.testing.expectError(error.InvalidFrame, sealIndexDeterministic(&dup_idx, &recipients, &file_key, &nonce, &seeds, &out_buf));
 }
