@@ -8,6 +8,7 @@ const MAX_RECIPIENTS_FILE_BYTES: usize = 256 * 1024;
 const MAX_BLOB_FILE_BYTES: usize = caisson.vault.MAX_BUCKET_LEN + caisson.stanza.MAX_HEADER_LEN + 4096;
 const MAX_REVOCATION_FILE_BYTES: usize = 64 * 1024;
 const MAX_PROXY_IPS: usize = 16;
+const MAX_PROXY_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 
 fn nowUnix(io: Io) u64 {
     const ts = Io.Clock.real.now(io);
@@ -17,6 +18,78 @@ fn nowUnix(io: Io) u64 {
 
 fn secretPerms() Io.File.Permissions {
     return if (builtin.os.tag == .windows) .default_file else .fromMode(0o600);
+}
+
+/// Cross-platform exclusive advisory file lock (`flock` / `LockFileEx`).
+/// Automatically released by the OS on process termination.
+const FileLock = struct {
+    file: Io.File,
+    io: Io,
+
+    fn acquire(io: Io, path: []const u8) !FileLock {
+        const file = try Io.Dir.cwd().createFile(io, path, .{
+            .truncate = false,
+            .permissions = secretPerms(),
+        });
+        errdefer file.close(io);
+        try file.lock(io, .exclusive);
+        return .{ .file = file, .io = io };
+    }
+
+    fn release(self: *FileLock) void {
+        self.file.unlock(self.io);
+        self.file.close(self.io);
+    }
+};
+
+fn acquireVaultLock(gpa: std.mem.Allocator, io: Io, vault_dir: []const u8) !FileLock {
+    const lock_path = try std.fs.path.join(gpa, &.{ vault_dir, ".caisson.lock" });
+    defer gpa.free(lock_path);
+    return FileLock.acquire(io, lock_path);
+}
+
+/// Reads an entire stream (`stdin` or an opened file) to EOF up to `max_bytes`,
+/// rejecting oversized inputs with `error.StreamTooLong` and wiping all staging
+/// memory unconditionally on both success and error paths.
+fn readStreamBoundedWiping(
+    gpa: std.mem.Allocator,
+    io: Io,
+    file: Io.File,
+    max_bytes: usize,
+) ![]u8 {
+    const staging = try gpa.alloc(u8, max_bytes + 1);
+    defer {
+        caisson.wipe.slice(staging);
+        gpa.free(staging);
+    }
+
+    var total: usize = 0;
+    while (true) {
+        const n = file.readStreaming(io, &.{staging[total..]}) catch |err| switch (err) {
+            error.EndOfStream => break,
+            else => return err,
+        };
+        if (n == 0) break;
+        total += n;
+        if (total > max_bytes) return error.StreamTooLong;
+    }
+
+    const out = try gpa.alloc(u8, total);
+    @memcpy(out, staging[0..total]);
+    return out;
+}
+
+/// Reads a file to EOF up to `max_bytes` while ensuring any staged secret or
+/// identity bytes are wiped on all error paths (including `error.StreamTooLong`).
+fn readFileBoundedWiping(
+    gpa: std.mem.Allocator,
+    io: Io,
+    path: []const u8,
+    max_bytes: usize,
+) ![]u8 {
+    var file = try Io.Dir.cwd().openFile(io, path, .{});
+    defer file.close(io);
+    return readStreamBoundedWiping(gpa, io, file, max_bytes);
 }
 
 fn writeAtomicFile(
@@ -53,6 +126,22 @@ fn writeAtomicFile(
     cleanup_tmp = false;
 }
 
+/// Appends a complete NDJSON audit record to `path` under an exclusive file lock
+/// without loading the existing history into memory.
+fn appendAuditLine(io: Io, path: []const u8, ndjson: []const u8) !void {
+    var file = try Io.Dir.cwd().createFile(io, path, .{
+        .truncate = false,
+        .permissions = secretPerms(),
+    });
+    defer file.close(io);
+
+    try file.lock(io, .exclusive);
+    defer file.unlock(io);
+
+    const end_off = try file.length(io);
+    try file.writePositionalAll(io, ndjson, end_off);
+}
+
 fn parseIdentityText(
     text: []const u8,
     sk_out: *caisson.wipe.Secret(caisson.bech32.PQ_IDENTITY_SEED_LEN),
@@ -87,7 +176,7 @@ fn loadIdentity(
     defer if (owned_path) |p| gpa.free(p);
 
     const path = flag_path orelse owned_path.?;
-    const raw = try Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(64 * 1024));
+    const raw = try readFileBoundedWiping(gpa, io, path, 64 * 1024);
     defer {
         caisson.wipe.slice(raw);
         gpa.free(raw);
@@ -114,6 +203,180 @@ fn parseRecipientsFile(
         out[count_io.*] = try caisson.bundle.Recipient.parse(line);
         count_io.* += 1;
     }
+}
+
+fn recipientEql(a: caisson.bundle.Recipient, b: caisson.bundle.Recipient) bool {
+    return switch (a) {
+        .mlkem768_x25519 => |ak| switch (b) {
+            .mlkem768_x25519 => |bk| std.mem.eql(u8, &ak, &bk),
+            .mlkem768_p256_tag => false,
+        },
+        .mlkem768_p256_tag => |ak| switch (b) {
+            .mlkem768_p256_tag => |bk| std.mem.eql(u8, &ak, &bk),
+            .mlkem768_x25519 => false,
+        },
+    };
+}
+
+fn recipientsSetEqual(
+    a: []const caisson.bundle.Recipient,
+    b: []const caisson.bundle.Recipient,
+) bool {
+    if (a.len == 0 or b.len == 0) return false;
+    for (a) |ra| {
+        var found = false;
+        for (b) |rb| {
+            if (recipientEql(ra, rb)) {
+                found = true;
+                break;
+            }
+        }
+        if (!found) return false;
+    }
+    for (b) |rb| {
+        var found = false;
+        for (a) |ra| {
+            if (recipientEql(ra, rb)) {
+                found = true;
+                break;
+            }
+        }
+        if (!found) return false;
+    }
+    return true;
+}
+
+/// Validates that a vault recipient set contains at least one X-Wing recipient
+/// (`age1pq1...`) so the CLI can reopen the vault index and records.
+pub fn validateVaultRecipients(recipients: []const caisson.bundle.Recipient) !void {
+    if (recipients.len == 0) return error.NoRecipients;
+    for (recipients) |r| {
+        if (r == .mlkem768_x25519) return;
+    }
+    return error.NoSupportedRecipient;
+}
+
+fn saveVaultRecipients(
+    gpa: std.mem.Allocator,
+    io: Io,
+    vault_dir: []const u8,
+    recipients: []const caisson.bundle.Recipient,
+) !void {
+    var out_list: std.ArrayList(u8) = .empty;
+    defer out_list.deinit(gpa);
+
+    var enc_buf: [2048]u8 = undefined;
+    for (recipients) |r| {
+        const line = switch (r) {
+            .mlkem768_x25519 => |pk| try caisson.bech32.encodePqRecipient(&pk, &enc_buf),
+            .mlkem768_p256_tag => |pk| try caisson.bech32.encodeTagPqRecipient(&pk, &enc_buf),
+        };
+        try out_list.appendSlice(gpa, line);
+        try out_list.append(gpa, '\n');
+    }
+
+    const rec_path = try std.fs.path.join(gpa, &.{ vault_dir, "recipients.txt" });
+    defer gpa.free(rec_path);
+    try writeAtomicFile(gpa, io, rec_path, out_list.items, false);
+}
+
+fn loadVaultRecipients(
+    gpa: std.mem.Allocator,
+    io: Io,
+    vault_dir: []const u8,
+    out: []caisson.bundle.Recipient,
+    count_io: *usize,
+) !void {
+    const rec_path = try std.fs.path.join(gpa, &.{ vault_dir, "recipients.txt" });
+    defer gpa.free(rec_path);
+    try parseRecipientsFile(gpa, io, rec_path, out, count_io);
+}
+
+/// Resolves the canonical recipient set for `vault put` and `import`:
+/// loads `<vault_dir>/recipients.txt` and, if CLI `-r`/`-R` flags were also
+/// passed, verifies they match the canonical set (recipient changes require `rekey`).
+fn resolveCanonicalVaultRecipients(
+    gpa: std.mem.Allocator,
+    io: Io,
+    vault_dir: []const u8,
+    cli_recipients: []const caisson.bundle.Recipient,
+    out_buf: *[caisson.bundle.MAX_RECIPIENTS]caisson.bundle.Recipient,
+) ![]const caisson.bundle.Recipient {
+    var canon_count: usize = 0;
+    loadVaultRecipients(gpa, io, vault_dir, out_buf, &canon_count) catch |err| switch (err) {
+        error.FileNotFound => {
+            if (cli_recipients.len == 0) return error.NoRecipients;
+            try validateVaultRecipients(cli_recipients);
+            @memcpy(out_buf[0..cli_recipients.len], cli_recipients);
+            return out_buf[0..cli_recipients.len];
+        },
+        else => return err,
+    };
+    try validateVaultRecipients(out_buf[0..canon_count]);
+    if (cli_recipients.len > 0 and !recipientsSetEqual(cli_recipients, out_buf[0..canon_count])) {
+        return error.RecipientSetMismatch;
+    }
+    return out_buf[0..canon_count];
+}
+
+/// Normalizes a Bitwarden or manual TOTP value: preserves `otpauth://` URIs
+/// unchanged, and wraps bare Base32 secrets into a standard SHA-1 / 6-digit /
+/// 30-second `otpauth://totp/<label>?secret=<b32>` URI.
+pub fn normalizeTotpUri(
+    raw: []const u8,
+    label: []const u8,
+    out: *caisson.vault.RedactedBuffer(caisson.vault.MAX_OTP_URI_LEN),
+) !void {
+    out.deinit();
+    errdefer out.deinit();
+
+    const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+    if (trimmed.len == 0) return error.InvalidOtpUri;
+
+    if (std.mem.startsWith(u8, trimmed, "otpauth://")) {
+        var cfg: caisson.otp.Config = .{};
+        defer cfg.deinit();
+        try caisson.otp.parseUri(trimmed, &cfg);
+        try out.set(trimmed);
+        return;
+    }
+
+    // Bare Base32 secret: strip spaces/hyphens and wrap into otpauth://totp/...
+    var clean_b32: [256]u8 = @splat(0);
+    defer caisson.wipe.array(clean_b32.len, &clean_b32);
+    var b32_len: usize = 0;
+    for (trimmed) |ch| {
+        if (ch == ' ' or ch == '-' or ch == '\t') continue;
+        if (b32_len >= clean_b32.len) return error.InvalidOtpUri;
+        clean_b32[b32_len] = std.ascii.toUpper(ch);
+        b32_len += 1;
+    }
+    if (b32_len == 0) return error.InvalidOtpUri;
+
+    var safe_label: [64]u8 = @splat(0);
+    var label_len: usize = 0;
+    for (label) |ch| {
+        if (label_len >= safe_label.len) break;
+        if (std.ascii.isAlphanumeric(ch) or ch == '-' or ch == '_' or ch == '.' or ch == ':') {
+            safe_label[label_len] = ch;
+            label_len += 1;
+        }
+    }
+    const use_label = if (label_len > 0) safe_label[0..label_len] else "account";
+
+    var uri_buf: [caisson.vault.MAX_OTP_URI_LEN]u8 = @splat(0);
+    defer caisson.wipe.array(uri_buf.len, &uri_buf);
+    const uri = std.fmt.bufPrint(
+        &uri_buf,
+        "otpauth://totp/{s}?secret={s}&algorithm=SHA1&digits=6&period=30",
+        .{ use_label, clean_b32[0..b32_len] },
+    ) catch return error.InvalidOtpUri;
+
+    var cfg: caisson.otp.Config = .{};
+    defer cfg.deinit();
+    try caisson.otp.parseUri(uri, &cfg);
+    if (cfg.kind != .totp) return error.UnsupportedKind;
+    try out.set(uri);
 }
 
 pub fn parseRecordKind(name: []const u8) !caisson.vault.RecordKind {
@@ -227,6 +490,7 @@ fn saveVaultIndex(
     vault_dir: []const u8,
     index: *const caisson.vault_index.VaultIndex,
     recipients: []const caisson.bundle.Recipient,
+    exclusive_create: bool,
 ) !void {
     var file_key: caisson.wipe.Secret(caisson.stanza.FILE_KEY_LEN) = .empty;
     defer file_key.deinit();
@@ -251,7 +515,42 @@ fn saveVaultIndex(
 
     const idx_path = try std.fs.path.join(gpa, &.{ vault_dir, "index.age" });
     defer gpa.free(idx_path);
-    try writeAtomicFile(gpa, io, idx_path, sealed, false);
+    if (exclusive_create) {
+        var file = try Io.Dir.cwd().createFile(io, idx_path, .{
+            .exclusive = true,
+            .permissions = .default_file,
+        });
+        var cleanup = true;
+        errdefer if (cleanup) Io.Dir.cwd().deleteFile(io, idx_path) catch {};
+        {
+            defer file.close(io);
+            try file.writeStreamingAll(io, sealed);
+            try file.sync(io);
+        }
+        cleanup = false;
+    } else {
+        try writeAtomicFile(gpa, io, idx_path, sealed, false);
+    }
+}
+
+/// Assigns `rec.id` and `rec.lamport`: if an entry with `label` already exists
+/// in `index`, reuses its `record_id` and increments `lamport` so updates
+/// replace the existing record in place instead of creating a shadowed duplicate.
+fn prepareRecordIdentity(
+    index: *const caisson.vault_index.VaultIndex,
+    label: []const u8,
+    io: Io,
+    rec: *caisson.vault.Record,
+) !void {
+    for (index.slice()) |*entry| {
+        if (std.mem.eql(u8, entry.titleSlice(), label)) {
+            rec.id = entry.record_id;
+            rec.lamport = entry.lamport +| 1;
+            return;
+        }
+    }
+    try io.randomSecure(&rec.id);
+    rec.lamport = 1;
 }
 
 fn sealAndStoreRecord(
@@ -290,7 +589,7 @@ fn sealAndStoreRecord(
 
     try writeAtomicFile(gpa, io, full_path, sealed.bytes, false);
     _ = try index.upsertFromRecord(sealed.id, record);
-    try saveVaultIndex(gpa, io, vault_dir, index, recipients);
+    try saveVaultIndex(gpa, io, vault_dir, index, recipients, false);
     return sealed.id;
 }
 
@@ -364,11 +663,14 @@ pub fn runVault(
             } else return error.UnknownFlag;
         }
         const dir = vault_dir orelse return error.MissingVaultDir;
-        if (rec_count == 0) return error.NoRecipients;
+        try validateVaultRecipients(recipients[0..rec_count]);
 
         const blobs_dir = try std.fs.path.join(gpa, &.{ dir, "blobs" });
         defer gpa.free(blobs_dir);
         try Io.Dir.cwd().createDirPath(io, blobs_dir);
+
+        var vlock = try acquireVaultLock(gpa, io, dir);
+        defer vlock.release();
 
         const index = try gpa.create(caisson.vault_index.VaultIndex);
         index.* = .{};
@@ -376,7 +678,9 @@ pub fn runVault(
             index.deinit();
             gpa.destroy(index);
         }
-        try saveVaultIndex(gpa, io, dir, index, recipients[0..rec_count]);
+        // Exclusive creation refuses to replace an existing index.age.
+        try saveVaultIndex(gpa, io, dir, index, recipients[0..rec_count], true);
+        try saveVaultRecipients(gpa, io, dir, recipients[0..rec_count]);
         try stdout.print("initialized vault at {s}\n", .{dir});
         try stdout.flush();
         return;
@@ -391,8 +695,8 @@ pub fn runVault(
         var url: []const u8 = "";
         var username: []const u8 = "";
         var in_path: ?[]const u8 = null;
-        var recipients: [caisson.bundle.MAX_RECIPIENTS]caisson.bundle.Recipient = undefined;
-        var rec_count: usize = 0;
+        var cli_recipients: [caisson.bundle.MAX_RECIPIENTS]caisson.bundle.Recipient = undefined;
+        var cli_rec_count: usize = 0;
 
         var i: usize = 3;
         while (i < args.len) {
@@ -406,13 +710,13 @@ pub fn runVault(
                 i += 2;
             } else if (std.mem.eql(u8, args[i], "-r") or std.mem.eql(u8, args[i], "--recipient")) {
                 if (i + 1 >= args.len) return error.MissingFlagValue;
-                if (rec_count >= recipients.len) return error.TooManyRecipients;
-                recipients[rec_count] = try caisson.bundle.Recipient.parse(args[i + 1]);
-                rec_count += 1;
+                if (cli_rec_count >= cli_recipients.len) return error.TooManyRecipients;
+                cli_recipients[cli_rec_count] = try caisson.bundle.Recipient.parse(args[i + 1]);
+                cli_rec_count += 1;
                 i += 2;
             } else if (std.mem.eql(u8, args[i], "-R") or std.mem.eql(u8, args[i], "--recipients-file")) {
                 if (i + 1 >= args.len) return error.MissingFlagValue;
-                try parseRecipientsFile(gpa, io, args[i + 1], &recipients, &rec_count);
+                try parseRecipientsFile(gpa, io, args[i + 1], &cli_recipients, &cli_rec_count);
                 i += 2;
             } else if (std.mem.eql(u8, args[i], "--name")) {
                 if (i + 1 >= args.len) return error.MissingFlagValue;
@@ -442,30 +746,32 @@ pub fn runVault(
         }
         const dir = vault_dir orelse return error.MissingVaultDir;
         const label = name orelse return error.MissingRecordName;
-        if (rec_count == 0) return error.NoRecipients;
 
         var sk: caisson.wipe.Secret(caisson.bech32.PQ_IDENTITY_SEED_LEN) = .empty;
         defer sk.deinit();
         try loadIdentity(gpa, io, env_map, id_path, &sk);
 
         const raw_secret = if (in_path) |p|
-            try Io.Dir.cwd().readFileAlloc(io, p, gpa, .limited(caisson.vault.MAX_SECRET_LEN + 16))
-        else blk: {
-            var tmp: [caisson.vault.MAX_SECRET_LEN + 16]u8 = undefined;
-            defer caisson.wipe.array(tmp.len, &tmp);
-            const n = Io.File.stdin().readStreaming(io, &.{&tmp}) catch |err| switch (err) {
-                error.EndOfStream => 0,
-                else => return err,
-            };
-            const dup = try gpa.alloc(u8, n);
-            @memcpy(dup, tmp[0..n]);
-            break :blk dup;
-        };
+            try readFileBoundedWiping(gpa, io, p, caisson.vault.MAX_SECRET_LEN + 16)
+        else
+            try readStreamBoundedWiping(gpa, io, Io.File.stdin(), caisson.vault.MAX_SECRET_LEN + 16);
         defer {
             caisson.wipe.slice(raw_secret);
             gpa.free(raw_secret);
         }
         const trimmed_secret = std.mem.trimEnd(u8, raw_secret, "\r\n");
+
+        var vlock = try acquireVaultLock(gpa, io, dir);
+        defer vlock.release();
+
+        var canon_buf: [caisson.bundle.MAX_RECIPIENTS]caisson.bundle.Recipient = undefined;
+        const recipients = try resolveCanonicalVaultRecipients(
+            gpa,
+            io,
+            dir,
+            cli_recipients[0..cli_rec_count],
+            &canon_buf,
+        );
 
         const index = try gpa.create(caisson.vault_index.VaultIndex);
         index.* = .{};
@@ -481,7 +787,7 @@ pub fn runVault(
             rec.deinit();
             gpa.destroy(rec);
         }
-        try io.randomSecure(&rec.id);
+        try prepareRecordIdentity(index, label, io, rec);
         try rec.setTitle(label);
         if (username.len > 0) try rec.setUsername(username);
         if (url.len > 0) try rec.setUrl(url);
@@ -492,7 +798,7 @@ pub fn runVault(
             try rec.secret.set(trimmed_secret);
         }
 
-        const blob_id = try sealAndStoreRecord(gpa, io, dir, rec, recipients[0..rec_count], index);
+        const blob_id = try sealAndStoreRecord(gpa, io, dir, rec, recipients, index);
         const hex = std.fmt.bytesToHex(blob_id, .lower);
         try stdout.print("{s}\n", .{hex});
         try stdout.flush();
@@ -544,6 +850,7 @@ pub fn runVault(
             var cfg: caisson.otp.Config = .{};
             defer cfg.deinit();
             try caisson.otp.parseUri(uri, &cfg);
+            if (cfg.kind != .totp) return error.UnsupportedKind;
             const code = try caisson.otp.totp(cfg.algorithm, cfg.secret.slice(), nowUnix(io), cfg.period, cfg.digits);
             var code_buf: [8]u8 = @splat(0);
             defer caisson.wipe.array(code_buf.len, &code_buf);
@@ -616,8 +923,8 @@ pub fn runImport(
     var name: ?[]const u8 = null;
     var kind: caisson.vault.RecordKind = .api_token;
     var tags: []const u8 = "";
-    var recipients: [caisson.bundle.MAX_RECIPIENTS]caisson.bundle.Recipient = undefined;
-    var rec_count: usize = 0;
+    var cli_recipients: [caisson.bundle.MAX_RECIPIENTS]caisson.bundle.Recipient = undefined;
+    var cli_rec_count: usize = 0;
 
     var i: usize = 2;
     while (i < args.len) {
@@ -643,13 +950,13 @@ pub fn runImport(
             i += 2;
         } else if (std.mem.eql(u8, args[i], "-r") or std.mem.eql(u8, args[i], "--recipient")) {
             if (i + 1 >= args.len) return error.MissingFlagValue;
-            if (rec_count >= recipients.len) return error.TooManyRecipients;
-            recipients[rec_count] = try caisson.bundle.Recipient.parse(args[i + 1]);
-            rec_count += 1;
+            if (cli_rec_count >= cli_recipients.len) return error.TooManyRecipients;
+            cli_recipients[cli_rec_count] = try caisson.bundle.Recipient.parse(args[i + 1]);
+            cli_rec_count += 1;
             i += 2;
         } else if (std.mem.eql(u8, args[i], "-R") or std.mem.eql(u8, args[i], "--recipients-file")) {
             if (i + 1 >= args.len) return error.MissingFlagValue;
-            try parseRecipientsFile(gpa, io, args[i + 1], &recipients, &rec_count);
+            try parseRecipientsFile(gpa, io, args[i + 1], &cli_recipients, &cli_rec_count);
             i += 2;
         } else if (std.mem.eql(u8, args[i], "--name")) {
             if (i + 1 >= args.len) return error.MissingFlagValue;
@@ -670,7 +977,6 @@ pub fn runImport(
     const item_ref = ref orelse return error.MissingReference;
     const dir = vault_dir orelse return error.MissingVaultDir;
     const label = name orelse return error.MissingRecordName;
-    if (rec_count == 0) return error.NoRecipients;
 
     var sk: caisson.wipe.Secret(caisson.bech32.PQ_IDENTITY_SEED_LEN) = .empty;
     defer sk.deinit();
@@ -679,6 +985,18 @@ pub fn runImport(
     var fetched: caisson.vault.RedactedBuffer(caisson.vault.MAX_SECRET_LEN) = .{};
     defer fetched.deinit();
     try adapters.fetchLocalSecret(gpa, io, env_map, adapter, item_ref, bw_field, &fetched);
+
+    var vlock = try acquireVaultLock(gpa, io, dir);
+    defer vlock.release();
+
+    var canon_buf: [caisson.bundle.MAX_RECIPIENTS]caisson.bundle.Recipient = undefined;
+    const recipients = try resolveCanonicalVaultRecipients(
+        gpa,
+        io,
+        dir,
+        cli_recipients[0..cli_rec_count],
+        &canon_buf,
+    );
 
     const index = try gpa.create(caisson.vault_index.VaultIndex);
     index.* = .{};
@@ -694,16 +1012,16 @@ pub fn runImport(
         rec.deinit();
         gpa.destroy(rec);
     }
-    try io.randomSecure(&rec.id);
+    try prepareRecordIdentity(index, label, io, rec);
     try rec.setTitle(label);
     if (tags.len > 0) try rec.setTags(tags);
     if (bw_field == .totp or std.mem.startsWith(u8, fetched.slice(), "otpauth://")) {
-        try rec.otp_uri.set(fetched.slice());
+        try normalizeTotpUri(fetched.slice(), label, &rec.otp_uri);
     } else {
         try rec.secret.set(fetched.slice());
     }
 
-    const blob_id = try sealAndStoreRecord(gpa, io, dir, rec, recipients[0..rec_count], index);
+    const blob_id = try sealAndStoreRecord(gpa, io, dir, rec, recipients, index);
     const hex = std.fmt.bytesToHex(blob_id, .lower);
     try stdout.print("{s}\n", .{hex});
     try stdout.flush();
@@ -825,6 +1143,9 @@ pub fn runGrant(
 
     if (rec_count == 0) return error.NoRecipients;
     const rid = runner_id orelse return error.MissingRunnerId;
+    if (payload.host_count == 0) return error.MissingAllowedHost;
+    if (payload.path_count == 0) return error.MissingAllowedPath;
+
     try io.randomSecure(&hdr.capsule_id);
     try hdr.setRunnerId(rid);
     hdr.epoch = epoch;
@@ -854,7 +1175,7 @@ pub fn runGrant(
             rec.secret.slice();
         try payload.secret.set(sec);
     } else if (in_path) |p| {
-        const raw = try Io.Dir.cwd().readFileAlloc(io, p, gpa, .limited(caisson.vault.MAX_SECRET_LEN + 16));
+        const raw = try readFileBoundedWiping(gpa, io, p, caisson.vault.MAX_SECRET_LEN + 16);
         defer {
             caisson.wipe.slice(raw);
             gpa.free(raw);
@@ -889,6 +1210,7 @@ pub fn runGrant(
         try writeAtomicFile(gpa, io, p, cap_bytes, true);
     } else {
         var stdout_buf: [4096]u8 = undefined;
+        defer caisson.wipe.array(stdout_buf.len, &stdout_buf);
         var stdout_fw: Io.File.Writer = .init(.stdout(), io, &stdout_buf);
         try stdout_fw.interface.writeAll(cap_bytes);
         try stdout_fw.interface.flush();
@@ -946,6 +1268,11 @@ pub fn runRevoke(
         return error.MissingRevocationTarget;
     }
 
+    const lock_path = try std.fmt.allocPrint(gpa, "{s}.lock", .{path});
+    defer gpa.free(lock_path);
+    var rlock = try FileLock.acquire(io, lock_path);
+    defer rlock.release();
+
     const store = try gpa.create(caisson.revocation.RevocationStore);
     store.* = .{};
     defer gpa.destroy(store);
@@ -953,6 +1280,7 @@ pub fn runRevoke(
     if (Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(MAX_REVOCATION_FILE_BYTES))) |existing| {
         defer gpa.free(existing);
         try caisson.revocation.RevocationStore.decode(existing, store);
+        _ = store.pruneExpired(nowUnix(io));
     } else |err| switch (err) {
         error.FileNotFound => {},
         else => return err,
@@ -1018,6 +1346,11 @@ pub fn runGc(
     var sk: caisson.wipe.Secret(caisson.bech32.PQ_IDENTITY_SEED_LEN) = .empty;
     defer sk.deinit();
     try loadIdentity(gpa, io, env_map, id_path, &sk);
+
+    // Hold the vault lock across index load and blob scan/deletion so GC cannot
+    // delete a blob being published by a concurrent `put`, `import`, or `rekey`.
+    var vlock = try acquireVaultLock(gpa, io, dir);
+    defer vlock.release();
 
     const index = try gpa.create(caisson.vault_index.VaultIndex);
     index.* = .{};
@@ -1091,11 +1424,14 @@ pub fn runRekey(
     }
 
     const dir = vault_dir orelse return error.MissingVaultDir;
-    if (rec_count == 0) return error.NoRecipients;
+    try validateVaultRecipients(recipients[0..rec_count]);
 
     var sk: caisson.wipe.Secret(caisson.bech32.PQ_IDENTITY_SEED_LEN) = .empty;
     defer sk.deinit();
     try loadIdentity(gpa, io, env_map, id_path, &sk);
+
+    var vlock = try acquireVaultLock(gpa, io, dir);
+    defer vlock.release();
 
     const old_index = try gpa.create(caisson.vault_index.VaultIndex);
     old_index.* = .{};
@@ -1159,9 +1495,159 @@ pub fn runRekey(
         rekeyed += 1;
     }
 
-    try saveVaultIndex(gpa, io, dir, new_index, recipients[0..rec_count]);
+    try saveVaultIndex(gpa, io, dir, new_index, recipients[0..rec_count], false);
+    try saveVaultRecipients(gpa, io, dir, recipients[0..rec_count]);
+
+    // Remove old blobs sealed to the retired recipient set so the compromised
+    // or retired key cannot decrypt leftover ciphertext files on disk.
+    for (old_index.slice()) |*entry| {
+        if (new_index.containsBlob(&entry.blob_id)) continue;
+        var old_rel_buf: [caisson.vault.BLOB_PATH_LEN]u8 = undefined;
+        const old_rel = try caisson.vault.formatBlobPath(&entry.blob_id, &old_rel_buf);
+        const old_full = try std.fs.path.join(gpa, &.{ dir, old_rel });
+        defer gpa.free(old_full);
+        Io.Dir.cwd().deleteFile(io, old_full) catch |err| switch (err) {
+            error.FileNotFound => {},
+            else => return err,
+        };
+    }
+
     try stdout.print("rekeyed {d} blob(s) to {d} recipient(s)\n", .{ rekeyed, rec_count });
     try stdout.flush();
+}
+
+fn toIoIpAddress(ip: caisson.broker.IpAddr, port: u16) Io.net.IpAddress {
+    return switch (ip) {
+        .v4 => |b| .{ .ip4 = .{ .bytes = b, .port = port } },
+        .v6 => |b| .{ .ip6 = .{ .bytes = b, .port = port } },
+    };
+}
+
+fn parseHttpStatusCode(prefix: []const u8) u16 {
+    // Expect "HTTP/1.x NNN"
+    if (!std.mem.startsWith(u8, prefix, "HTTP/")) return 0;
+    const sp1 = std.mem.indexOfScalar(u8, prefix, ' ') orelse return 0;
+    if (sp1 + 4 > prefix.len) return 0;
+    return std.fmt.parseInt(u16, prefix[sp1 + 1 .. sp1 + 4], 10) catch 0;
+}
+
+fn forwardAuthorizedRequest(
+    gpa: std.mem.Allocator,
+    io: Io,
+    plan: *const caisson.broker.RequestPlan,
+    resolved_ips: []const caisson.broker.IpAddr,
+    wire_req: []const u8,
+    response_out: *Io.Writer,
+) !u16 {
+    const target_ip = if (resolved_ips.len > 0)
+        resolved_ips[0]
+    else
+        try parseIpAddr(plan.dialHostSlice());
+    const addr = toIoIpAddress(target_ip, plan.port);
+
+    const stream = try addr.connect(io, .{ .mode = .stream });
+    defer stream.close(io);
+
+    var status_prefix: [32]u8 = @splat(0);
+    var prefix_len: usize = 0;
+    var total_resp: usize = 0;
+
+    if (plan.is_https) {
+        var ca_bundle: std.crypto.Certificate.Bundle = .empty;
+        defer ca_bundle.deinit(gpa);
+        const now_ts = Io.Clock.real.now(io);
+        try ca_bundle.rescan(gpa, io, now_ts);
+
+        const net_read_buf = try gpa.alloc(u8, std.crypto.tls.Client.min_buffer_len);
+        defer gpa.free(net_read_buf);
+        const net_write_buf = try gpa.alloc(u8, 4096);
+        defer {
+            caisson.wipe.slice(net_write_buf);
+            gpa.free(net_write_buf);
+        }
+        const tls_read_buf = try gpa.alloc(u8, std.crypto.tls.Client.min_buffer_len);
+        defer gpa.free(tls_read_buf);
+        const tls_write_buf = try gpa.alloc(u8, 4096);
+        defer {
+            caisson.wipe.slice(tls_write_buf);
+            gpa.free(tls_write_buf);
+        }
+
+        var stream_reader = stream.reader(io, net_read_buf);
+        var stream_writer = stream.writer(io, net_write_buf);
+
+        var entropy: [std.crypto.tls.Client.Options.entropy_len]u8 = undefined;
+        defer caisson.wipe.array(entropy.len, &entropy);
+        try io.randomSecure(&entropy);
+
+        var rw_lock: Io.RwLock = .init;
+        const host_slice = if (plan.sniHostSlice().len > 0) plan.sniHostSlice() else plan.dialHostSlice();
+        var tls_client = try std.crypto.tls.Client.init(
+            &stream_reader.interface,
+            &stream_writer.interface,
+            .{
+                .host = .{ .explicit = host_slice },
+                .ca = .{ .bundle = .{
+                    .gpa = gpa,
+                    .io = io,
+                    .lock = &rw_lock,
+                    .bundle = &ca_bundle,
+                } },
+                .read_buffer = tls_read_buf,
+                .write_buffer = tls_write_buf,
+                .entropy = &entropy,
+                .realtime_now = now_ts,
+                .allow_truncation_attacks = true,
+            },
+        );
+
+        try tls_client.writer.writeAll(wire_req);
+        try tls_client.writer.flush();
+        try stream_writer.interface.flush();
+
+        var chunk: [4096]u8 = undefined;
+        while (true) {
+            const n = try tls_client.reader.readSliceShort(&chunk);
+            if (n == 0) break;
+            if (prefix_len < status_prefix.len) {
+                const take = @min(n, status_prefix.len - prefix_len);
+                @memcpy(status_prefix[prefix_len..][0..take], chunk[0..take]);
+                prefix_len += take;
+            }
+            total_resp += n;
+            if (total_resp > MAX_PROXY_RESPONSE_BYTES) return error.ResponseTooLarge;
+            try response_out.writeAll(chunk[0..n]);
+        }
+        try response_out.flush();
+        tls_client.end() catch {};
+        stream_writer.interface.flush() catch {};
+    } else {
+        var net_read_buf: [4096]u8 = undefined;
+        var net_write_buf: [4096]u8 = undefined;
+        defer caisson.wipe.array(net_write_buf.len, &net_write_buf);
+        var stream_reader = stream.reader(io, &net_read_buf);
+        var stream_writer = stream.writer(io, &net_write_buf);
+
+        try stream_writer.interface.writeAll(wire_req);
+        try stream_writer.interface.flush();
+
+        var chunk: [4096]u8 = undefined;
+        while (true) {
+            const n = try stream_reader.interface.readSliceShort(&chunk);
+            if (n == 0) break;
+            if (prefix_len < status_prefix.len) {
+                const take = @min(n, status_prefix.len - prefix_len);
+                @memcpy(status_prefix[prefix_len..][0..take], chunk[0..take]);
+                prefix_len += take;
+            }
+            total_resp += n;
+            if (total_resp > MAX_PROXY_RESPONSE_BYTES) return error.ResponseTooLarge;
+            try response_out.writeAll(chunk[0..n]);
+        }
+        try response_out.flush();
+    }
+
+    return parseHttpStatusCode(status_prefix[0..prefix_len]);
 }
 
 pub fn runProxy(
@@ -1178,10 +1664,15 @@ pub fn runProxy(
     var target_url: ?[]const u8 = null;
     var method: []const u8 = "GET";
     var policy: caisson.broker.BrokerPolicy = .{};
+    var dry_run = false;
     var ips: [MAX_PROXY_IPS]caisson.broker.IpAddr = undefined;
     var ip_count: usize = 0;
     var headers: [caisson.broker.MAX_CLIENT_HEADERS]caisson.broker.Header = undefined;
     var hdr_count: usize = 0;
+
+    var pop_sig_hex: ?[]const u8 = null;
+    var pop_nonce_hex: ?[]const u8 = null;
+    var pop_ts: ?u64 = null;
 
     var i: usize = 2;
     while (i < args.len) {
@@ -1221,6 +1712,18 @@ pub fn runProxy(
             headers[hdr_count] = try parseHeaderFlag(args[i + 1]);
             hdr_count += 1;
             i += 2;
+        } else if (std.mem.eql(u8, args[i], "--pop-sig")) {
+            if (i + 1 >= args.len) return error.MissingFlagValue;
+            pop_sig_hex = args[i + 1];
+            i += 2;
+        } else if (std.mem.eql(u8, args[i], "--pop-nonce")) {
+            if (i + 1 >= args.len) return error.MissingFlagValue;
+            pop_nonce_hex = args[i + 1];
+            i += 2;
+        } else if (std.mem.eql(u8, args[i], "--pop-ts")) {
+            if (i + 1 >= args.len) return error.MissingFlagValue;
+            pop_ts = try std.fmt.parseInt(u64, args[i + 1], 10);
+            i += 2;
         } else if (std.mem.eql(u8, args[i], "--allow-loopback")) {
             policy.ssrf.allow_loopback = true;
             i += 1;
@@ -1230,13 +1733,41 @@ pub fn runProxy(
         } else if (std.mem.eql(u8, args[i], "--allow-non-default-ports")) {
             policy.allow_non_default_ports = true;
             i += 1;
+        } else if (std.mem.eql(u8, args[i], "--allow-http")) {
+            policy.require_https = false;
+            i += 1;
         } else if (std.mem.eql(u8, args[i], "--dry-run")) {
+            dry_run = true;
             i += 1;
         } else return error.UnknownFlag;
     }
 
     const cap_file = capsule_path orelse return error.MissingCapsulePath;
     const url = target_url orelse return error.MissingTargetUrl;
+
+    var pop_proof: ?caisson.broker.PopProof = null;
+    if (pop_sig_hex != null or pop_nonce_hex != null or pop_ts != null) {
+        const sig_hex = pop_sig_hex orelse return error.IncompletePopProof;
+        const nonce_hex = pop_nonce_hex orelse return error.IncompletePopProof;
+        const ts_val = pop_ts orelse return error.IncompletePopProof;
+        pop_proof = .{
+            .timestamp_unix = ts_val,
+            .nonce = try parseHexFixed(caisson.capsule.POP_NONCE_LEN, nonce_hex),
+            .signature = try parseHexFixed(caisson.capsule.POP_SIG_LEN, sig_hex),
+        };
+    }
+
+    var has_connection_hdr = false;
+    for (headers[0..hdr_count]) |h| {
+        if (std.ascii.eqlIgnoreCase(h.name, "Connection")) {
+            has_connection_hdr = true;
+            break;
+        }
+    }
+    if (!has_connection_hdr and hdr_count < headers.len) {
+        headers[hdr_count] = .{ .name = "Connection", .value = "close" };
+        hdr_count += 1;
+    }
 
     var sk: caisson.wipe.Secret(caisson.bech32.PQ_IDENTITY_SEED_LEN) = .empty;
     defer sk.deinit();
@@ -1245,6 +1776,7 @@ pub fn runProxy(
     const cap_bytes = try Io.Dir.cwd().readFileAlloc(io, cap_file, gpa, .limited(MAX_BLOB_FILE_BYTES));
     defer gpa.free(cap_bytes);
 
+    const now = nowUnix(io);
     const rev_store = try gpa.create(caisson.revocation.RevocationStore);
     rev_store.* = .{};
     defer gpa.destroy(rev_store);
@@ -1252,6 +1784,7 @@ pub fn runProxy(
         const rev_bytes = try Io.Dir.cwd().readFileAlloc(io, rp, gpa, .limited(MAX_REVOCATION_FILE_BYTES));
         defer gpa.free(rev_bytes);
         try caisson.revocation.RevocationStore.decode(rev_bytes, rev_store);
+        _ = rev_store.pruneExpired(now);
     }
 
     const access_cache = try gpa.create(caisson.oauth.AccessTokenCache);
@@ -1278,7 +1811,7 @@ pub fn runProxy(
 
     var audit_ev: caisson.audit_log.AuditEvent = .{};
     var plan: caisson.broker.RequestPlan = .{};
-    const broker_err: ?anyerror = if (caisson.broker.prepareAuthorizedRequest(
+    var final_err: ?anyerror = if (caisson.broker.prepareAuthorizedRequest(
         cap_bytes,
         rev_store,
         access_cache,
@@ -1286,37 +1819,61 @@ pub fn runProxy(
         pop_replay,
         &sk,
         policy,
-        nowUnix(io),
+        now,
         method,
         url,
         ips[0..ip_count],
         headers[0..hdr_count],
-        null,
+        pop_proof,
         out_wire,
         &audit_ev,
         &plan,
     )) |_| null else |err| err;
 
+    if (final_err == null and plan.action == .needs_oauth_refresh) {
+        // Fail closed: single-shot CLI proxy does not execute OAuth refresh flows.
+        audit_ev.decision = .deny_invalid;
+        final_err = error.OAuthRefreshUnsupported;
+    }
+
+    if (final_err == null and !dry_run) {
+        const status_code = forwardAuthorizedRequest(
+            gpa,
+            io,
+            &plan,
+            ips[0..ip_count],
+            out_wire[0..plan.wire_len],
+            stdout,
+        ) catch |err| {
+            audit_ev.decision = .deny_invalid;
+            var err_line_buf: [caisson.audit_log.MAX_NDJSON_LINE_LEN]u8 = undefined;
+            if (audit_ev.formatNdjsonLine(&err_line_buf)) |err_ndjson| {
+                if (audit_path) |ap| {
+                    appendAuditLine(io, ap, err_ndjson) catch {};
+                }
+            } else |_| {}
+            return err;
+        };
+        audit_ev.status_code = status_code;
+        var line_buf: [caisson.audit_log.MAX_NDJSON_LINE_LEN]u8 = undefined;
+        const ndjson = try audit_ev.formatNdjsonLine(&line_buf);
+        if (audit_path) |ap| {
+            try appendAuditLine(io, ap, ndjson);
+        }
+        return;
+    }
+
     var line_buf: [caisson.audit_log.MAX_NDJSON_LINE_LEN]u8 = undefined;
     const ndjson = try audit_ev.formatNdjsonLine(&line_buf);
     if (audit_path) |ap| {
-        const existing = Io.Dir.cwd().readFileAlloc(io, ap, gpa, .limited(4 * 1024 * 1024)) catch |err| switch (err) {
-            error.FileNotFound => try gpa.alloc(u8, 0),
-            else => return err,
-        };
-        defer gpa.free(existing);
-        const combined = try gpa.alloc(u8, existing.len + ndjson.len);
-        defer gpa.free(combined);
-        @memcpy(combined[0..existing.len], existing);
-        @memcpy(combined[existing.len..], ndjson);
-        try writeAtomicFile(gpa, io, ap, combined, false);
+        try appendAuditLine(io, ap, ndjson);
     }
 
-    // Secret-blind output: never print out_wire credential bytes.
+    // Secret-blind dry-run / denial output: never print out_wire credential bytes.
     try stdout.writeAll(ndjson);
     try stdout.flush();
 
-    if (broker_err) |err| return err;
+    if (final_err) |err| return err;
 }
 
 test "stage2 CLI parsers validate kinds, inject modes, method masks, hex, IPs, and headers" {
@@ -1346,4 +1903,248 @@ test "stage2 CLI parsers validate kinds, inject modes, method masks, hex, IPs, a
     try std.testing.expectEqualStrings("Accept", hdr.name);
     try std.testing.expectEqualStrings("application/json", hdr.value);
     try std.testing.expectError(error.InvalidHeader, parseHeaderFlag("MalformedHeader"));
+}
+
+test "validateVaultRecipients requires at least one X-Wing recipient" {
+    const tag_only = [_]caisson.bundle.Recipient{
+        .{ .mlkem768_p256_tag = @splat(0x11) },
+    };
+    try std.testing.expectError(error.NoSupportedRecipient, validateVaultRecipients(&tag_only));
+    try std.testing.expectError(error.NoRecipients, validateVaultRecipients(&.{}));
+
+    const mixed = [_]caisson.bundle.Recipient{
+        .{ .mlkem768_p256_tag = @splat(0x11) },
+        .{ .mlkem768_x25519 = @splat(0x22) },
+    };
+    try validateVaultRecipients(&mixed);
+}
+
+test "normalizeTotpUri wraps bare Base32 secrets and preserves otpauth URIs" {
+    var out: caisson.vault.RedactedBuffer(caisson.vault.MAX_OTP_URI_LEN) = .{};
+    defer out.deinit();
+
+    try normalizeTotpUri("JBSW Y3DP EHPK 3PXP", "GitHub", &out);
+    try std.testing.expect(std.mem.startsWith(u8, out.slice(), "otpauth://totp/GitHub?secret=JBSWY3DPEHPK3PXP"));
+
+    const full_uri = "otpauth://totp/Example:alice?secret=JBSWY3DPEHPK3PXP&digits=6&period=30";
+    try normalizeTotpUri(full_uri, "Ignored", &out);
+    try std.testing.expectEqualStrings(full_uri, out.slice());
+}
+
+test "vault init refuses overwrite, put updates existing name, rekey removes old blobs" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const tmp_len = try tmp.dir.realPath(io, &dir_buf);
+    const tmp_path = dir_buf[0..tmp_len];
+    const vault_dir = try std.fs.path.join(gpa, &.{ tmp_path, "vault" });
+    defer gpa.free(vault_dir);
+
+    // Generate two X-Wing identities (A and B).
+    var sk_a: caisson.wipe.Secret(caisson.bech32.PQ_IDENTITY_SEED_LEN) = .empty;
+    defer sk_a.deinit();
+    @memset(sk_a.asMutSlice(), 0x11);
+    var pk_a: [caisson.hpke.XWing.PUBLIC_KEY_LEN]u8 = undefined;
+    try caisson.hpke.XWing.derivePublicKey(&sk_a, &pk_a);
+
+    var sk_b: caisson.wipe.Secret(caisson.bech32.PQ_IDENTITY_SEED_LEN) = .empty;
+    defer sk_b.deinit();
+    @memset(sk_b.asMutSlice(), 0x22);
+    var pk_b: [caisson.hpke.XWing.PUBLIC_KEY_LEN]u8 = undefined;
+    try caisson.hpke.XWing.derivePublicKey(&sk_b, &pk_b);
+
+    var id_a_buf: [256]u8 = undefined;
+    const id_a_str = try caisson.bech32.encodePqIdentity(&sk_a, &id_a_buf);
+    const id_a_path = try std.fs.path.join(gpa, &.{ tmp_path, "id_a.txt" });
+    defer gpa.free(id_a_path);
+    try writeAtomicFile(gpa, io, id_a_path, id_a_str, true);
+
+    var id_b_buf: [256]u8 = undefined;
+    const id_b_str = try caisson.bech32.encodePqIdentity(&sk_b, &id_b_buf);
+    const id_b_path = try std.fs.path.join(gpa, &.{ tmp_path, "id_b.txt" });
+    defer gpa.free(id_b_path);
+    try writeAtomicFile(gpa, io, id_b_path, id_b_str, true);
+
+    var rec_a_buf: [2048]u8 = undefined;
+    const rec_a_str = try caisson.bech32.encodePqRecipient(&pk_a, &rec_a_buf);
+    var rec_b_buf: [2048]u8 = undefined;
+    const rec_b_str = try caisson.bech32.encodePqRecipient(&pk_b, &rec_b_buf);
+
+    const sec1_path = try std.fs.path.join(gpa, &.{ tmp_path, "sec1.txt" });
+    defer gpa.free(sec1_path);
+    try writeAtomicFile(gpa, io, sec1_path, "first-value\n", true);
+
+    const sec2_path = try std.fs.path.join(gpa, &.{ tmp_path, "sec2.txt" });
+    defer gpa.free(sec2_path);
+    try writeAtomicFile(gpa, io, sec2_path, "rotated-value\n", true);
+
+    var env_map: std.process.Environ.Map = .init(gpa);
+    defer env_map.deinit();
+
+    var out_buf: [4096]u8 = undefined;
+    var out_writer = Io.Writer.fixed(&out_buf);
+
+    // 1. vault init succeeds once and refuses overwrite on second call.
+    try runVault(gpa, io, &env_map, &.{ "caisson", "vault", "init", "--dir", vault_dir, "-r", rec_a_str }, &out_writer);
+    try std.testing.expectError(
+        error.PathAlreadyExists,
+        runVault(gpa, io, &env_map, &.{ "caisson", "vault", "init", "--dir", vault_dir, "-r", rec_a_str }, &out_writer),
+    );
+
+    // 2. vault put rejects mismatched recipient B.
+    try std.testing.expectError(
+        error.RecipientSetMismatch,
+        runVault(gpa, io, &env_map, &.{ "caisson", "vault", "put", "--dir", vault_dir, "-k", id_a_path, "-r", rec_b_str, "--name", "api", "-i", sec1_path }, &out_writer),
+    );
+
+    // 3. vault put uses canonical recipients when -r is omitted, and updates same --name in place.
+    out_writer = Io.Writer.fixed(&out_buf);
+    try runVault(gpa, io, &env_map, &.{ "caisson", "vault", "put", "--dir", vault_dir, "-k", id_a_path, "--name", "api", "-i", sec1_path }, &out_writer);
+
+    out_writer = Io.Writer.fixed(&out_buf);
+    try runVault(gpa, io, &env_map, &.{ "caisson", "vault", "put", "--dir", vault_dir, "-k", id_a_path, "--name", "api", "-i", sec2_path }, &out_writer);
+    const second_blob_hex = std.mem.trimEnd(u8, out_writer.buffered(), "\r\n");
+
+    out_writer = Io.Writer.fixed(&out_buf);
+    try runVault(gpa, io, &env_map, &.{ "caisson", "vault", "get", "--dir", vault_dir, "-k", id_a_path, "--name", "api" }, &out_writer);
+    try std.testing.expectEqualStrings("rotated-value\n", out_writer.buffered());
+
+    // 4. rekey to B deletes old blob and makes record readable by B (not A).
+    out_writer = Io.Writer.fixed(&out_buf);
+    try runRekey(gpa, io, &env_map, &.{ "caisson", "rekey", "--dir", vault_dir, "-k", id_a_path, "-r", rec_b_str }, &out_writer);
+
+    const old_blob_rel = try std.fmt.allocPrint(gpa, "blobs/{s}.age", .{second_blob_hex});
+    defer gpa.free(old_blob_rel);
+    const old_blob_full = try std.fs.path.join(gpa, &.{ vault_dir, old_blob_rel });
+    defer gpa.free(old_blob_full);
+    try std.testing.expectError(error.FileNotFound, Io.Dir.cwd().openFile(io, old_blob_full, .{}));
+
+    out_writer = Io.Writer.fixed(&out_buf);
+    try runVault(gpa, io, &env_map, &.{ "caisson", "vault", "get", "--dir", vault_dir, "-k", id_b_path, "--name", "api" }, &out_writer);
+    try std.testing.expectEqualStrings("rotated-value\n", out_writer.buffered());
+}
+
+test "proxy forwards authorized HTTP request over loopback and honors --dry-run" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const tmp_len = try tmp.dir.realPath(io, &dir_buf);
+    const tmp_path = dir_buf[0..tmp_len];
+
+    var sk: caisson.wipe.Secret(caisson.bech32.PQ_IDENTITY_SEED_LEN) = .empty;
+    defer sk.deinit();
+    @memset(sk.asMutSlice(), 0x33);
+    var pk: [caisson.hpke.XWing.PUBLIC_KEY_LEN]u8 = undefined;
+    try caisson.hpke.XWing.derivePublicKey(&sk, &pk);
+
+    var id_buf: [256]u8 = undefined;
+    const id_str = try caisson.bech32.encodePqIdentity(&sk, &id_buf);
+    const id_path = try std.fs.path.join(gpa, &.{ tmp_path, "broker_id.txt" });
+    defer gpa.free(id_path);
+    try writeAtomicFile(gpa, io, id_path, id_str, true);
+
+    var rec_buf: [2048]u8 = undefined;
+    const rec_str = try caisson.bech32.encodePqRecipient(&pk, &rec_buf);
+
+    const sec_path = try std.fs.path.join(gpa, &.{ tmp_path, "token.txt" });
+    defer gpa.free(sec_path);
+    try writeAtomicFile(gpa, io, sec_path, "tok_live_42\n", true);
+
+    const cap_path = try std.fs.path.join(gpa, &.{ tmp_path, "cap.csn1" });
+    defer gpa.free(cap_path);
+    const audit_path = try std.fs.path.join(gpa, &.{ tmp_path, "audit.ndjson" });
+    defer gpa.free(audit_path);
+
+    var env_map: std.process.Environ.Map = .init(gpa);
+    defer env_map.deinit();
+
+    var err_buf: [1024]u8 = undefined;
+    var err_writer = Io.Writer.fixed(&err_buf);
+
+    // Grant requires --path.
+    try std.testing.expectError(
+        error.MissingAllowedPath,
+        runGrant(gpa, io, &env_map, &.{ "caisson", "grant", "-r", rec_str, "--runner", "r1", "--host", "127.0.0.1", "-i", sec_path, "-o", cap_path }, &err_writer),
+    );
+
+    try runGrant(gpa, io, &env_map, &.{ "caisson", "grant", "-r", rec_str, "--runner", "r1", "--host", "127.0.0.1", "--path", "/v1/", "-i", sec_path, "-o", cap_path }, &err_writer);
+
+    // Bind a loopback TCP server on an ephemeral port.
+    const listen_addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var server = try listen_addr.listen(io, .{});
+    defer server.deinit(io);
+    const port = server.socket.address.getPort();
+
+    const url = try std.fmt.allocPrint(gpa, "http://127.0.0.1:{d}/v1/ping", .{port});
+    defer gpa.free(url);
+
+    // 1. --dry-run emits NDJSON audit line without connecting.
+    var out_buf: [4096]u8 = undefined;
+    var out_writer = Io.Writer.fixed(&out_buf);
+    try runProxy(gpa, io, &env_map, &.{
+        "caisson",                   "proxy",
+        "--capsule",                 cap_path,
+        "-k",                        id_path,
+        "--url",                     url,
+        "--allow-loopback",          "--allow-http",
+        "--allow-non-default-ports", "--dry-run",
+        "--audit-log",               audit_path,
+    }, &out_writer);
+    try std.testing.expect(std.mem.indexOf(u8, out_writer.buffered(), "\"decision\":\"allow\"") != null);
+
+    // 2. Live proxy connects, injects Authorization: Bearer tok_live_42, and returns upstream response.
+    const ServerCtx = struct {
+        srv: *Io.net.Server,
+        io: Io,
+        saw_bearer: bool = false,
+
+        fn run(ctx: *@This()) void {
+            const conn = ctx.srv.accept(ctx.io) catch return;
+            defer conn.close(ctx.io);
+            var rbuf: [2048]u8 = undefined;
+            var wbuf: [512]u8 = undefined;
+            var r = conn.reader(ctx.io, &rbuf);
+            var w = conn.writer(ctx.io, &wbuf);
+            while (true) {
+                const line = r.interface.takeDelimiterInclusive('\n') catch break;
+                if (std.mem.eql(u8, line, "Authorization: Bearer tok_live_42\r\n")) {
+                    ctx.saw_bearer = true;
+                }
+                if (std.mem.eql(u8, line, "\r\n") or std.mem.eql(u8, line, "\n")) break;
+            }
+            w.interface.writeAll("HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\npong") catch {};
+            w.interface.flush() catch {};
+        }
+    };
+    var sctx: ServerCtx = .{ .srv = &server, .io = io };
+    var srv_thread = try std.Thread.spawn(.{}, ServerCtx.run, .{&sctx});
+
+    out_writer = Io.Writer.fixed(&out_buf);
+    try runProxy(gpa, io, &env_map, &.{
+        "caisson",                   "proxy",
+        "--capsule",                 cap_path,
+        "-k",                        id_path,
+        "--url",                     url,
+        "--allow-loopback",          "--allow-http",
+        "--allow-non-default-ports", "--audit-log",
+        audit_path,
+    }, &out_writer);
+    srv_thread.join();
+
+    try std.testing.expect(sctx.saw_bearer);
+    try std.testing.expect(std.mem.indexOf(u8, out_writer.buffered(), "HTTP/1.1 200 OK") != null);
+    try std.testing.expect(std.mem.endsWith(u8, out_writer.buffered(), "pong"));
+
+    // Both dry-run and live proxy appended to audit_path.
+    const audit_bytes = try Io.Dir.cwd().readFileAlloc(io, audit_path, gpa, .limited(64 * 1024));
+    defer gpa.free(audit_bytes);
+    try std.testing.expect(std.mem.indexOf(u8, audit_bytes, "\"status\":200") != null);
 }

@@ -572,10 +572,12 @@ pub fn main(init: std.process.Init) !void {
     const io = init.io;
 
     var stdout_buf: [1024]u8 = undefined;
+    defer caisson.wipe.array(stdout_buf.len, &stdout_buf);
     var stdout_fw: Io.File.Writer = .init(.stdout(), io, &stdout_buf);
     const stdout = &stdout_fw.interface;
 
     var stderr_buf: [1024]u8 = undefined;
+    defer caisson.wipe.array(stderr_buf.len, &stderr_buf);
     var stderr_fw: Io.File.Writer = .init(.stderr(), io, &stderr_buf);
     const stderr = &stderr_fw.interface;
 

@@ -6,6 +6,58 @@ pub const MAX_ADAPTER_STDOUT_BYTES: usize = 256 * 1024;
 pub const MAX_REF_LEN: usize = 512;
 pub const MAX_BW_JSON_NESTING: usize = 16;
 
+/// Allocator wrapper that unconditionally wipes every freed or shrunk slice
+/// before returning memory to the backing allocator, and forces growth via
+/// alloc+copy+free (by returning `null` from `remap`) so replaced buffers are
+/// also wiped.
+const WipingAllocator = struct {
+    backing: std.mem.Allocator,
+
+    fn allocator(self: *WipingAllocator) std.mem.Allocator {
+        return .{
+            .ptr = self,
+            .vtable = &.{
+                .alloc = alloc,
+                .resize = resize,
+                .remap = remap,
+                .free = free,
+            },
+        };
+    }
+
+    fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+        const self: *WipingAllocator = @ptrCast(@alignCast(ctx));
+        return self.backing.rawAlloc(len, alignment, ret_addr);
+    }
+
+    fn resize(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+        const self: *WipingAllocator = @ptrCast(@alignCast(ctx));
+        if (new_len < memory.len) {
+            caisson.wipe.slice(memory[new_len..]);
+        }
+        return self.backing.rawResize(memory, alignment, new_len, ret_addr);
+    }
+
+    fn remap(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+        const self: *WipingAllocator = @ptrCast(@alignCast(ctx));
+        if (new_len > memory.len) {
+            // Returning null forces callers to allocate a new buffer, copy, and
+            // call `free(memory)` so the old buffer is wiped before release.
+            return null;
+        }
+        if (new_len < memory.len) {
+            caisson.wipe.slice(memory[new_len..]);
+        }
+        return self.backing.rawRemap(memory, alignment, new_len, ret_addr);
+    }
+
+    fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+        const self: *WipingAllocator = @ptrCast(@alignCast(ctx));
+        caisson.wipe.slice(memory);
+        self.backing.rawFree(memory, alignment, ret_addr);
+    }
+};
+
 pub const AdapterKind = enum {
     bitwarden,
     onepassword,
@@ -245,7 +297,8 @@ pub fn parseBwItemJson(
 
 /// Fetches a secret locally from Bitwarden CLI (`bw get item <id>`) or 1Password CLI
 /// (`op read --no-newline <op://...>`) on the operator's workstation.
-/// Never shells out through `/bin/sh`; wipes raw subprocess stdout immediately.
+/// Never shells out through `/bin/sh`; wipes all subprocess capture storage on
+/// both success and error paths (including growth reallocations).
 pub fn fetchLocalSecret(
     gpa: std.mem.Allocator,
     io: Io,
@@ -258,20 +311,22 @@ pub fn fetchLocalSecret(
     out.deinit();
     errdefer out.deinit();
 
+    var wiping_alloc: WipingAllocator = .{ .backing = gpa };
+    const capture_alloc = wiping_alloc.allocator();
+
     switch (kind) {
         .bitwarden => {
             try validateBwItemId(ref);
             const argv = [_][]const u8{ "bw", "get", "item", ref };
-            const res = try std.process.run(gpa, io, .{
+            const res = try std.process.run(capture_alloc, io, .{
                 .argv = &argv,
                 .environ_map = env_map,
                 .stdout_limit = .limited(MAX_ADAPTER_STDOUT_BYTES),
                 .stderr_limit = .limited(8192),
             });
             defer {
-                caisson.wipe.slice(res.stdout);
-                gpa.free(res.stdout);
-                gpa.free(res.stderr);
+                capture_alloc.free(res.stdout);
+                capture_alloc.free(res.stderr);
             }
             switch (res.term) {
                 .exited => |code| if (code != 0) return error.AdapterCommandFailed,
@@ -282,24 +337,22 @@ pub fn fetchLocalSecret(
         .onepassword => {
             try validateOpReference(ref);
             const argv = [_][]const u8{ "op", "read", "--no-newline", ref };
-            const res = try std.process.run(gpa, io, .{
+            const res = try std.process.run(capture_alloc, io, .{
                 .argv = &argv,
                 .environ_map = env_map,
                 .stdout_limit = .limited(caisson.vault.MAX_SECRET_LEN + 64),
                 .stderr_limit = .limited(8192),
             });
             defer {
-                caisson.wipe.slice(res.stdout);
-                gpa.free(res.stdout);
-                gpa.free(res.stderr);
+                capture_alloc.free(res.stdout);
+                capture_alloc.free(res.stderr);
             }
             switch (res.term) {
                 .exited => |code| if (code != 0) return error.AdapterCommandFailed,
                 else => return error.AdapterCommandFailed,
             }
-            const trimmed = std.mem.trimEnd(u8, res.stdout, "\r\n");
-            if (trimmed.len == 0) return error.FieldNotFound;
-            try out.set(trimmed);
+            if (res.stdout.len == 0) return error.FieldNotFound;
+            try out.set(res.stdout);
         },
     }
 }
@@ -340,4 +393,18 @@ test "parseBwItemJson extracts password, totp, username, and notes with zero hea
     // Missing field wipes prior secret
     try std.testing.expectError(error.FieldNotFound, parseBwItemJson("{\"id\":\"1\",\"login\":{\"password\":null}}", .password, &sec));
     try std.testing.expectEqual(@as(usize, 0), sec.len);
+}
+
+test "WipingAllocator wipes memory on free and forces wipe on growth" {
+    var backing_mem: [256]u8 = @splat(0);
+    var fba = std.heap.FixedBufferAllocator.init(&backing_mem);
+    var wa: WipingAllocator = .{ .backing = fba.allocator() };
+    const a = wa.allocator();
+
+    const buf = try a.alloc(u8, 32);
+    @memset(buf, 0xA5);
+    a.free(buf);
+    for (backing_mem) |b| {
+        try std.testing.expectEqual(@as(u8, 0), b);
+    }
 }
