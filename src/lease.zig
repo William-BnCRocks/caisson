@@ -142,6 +142,9 @@ pub fn normalizeOrigin(raw: []const u8, out: *[MAX_ORIGIN_LEN]u8) Error!usize {
     if (port_part) |p| {
         if (p.len == 0 or p.len > 5) return error.InvalidOrigin;
         if (p.len > 1 and p[0] == '0') return error.InvalidOrigin;
+        for (p) |c| {
+            if (c < '0' or c > '9') return error.InvalidOrigin;
+        }
         const port_val = std.fmt.parseInt(u16, p, 10) catch return error.InvalidOrigin;
         if (port_val == 0) return error.InvalidOrigin;
     }
@@ -197,6 +200,10 @@ pub const ManifestEntry = struct {
     }
 
     pub fn validate(self: *const ManifestEntry) Error!void {
+        if (self.item_name_len > MAX_ITEM_NAME_LEN) return error.InvalidIdentifier;
+        if (self.env_name_len > MAX_ENV_NAME_LEN) return error.InvalidEnvName;
+        if (self.origin_len > MAX_ORIGIN_LEN) return error.InvalidOrigin;
+        if (self.handle_name_len > MAX_HANDLE_NAME_LEN) return error.InvalidIdentifier;
         if (!isValidIdent(self.itemNameSlice(), MAX_ITEM_NAME_LEN)) return error.InvalidIdentifier;
         if (self.ttl_secs == 0 or self.ttl_secs > MAX_LEASE_TTL_SECS) return error.InvalidTtl;
 
@@ -245,6 +252,7 @@ pub const Manifest = struct {
     /// Fails closed if any entry is `external_local_only` so callers cannot
     /// accidentally serialize or sync non-shareable runner login state to a vault.
     pub fn assertVaultSyncAllowed(self: *const Manifest) Error!void {
+        if (self.entry_count > MAX_MANIFEST_ENTRIES) return error.TooManyEntries;
         for (self.entrySlice()) |*e| {
             try e.assertVaultSyncAllowed();
         }
@@ -370,14 +378,34 @@ pub const Manifest = struct {
     /// Encodes a validated manifest into canonical declarative text.
     pub fn encode(self: *const Manifest, out: []u8) Error![]u8 {
         if (slicesOverlap(std.mem.asBytes(self), out)) return error.OverlappingBuffers;
+        if (self.runner_id_len > MAX_RUNNER_ID_LEN) return error.InvalidIdentifier;
         if (!isValidIdent(self.runnerIdSlice(), MAX_RUNNER_ID_LEN)) return error.InvalidIdentifier;
         if (self.entry_count > MAX_MANIFEST_ENTRIES) return error.TooManyEntries;
+
+        const entries = self.entrySlice();
+        for (entries, 0..) |*e, i| {
+            try e.validate();
+            for (entries[0..i]) |*existing| {
+                if (std.mem.eql(u8, existing.itemNameSlice(), e.itemNameSlice())) {
+                    return error.DuplicateEntry;
+                }
+                if (e.env_name_len > 0 and existing.env_name_len > 0 and
+                    std.mem.eql(u8, existing.envNameSlice(), e.envNameSlice()))
+                {
+                    return error.DuplicateEntry;
+                }
+                if (e.handle_name_len > 0 and existing.handle_name_len > 0 and
+                    std.mem.eql(u8, existing.handleNameSlice(), e.handleNameSlice()))
+                {
+                    return error.DuplicateEntry;
+                }
+            }
+        }
 
         var fbs = std.Io.Writer.fixed(out);
         fbs.print("runner = {s}\n", .{self.runnerIdSlice()}) catch return error.OutputTooSmall;
 
-        for (self.entrySlice()) |*e| {
-            try e.validate();
+        for (entries) |*e| {
             fbs.print("lease {s} {s}", .{ e.kind.name(), e.itemNameSlice() }) catch return error.OutputTooSmall;
             if (e.env_name_len > 0) {
                 fbs.print(" env={s}", .{e.envNameSlice()}) catch return error.OutputTooSmall;
@@ -571,7 +599,7 @@ pub const LeaseTable = struct {
             h.update(&.{@intFromBool(s.active)});
             if (!s.active) continue;
             h.update(&s.info.lease_id);
-            h.update(&.{@intFromEnum(s.info.kind)});
+            h.update(&.{@backingInt(s.info.kind)});
             h.update(&.{s.info.runner_id_len});
             h.update(s.info.runnerIdSlice());
             h.update(&.{s.info.item_name_len});
@@ -754,11 +782,28 @@ pub const LeaseTable = struct {
 
     /// Permanently revokes `runner_id` in this table and immediately wipes all active
     /// leases belonging to that runner (including `external_local_only` bindings).
+    /// Active leases for `runner_id` are always wiped even if the tombstone store is full.
     /// Returns the number of active leases wiped.
     pub fn revokeRunner(self: *LeaseTable, runner_id: []const u8) Error!usize {
         if (!isValidIdent(runner_id, MAX_RUNNER_ID_LEN)) return error.InvalidIdentifier;
 
-        if (!self.isRunnerRevoked(runner_id)) {
+        // Copy runner_id to a stable local buffer so clearing a slot cannot invalidate
+        // a caller slice borrowing from that slot.
+        var target_buf: [MAX_RUNNER_ID_LEN]u8 = @splat(0);
+        defer wipe.array(MAX_RUNNER_ID_LEN, &target_buf);
+        @memcpy(target_buf[0..runner_id.len], runner_id);
+        const target = target_buf[0..runner_id.len];
+
+        var wiped: usize = 0;
+        for (&self.slots) |*s| {
+            if (s.active and std.mem.eql(u8, s.info.runnerIdSlice(), target)) {
+                s.clear();
+                self.active_count -= 1;
+                wiped += 1;
+            }
+        }
+
+        if (!self.isRunnerRevoked(target)) {
             var free_slot: ?usize = null;
             for (&self.revoked_runners, 0..) |*r, i| {
                 if (!r.active) {
@@ -769,21 +814,13 @@ pub const LeaseTable = struct {
             const ridx = free_slot orelse return error.RevocationStoreFull;
             var slot: RevokedRunnerSlot = .{
                 .active = true,
-                .runner_id_len = @intCast(runner_id.len),
+                .runner_id_len = @intCast(target.len),
             };
-            @memcpy(slot.runner_id[0..runner_id.len], runner_id);
+            @memcpy(slot.runner_id[0..target.len], target);
             self.revoked_runners[ridx] = slot;
             self.revoked_runner_count += 1;
         }
 
-        var wiped: usize = 0;
-        for (&self.slots) |*s| {
-            if (s.active and std.mem.eql(u8, s.info.runnerIdSlice(), runner_id)) {
-                s.clear();
-                self.active_count -= 1;
-                wiped += 1;
-            }
-        }
         return wiped;
     }
 
@@ -1080,4 +1117,84 @@ test "LeaseTable seeded DST chaos driver preserves invariants and error-path ato
             },
         }
     }
+}
+
+test "LeaseTable wipes active leases at 64-tombstone boundary and pruneExpired reclaims full-table slots" {
+    // 1. Nondecimal port spellings rejected
+    var norm_buf: [MAX_ORIGIN_LEN]u8 = undefined;
+    try std.testing.expectError(error.InvalidOrigin, normalizeOrigin("api.example.com:+443", &norm_buf));
+    try std.testing.expectError(error.InvalidOrigin, normalizeOrigin("api.example.com:4_43", &norm_buf));
+
+    // 2. Oversized struct length fields fail closed without trapping
+    var bad_entry: ManifestEntry = .{
+        .kind = .brokered_origin,
+        .item_name_len = 4,
+        .env_name_len = 3,
+        .origin_len = MAX_ORIGIN_LEN + 1,
+        .ttl_secs = 60,
+    };
+    @memcpy(bad_entry.item_name[0..4], "item");
+    @memcpy(bad_entry.env_name[0..3], "KEY");
+    try std.testing.expectError(error.InvalidOrigin, bad_entry.validate());
+
+    var bad_manifest: Manifest = .{
+        .runner_id_len = MAX_RUNNER_ID_LEN + 1,
+        .entry_count = MAX_MANIFEST_ENTRIES + 1,
+    };
+    var enc_buf: [256]u8 = undefined;
+    try std.testing.expectError(error.InvalidIdentifier, bad_manifest.encode(&enc_buf));
+    try std.testing.expectError(error.TooManyEntries, bad_manifest.assertVaultSyncAllowed());
+
+    // 3. Manifest.encode rejects duplicate names before emitting text
+    var dup_manifest: Manifest = .{ .runner_id_len = 2, .entry_count = 2 };
+    @memcpy(dup_manifest.runner_id[0..2], "r1");
+    dup_manifest.entries[0] = .{ .kind = .external_local_only, .item_name_len = 3, .ttl_secs = 60 };
+    @memcpy(dup_manifest.entries[0].item_name[0..3], "dup");
+    dup_manifest.entries[1] = .{ .kind = .external_local_only, .item_name_len = 3, .ttl_secs = 60 };
+    @memcpy(dup_manifest.entries[1].item_name[0..3], "dup");
+    try std.testing.expectError(error.DuplicateEntry, dup_manifest.encode(&enc_buf));
+
+    // 4. Full 64-tombstone boundary: revokeRunner still wipes active leases even on RevocationStoreFull
+    var table: LeaseTable = .{};
+    defer table.deinit();
+
+    var entry: ManifestEntry = .{ .kind = .external_local_only, .item_name_len = 5, .ttl_secs = 600 };
+    @memcpy(entry.item_name[0..5], "local");
+    const target_lid: [LEASE_ID_LEN]u8 = @splat(0xab);
+    var l_target = try table.issueLease("victim-runner", &entry, &target_lid, null, 1_700_000_000);
+    defer l_target.deinit();
+
+    var rname_buf: [32]u8 = undefined;
+    for (0..MAX_REVOKED_RUNNERS) |i| {
+        const rname = std.fmt.bufPrint(&rname_buf, "revoked-{d}", .{i}) catch unreachable;
+        _ = try table.revokeRunner(rname);
+    }
+    try std.testing.expectError(error.RevocationStoreFull, table.revokeRunner("victim-runner"));
+    try std.testing.expectError(error.LeaseNotFound, table.verifyActiveLease(&target_lid, 1_700_000_010));
+    table.assertInvariants();
+
+    // 5. Full lease table: pruneExpired removes nothing before expiry, removes 1 at expiry, and frees the slot
+    var full_table: LeaseTable = .{};
+    defer full_table.deinit();
+
+    var short_entry: ManifestEntry = .{ .kind = .external_local_only, .item_name_len = 5, .ttl_secs = 10 };
+    @memcpy(short_entry.item_name[0..5], "short");
+    var long_entry: ManifestEntry = .{ .kind = .external_local_only, .item_name_len = 4, .ttl_secs = 600 };
+    @memcpy(long_entry.item_name[0..4], "long");
+
+    const t0: u64 = 1_700_000_000;
+    for (0..MAX_LEASES) |i| {
+        var lid: [LEASE_ID_LEN]u8 = @splat(0);
+        lid[0] = @intCast(i + 1);
+        const e_ptr = if (i == 0) &short_entry else &long_entry;
+        var issued = try full_table.issueLease("runner-full", e_ptr, &lid, null, t0);
+        issued.deinit();
+    }
+    const extra_lid: [LEASE_ID_LEN]u8 = @splat(0xff);
+    try std.testing.expectError(error.StoreFull, full_table.issueLease("runner-full", &long_entry, &extra_lid, null, t0));
+    try std.testing.expectEqual(@as(usize, 0), full_table.pruneExpired(t0 + 9));
+    try std.testing.expectEqual(@as(usize, 1), full_table.pruneExpired(t0 + 10));
+    var reclaimed = try full_table.issueLease("runner-full", &long_entry, &extra_lid, null, t0 + 10);
+    reclaimed.deinit();
+    full_table.assertInvariants();
 }
