@@ -69,6 +69,43 @@ pub const AccessTokenCache = struct {
         }
     }
 
+    pub fn assertInvariants(self: *const AccessTokenCache) void {
+        for (&self.entries, 0..) |*slot, i| {
+            if (!slot.active) {
+                std.debug.assert(slot.token.len == 0);
+                continue;
+            }
+            slot.header.assertInvariants();
+            std.debug.assert(slot.token.len > 0 and slot.token.len <= MAX_TOKEN_LEN);
+            for (self.entries[i + 1 ..]) |*other| {
+                if (!other.active) continue;
+                const same_key = std.mem.eql(u8, &slot.header.capsule_id, &other.header.capsule_id) and
+                    std.mem.eql(u8, &slot.capsule_digest, &other.capsule_digest);
+                std.debug.assert(!same_key);
+            }
+        }
+    }
+
+    fn stateHash64(self: *const AccessTokenCache) u64 {
+        var h = std.hash.Wyhash.init(0xca15_5004_0001_0001);
+        defer wipe.slice(std.mem.asBytes(&h));
+        var buf8: [8]u8 = undefined;
+        std.mem.writeInt(u64, &buf8, self.activeCount(), .little);
+        h.update(&buf8);
+        for (&self.entries) |*slot| {
+            if (!slot.active) continue;
+            std.mem.writeInt(u64, &buf8, slot.header.stateHash64(), .little);
+            h.update(&buf8);
+            h.update(&slot.capsule_digest);
+            std.mem.writeInt(u64, &buf8, slot.expires_at, .little);
+            h.update(&buf8);
+            std.mem.writeInt(u64, &buf8, slot.token.len, .little);
+            h.update(&buf8);
+            h.update(slot.token.slice());
+        }
+        return h.final();
+    }
+
     pub fn activeCount(self: *const AccessTokenCache) usize {
         var count: usize = 0;
         for (&self.entries) |*slot| {
@@ -257,6 +294,46 @@ pub const RefreshLeaseStore = struct {
         for (&self.leases) |*slot| {
             slot.deinit();
         }
+    }
+
+    pub fn assertInvariants(self: *const RefreshLeaseStore) void {
+        for (&self.leases, 0..) |*slot, i| {
+            if (!slot.active) {
+                std.debug.assert(slot.refresh_token.len == 0);
+                continue;
+            }
+            slot.header.assertInvariants();
+            std.debug.assert(slot.generation >= 1);
+            std.debug.assert(slot.refresh_token.len > 0 and slot.refresh_token.len <= MAX_TOKEN_LEN);
+            for (self.leases[i + 1 ..]) |*other| {
+                if (!other.active) continue;
+                const same_key = std.mem.eql(u8, &slot.header.capsule_id, &other.header.capsule_id) and
+                    std.mem.eql(u8, &slot.capsule_digest, &other.capsule_digest);
+                std.debug.assert(!same_key);
+            }
+        }
+    }
+
+    fn stateHash64(self: *const RefreshLeaseStore) u64 {
+        var h = std.hash.Wyhash.init(0xca15_5004_0002_0002);
+        defer wipe.slice(std.mem.asBytes(&h));
+        var buf8: [8]u8 = undefined;
+        std.mem.writeInt(u64, &buf8, self.activeCount(), .little);
+        h.update(&buf8);
+        for (&self.leases) |*slot| {
+            if (!slot.active) continue;
+            std.mem.writeInt(u64, &buf8, slot.header.stateHash64(), .little);
+            h.update(&buf8);
+            h.update(&slot.capsule_digest);
+            std.mem.writeInt(u64, &buf8, slot.rotated_at, .little);
+            h.update(&buf8);
+            std.mem.writeInt(u64, &buf8, slot.generation, .little);
+            h.update(&buf8);
+            std.mem.writeInt(u64, &buf8, slot.refresh_token.len, .little);
+            h.update(&buf8);
+            h.update(slot.refresh_token.slice());
+        }
+        return h.final();
     }
 
     pub fn activeCount(self: *const RefreshLeaseStore) usize {
@@ -979,4 +1056,91 @@ test "purgeCapsule wipes all digest variants and v1 lease blobs return Unsupport
     var out_store: RefreshLeaseStore = .{};
     defer out_store.deinit();
     try std.testing.expectError(error.UnsupportedVersion, RefreshLeaseStore.decodePlaintext(&legacy_v1, &out_store));
+}
+
+test "AccessTokenCache and RefreshLeaseStore seeded DST chaos driver preserves invariants and error-path atomicity" {
+    var prng = std.Random.DefaultPrng.init(0xca15_5004_beef_cafe);
+    const rng = prng.random();
+
+    var cache: AccessTokenCache = .{};
+    defer cache.deinit();
+    var leases: RefreshLeaseStore = .{};
+    defer leases.deinit();
+    cache.assertInvariants();
+    leases.assertInvariants();
+
+    var rev: revocation.RevocationStore = .{};
+    var plain_buf: [64 * 1024]u8 = undefined;
+    defer wipe.array(plain_buf.len, &plain_buf);
+
+    for (0..250) |step| {
+        var hdr: capsule.CapsuleHeader = .{
+            .capsule_id = @splat(@intCast(rng.uintLessThan(u8, 12) + 1)),
+            .epoch = rng.uintLessThan(u64, 4) + 1,
+        };
+        try hdr.setRunnerId("r-dst");
+        var digest: [32]u8 = @splat(@intCast(rng.uintLessThan(u8, 3) + 1));
+        var tok_buf: [32]u8 = undefined;
+        const tok = std.fmt.bufPrint(&tok_buf, "tok-{d}", .{step}) catch unreachable;
+
+        const op = rng.uintLessThan(u8, 7);
+        switch (op) {
+            0 => {
+                const now: u64 = 1_700_000_000 + rng.uintLessThan(u64, 200);
+                const exp: u64 = now + rng.uintLessThan(u64, 500) + 1;
+                const before = cache.stateHash64();
+                if (cache.putBound(&hdr, &digest, tok, exp, now)) |_| {} else |_| {
+                    try std.testing.expectEqual(before, cache.stateHash64());
+                }
+                cache.assertInvariants();
+            },
+            1 => {
+                const before = cache.stateHash64();
+                try std.testing.expectError(error.InvalidToken, cache.putBound(&hdr, &digest, "", 1_700_001_000, 1_700_000_000));
+                try std.testing.expectEqual(before, cache.stateHash64());
+                cache.assertInvariants();
+            },
+            2 => {
+                const now: u64 = 1_700_000_000 + rng.uintLessThan(u64, 200);
+                const before = leases.stateHash64();
+                if (leases.setBound(&hdr, &digest, tok, now)) |_| {} else |_| {
+                    try std.testing.expectEqual(before, leases.stateHash64());
+                }
+                leases.assertInvariants();
+            },
+            3 => {
+                const before = leases.stateHash64();
+                try std.testing.expectError(error.InvalidToken, leases.setBound(&hdr, &digest, "bad\r\ntok", 1_700_000_000));
+                try std.testing.expectEqual(before, leases.stateHash64());
+                leases.assertInvariants();
+            },
+            4 => {
+                _ = cache.purgeExpired(1_700_000_000 + rng.uintLessThan(u64, 800));
+                cache.assertInvariants();
+            },
+            5 => {
+                if (rng.boolean()) {
+                    try rev.revokeCapsule(hdr.capsule_id, 0);
+                }
+                _ = cache.purgeRevoked(&rev);
+                _ = leases.purgeRevoked(&rev);
+                cache.assertInvariants();
+                leases.assertInvariants();
+            },
+            else => {
+                const encoded = try leases.encodePlaintext(&plain_buf);
+                var decoded: RefreshLeaseStore = .{};
+                defer decoded.deinit();
+                try RefreshLeaseStore.decodePlaintext(encoded, &decoded);
+                decoded.assertInvariants();
+                try std.testing.expectEqual(leases.stateHash64(), decoded.stateHash64());
+
+                // Truncated/corrupt decode into live lease store must preserve state.
+                const before = leases.stateHash64();
+                try std.testing.expectError(error.InvalidFormat, RefreshLeaseStore.decodePlaintext(encoded[0 .. encoded.len - 1], &leases));
+                try std.testing.expectEqual(before, leases.stateHash64());
+                leases.assertInvariants();
+            },
+        }
+    }
 }

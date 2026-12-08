@@ -177,26 +177,56 @@ pub const CapsuleHeader = struct {
         return out[0..pos];
     }
 
+    pub fn assertInvariants(self: *const CapsuleHeader) void {
+        std.debug.assert(self.runner_id_len <= revocation.MAX_RUNNER_ID_LEN);
+        if (self.runner_id_len > 0) {
+            std.debug.assert(revocation.isValidIdentifier(self.runnerIdSlice(), revocation.MAX_RUNNER_ID_LEN));
+        }
+        std.debug.assert(self.tag_count <= revocation.MAX_CLASS_TAGS);
+        const cur = @min(@as(usize, self.tag_count), revocation.MAX_CLASS_TAGS);
+        for (self.tags[0..cur], 0..) |*t, i| {
+            std.debug.assert(revocation.isValidIdentifier(t.slice(), revocation.MAX_TAG_LEN));
+            for (self.tags[i + 1 .. cur]) |*other| {
+                std.debug.assert(!std.ascii.eqlIgnoreCase(t.slice(), other.slice()));
+            }
+        }
+    }
+
+    pub fn stateHash64(self: *const CapsuleHeader) u64 {
+        var h = std.hash.Wyhash.init(0xca15_5003_0001_0001);
+        var buf8: [8]u8 = undefined;
+        h.update(&self.capsule_id);
+        std.mem.writeInt(u64, &buf8, self.epoch, .little);
+        h.update(&buf8);
+        h.update(&.{self.runner_id_len});
+        h.update(self.runnerIdSlice());
+        h.update(&.{self.tag_count});
+        for (self.tags[0..@min(@as(usize, self.tag_count), revocation.MAX_CLASS_TAGS)]) |*t| {
+            h.update(&.{t.len});
+            h.update(t.slice());
+        }
+        return h.final();
+    }
+
     pub fn decode(data: []const u8, out: *CapsuleHeader) Error!usize {
         if (slicesOverlap(data, std.mem.asBytes(out))) return error.OverlappingBuffers;
-        out.* = .{};
-        errdefer out.* = .{};
 
         const fixed = 4 + 1 + revocation.CAPSULE_ID_LEN + 8 + 1;
         if (data.len < fixed) return error.InvalidCapsule;
         if (!std.mem.eql(u8, data[0..4], CAPSULE_MAGIC)) return error.InvalidCapsule;
         if (data[4] != CAPSULE_VERSION) return error.UnsupportedVersion;
 
+        var decoded: CapsuleHeader = .{};
         var pos: usize = 5;
-        @memcpy(&out.capsule_id, data[pos..][0..revocation.CAPSULE_ID_LEN]);
+        @memcpy(&decoded.capsule_id, data[pos..][0..revocation.CAPSULE_ID_LEN]);
         pos += revocation.CAPSULE_ID_LEN;
-        out.epoch = std.mem.readInt(u64, data[pos..][0..8], .little);
+        decoded.epoch = std.mem.readInt(u64, data[pos..][0..8], .little);
         pos += 8;
 
         const runner_len: usize = data[pos];
         pos += 1;
         if (pos + runner_len + 1 > data.len) return error.InvalidCapsule;
-        try out.setRunnerId(data[pos..][0..runner_len]);
+        try decoded.setRunnerId(data[pos..][0..runner_len]);
         pos += runner_len;
 
         const tag_n: usize = data[pos];
@@ -207,9 +237,10 @@ pub const CapsuleHeader = struct {
             const tlen: usize = data[pos];
             pos += 1;
             if (pos + tlen > data.len) return error.InvalidCapsule;
-            try out.addTag(data[pos..][0..tlen]);
+            try decoded.addTag(data[pos..][0..tlen]);
             pos += tlen;
         }
+        out.* = decoded;
         return pos;
     }
 };
@@ -253,6 +284,60 @@ pub const ActionPayload = struct {
 
     secret: vault.RedactedBuffer(vault.MAX_SECRET_LEN) = .{},
     extra_secret: vault.RedactedBuffer(MAX_EXTRA_SECRET_LEN) = .{},
+
+    pub fn assertInvariants(self: *const ActionPayload) void {
+        std.debug.assert(self.header_name_len <= MAX_HEADER_NAME_LEN);
+        std.debug.assert(self.host_count <= MAX_ALLOWED_HOSTS);
+        std.debug.assert(self.path_count <= MAX_ALLOWED_PATHS);
+        std.debug.assert(self.secret.len <= vault.MAX_SECRET_LEN);
+        std.debug.assert(self.extra_secret.len <= MAX_EXTRA_SECRET_LEN);
+        const h_n = @min(@as(usize, self.host_count), MAX_ALLOWED_HOSTS);
+        for (self.allowed_hosts[0..h_n]) |*slot| {
+            std.debug.assert(slot.len > 0 and slot.len <= MAX_HOST_LEN);
+        }
+        const p_n = @min(@as(usize, self.path_count), MAX_ALLOWED_PATHS);
+        for (self.allowed_paths[0..p_n]) |*slot| {
+            std.debug.assert(slot.len > 0 and slot.len <= MAX_PATH_LEN);
+            std.debug.assert(slot.buf[0] == '/');
+        }
+    }
+
+    fn stateHash64(self: *const ActionPayload) u64 {
+        var h = std.hash.Wyhash.init(0xca15_5003_0002_0002);
+        defer wipe.slice(std.mem.asBytes(&h));
+        var buf8: [8]u8 = undefined;
+        h.update(&self.header_hash);
+        std.mem.writeInt(u64, &buf8, self.issued_at, .little);
+        h.update(&buf8);
+        std.mem.writeInt(u64, &buf8, self.expires_at, .little);
+        h.update(&buf8);
+        h.update(&.{
+            @intFromBool(self.high_privilege),
+            @intFromBool(self.require_pop),
+            @as(u8, @bitCast(self.method_mask)),
+            @backingInt(self.inject_mode),
+            self.header_name_len,
+            self.host_count,
+            self.path_count,
+        });
+        h.update(&self.pop_ed25519_pk);
+        h.update(self.headerNameSlice());
+        for (self.allowed_hosts[0..@min(@as(usize, self.host_count), MAX_ALLOWED_HOSTS)]) |*slot| {
+            h.update(&.{slot.len});
+            h.update(slot.slice());
+        }
+        for (self.allowed_paths[0..@min(@as(usize, self.path_count), MAX_ALLOWED_PATHS)]) |*slot| {
+            h.update(&.{slot.len});
+            h.update(slot.slice());
+        }
+        std.mem.writeInt(u64, &buf8, self.secret.len, .little);
+        h.update(&buf8);
+        h.update(self.secret.slice());
+        std.mem.writeInt(u64, &buf8, self.extra_secret.len, .little);
+        h.update(&buf8);
+        h.update(self.extra_secret.slice());
+        return h.final();
+    }
 
     pub fn deinit(self: *ActionPayload) void {
         self.secret.deinit();
@@ -779,4 +864,80 @@ test "Action Capsule seal, pre-unseal revocation, header tamper rejection, cavea
     try rev.revokeTag("gmail", 0);
     try std.testing.expectError(error.Revoked, unsealCheckedXWing(capsule_bytes, &rev, 1_700_001_000, &sk_broker, &out_hdr, &out_pay));
     try std.testing.expectEqual(@as(usize, 0), out_pay.secret.len);
+}
+
+test "CapsuleHeader and ActionPayload seeded DST chaos driver preserves invariants and error-path atomicity" {
+    var prng = std.Random.DefaultPrng.init(0xca15_5003_beef_cafe);
+    const rng = prng.random();
+
+    var hdr: CapsuleHeader = .{ .capsule_id = @splat(0x42), .epoch = 1 };
+    try hdr.setRunnerId("runner-01");
+    hdr.assertInvariants();
+
+    var pay: ActionPayload = .{ .issued_at = 1_700_000_000 };
+    defer pay.deinit();
+    pay.assertInvariants();
+
+    var wire_buf: [MAX_OUTER_HEADER_LEN]u8 = undefined;
+    const good_tags = [_][]const u8{ "api", "API", "infra", "prod", "read", "svc" };
+    const good_hosts = [_][]const u8{ "api.example.com", "hooks.example.org", "cdn.example.net" };
+    const good_paths = [_][]const u8{ "/v1/", "/v2/items", "/health" };
+
+    for (0..200) |_| {
+        const op = rng.uintLessThan(u8, 6);
+        switch (op) {
+            0 => {
+                const t = good_tags[rng.uintLessThan(usize, good_tags.len)];
+                const before = hdr.stateHash64();
+                if (hdr.addTag(t)) |_| {} else |_| {
+                    try std.testing.expectEqual(before, hdr.stateHash64());
+                }
+                hdr.assertInvariants();
+            },
+            1 => {
+                const before = hdr.stateHash64();
+                try std.testing.expectError(error.InvalidIdentifier, hdr.setRunnerId("bad runner"));
+                try std.testing.expectEqual(before, hdr.stateHash64());
+                try std.testing.expectError(error.InvalidIdentifier, hdr.addTag("bad tag!"));
+                try std.testing.expectEqual(before, hdr.stateHash64());
+                hdr.assertInvariants();
+            },
+            2 => {
+                const encoded = try hdr.encode(&wire_buf);
+                var decoded: CapsuleHeader = .{};
+                _ = try CapsuleHeader.decode(encoded, &decoded);
+                decoded.assertInvariants();
+                try std.testing.expectEqual(hdr.stateHash64(), decoded.stateHash64());
+                // Corrupt/truncated decode into live header must preserve state.
+                const before = hdr.stateHash64();
+                try std.testing.expectError(error.InvalidCapsule, CapsuleHeader.decode(encoded[0 .. encoded.len - 1], &hdr));
+                try std.testing.expectEqual(before, hdr.stateHash64());
+                hdr.assertInvariants();
+            },
+            3 => {
+                const host = good_hosts[rng.uintLessThan(usize, good_hosts.len)];
+                const before = pay.stateHash64();
+                if (pay.addAllowedHost(host)) |_| {} else |_| {
+                    try std.testing.expectEqual(before, pay.stateHash64());
+                }
+                pay.assertInvariants();
+            },
+            4 => {
+                const path = good_paths[rng.uintLessThan(usize, good_paths.len)];
+                const before = pay.stateHash64();
+                if (pay.addAllowedPath(path)) |_| {} else |_| {
+                    try std.testing.expectEqual(before, pay.stateHash64());
+                }
+                pay.assertInvariants();
+            },
+            else => {
+                const before = pay.stateHash64();
+                try std.testing.expectError(error.InvalidCapsule, pay.addAllowedHost("*.evil.com"));
+                try std.testing.expectEqual(before, pay.stateHash64());
+                try std.testing.expectError(error.InvalidCapsule, pay.addAllowedPath("relative/path"));
+                try std.testing.expectEqual(before, pay.stateHash64());
+                pay.assertInvariants();
+            },
+        }
+    }
 }

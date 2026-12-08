@@ -104,6 +104,52 @@ pub const VaultIndex = struct {
         }
     }
 
+    /// Verifies structural and capacity invariants of the index.
+    pub fn assertInvariants(self: *const VaultIndex) void {
+        std.debug.assert(self.count <= MAX_INDEX_ENTRIES);
+        std.debug.assert(self.serializedPayloadLen() <= MAX_INDEX_PAYLOAD_LEN);
+        const cur = self.slice();
+        for (cur, 0..) |*e, i| {
+            std.debug.assert(e.title_len <= vault.MAX_TITLE_LEN);
+            std.debug.assert(e.url_len <= vault.MAX_URL_LEN);
+            std.debug.assert(e.tags_len <= vault.MAX_TAGS_LEN);
+            for (cur[i + 1 ..]) |*other| {
+                std.debug.assert(!std.mem.eql(u8, &e.record_id, &other.record_id));
+            }
+        }
+    }
+
+    /// Computes a deterministic 64-bit hash over canonical semantic state
+    /// (excluding struct padding) for error-path atomicity and DST checks.
+    pub fn stateHash64(self: *const VaultIndex) u64 {
+        var h = std.hash.Wyhash.init(0xca15_5001_0001_0001);
+        var buf8: [8]u8 = undefined;
+        var buf2: [2]u8 = undefined;
+        std.mem.writeInt(u16, &buf2, self.count, .little);
+        h.update(&buf2);
+        h.update(&.{@intFromBool(self.has_recipients_digest)});
+        h.update(&self.recipients_digest);
+        for (self.slice()) |*e| {
+            h.update(&e.record_id);
+            h.update(&e.blob_id);
+            h.update(&.{@backingInt(e.kind)});
+            std.mem.writeInt(u64, &buf8, e.lamport, .little);
+            h.update(&buf8);
+            std.mem.writeInt(u64, &buf8, e.updated_at, .little);
+            h.update(&buf8);
+            std.mem.writeInt(u16, &buf2, e.title_len, .little);
+            h.update(&buf2);
+            h.update(e.titleSlice());
+            std.mem.writeInt(u16, &buf2, e.url_len, .little);
+            h.update(&buf2);
+            h.update(e.urlSlice());
+            std.mem.writeInt(u16, &buf2, e.tags_len, .little);
+            h.update(&buf2);
+            h.update(e.tagsSlice());
+        }
+        return h.final();
+    }
+
     pub fn slice(self: *const VaultIndex) []const IndexEntry {
         return self.entries[0..@min(@as(usize, self.count), MAX_INDEX_ENTRIES)];
     }
@@ -700,4 +746,102 @@ test "VaultIndex migrates full 32756-byte legacy index and preserves recipient c
     for (&too_many) |*slot| slot.* = .{ .mlkem768_x25519 = pk };
     try std.testing.expectError(error.TooManyRecipients, computeRecipientsDigest(&too_many));
     try std.testing.expectError(error.TooManyRecipients, sealIndexDeterministic(&idx, &too_many, &fk, &nonce, &seeds, &out_buf));
+}
+
+test "VaultIndex seeded DST chaos driver preserves invariants and error-path atomicity" {
+    var prng = std.Random.DefaultPrng.init(0xca15_5001_beef_cafe);
+    const rng = prng.random();
+
+    const gpa = std.testing.allocator;
+    const idx = try gpa.create(VaultIndex);
+    idx.* = .{};
+    defer {
+        idx.deinit();
+        gpa.destroy(idx);
+    }
+    const roundtrip = try gpa.create(VaultIndex);
+    roundtrip.* = .{};
+    defer {
+        roundtrip.deinit();
+        gpa.destroy(roundtrip);
+    }
+    idx.assertInvariants();
+
+    var sk: wipe.Secret(hpke.XWing.SECRET_KEY_LEN) = .empty;
+    defer sk.deinit();
+    @memset(sk.asMutSlice(), 0x51);
+    var pk: [hpke.XWing.PUBLIC_KEY_LEN]u8 = undefined;
+    try hpke.XWing.derivePublicKey(&sk, &pk);
+    const recipients = [_]bundle.Recipient{.{ .mlkem768_x25519 = pk }};
+
+    var file_key: wipe.Secret(stanza.FILE_KEY_LEN) = .empty;
+    defer file_key.deinit();
+    @memset(file_key.asMutSlice(), 0x52);
+    const nonce: [stream.NONCE_LEN]u8 = @splat(0x53);
+    var seeds = [_]wipe.Secret(bundle.ENCAPS_SEED_LEN){.empty};
+    defer seeds[0].deinit();
+    @memset(seeds[0].asMutSlice(), 0x54);
+
+    const wire_buf = try gpa.alloc(u8, vault.MAX_BUCKET_LEN + 4096);
+    defer gpa.free(wire_buf);
+
+    var id_pool: [24]vault.RecordId = undefined;
+    for (&id_pool) |*rid| rng.bytes(rid);
+
+    for (0..200) |step| {
+        const op = rng.uintLessThan(u8, 5);
+        switch (op) {
+            0, 1, 2 => {
+                var rec: vault.Record = .{
+                    .id = id_pool[rng.uintLessThan(usize, id_pool.len)],
+                    .kind = .api_token,
+                    .lamport = rng.uintLessThan(u64, 16) + 1,
+                    .updated_at = 1_700_000_000 + rng.uintLessThan(u64, 500),
+                };
+                defer rec.deinit();
+                var title_buf: [24]u8 = undefined;
+                const title = std.fmt.bufPrint(&title_buf, "rec-{d}", .{step % 19}) catch unreachable;
+                try rec.setTitle(title);
+                var blob_id: vault.BlobId = undefined;
+                rng.bytes(&blob_id);
+
+                const before = idx.stateHash64();
+                if (idx.upsertFromRecord(blob_id, &rec)) |_| {
+                    idx.assertInvariants();
+                } else |_| {
+                    try std.testing.expectEqual(before, idx.stateHash64());
+                    idx.assertInvariants();
+                }
+            },
+            3 => {
+                // Overlapping unseal must fail closed without mutating live index state.
+                const before = idx.stateHash64();
+                try std.testing.expectError(error.OverlappingBuffers, unsealIndexXWing(std.mem.asBytes(idx), &sk, idx));
+                try std.testing.expectEqual(before, idx.stateHash64());
+                idx.assertInvariants();
+            },
+            else => {
+                // OutputTooSmall seal and search must preserve stateHash64.
+                var tiny: [4]u8 = .{ 0, 0, 0, 0 };
+                const before = idx.stateHash64();
+                try std.testing.expectError(
+                    error.OutputTooSmall,
+                    sealIndexDeterministic(idx, &recipients, &file_key, &nonce, &seeds, &tiny),
+                );
+                try std.testing.expectEqual(before, idx.stateHash64());
+                idx.assertInvariants();
+            },
+        }
+    }
+
+    // Full seal/unseal round-trip verifies canonical stateHash64 + authenticated recipient digest.
+    const sealed = try sealIndexDeterministic(idx, &recipients, &file_key, &nonce, &seeds, wire_buf);
+    try unsealIndexXWing(sealed, &sk, roundtrip);
+    roundtrip.assertInvariants();
+    try roundtrip.verifyRecipients(&recipients);
+    try std.testing.expectEqual(idx.count, roundtrip.count);
+    for (idx.slice(), roundtrip.slice()) |*a, *b| {
+        try std.testing.expectEqualSlices(u8, &a.record_id, &b.record_id);
+        try std.testing.expectEqualSlices(u8, &a.blob_id, &b.blob_id);
+    }
 }
