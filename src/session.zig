@@ -68,6 +68,54 @@ fn slicesOverlap(a: []const u8, b: []const u8) bool {
         (b_start >= a_start and b_start - a_start < a.len);
 }
 
+/// Allocator wrapper that securely zeroes buffers before releasing them back to
+/// the backing allocator so Argon2id memory-hard matrices do not linger on the heap.
+const ZeroingAllocator = struct {
+    child: std.mem.Allocator,
+
+    fn allocator(self: *ZeroingAllocator) std.mem.Allocator {
+        return .{
+            .ptr = self,
+            .vtable = &vtable,
+        };
+    }
+
+    const vtable: std.mem.Allocator.VTable = .{
+        .alloc = alloc,
+        .resize = resize,
+        .remap = remap,
+        .free = free,
+    };
+
+    fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+        const self: *ZeroingAllocator = @ptrCast(@alignCast(ctx));
+        return self.child.rawAlloc(len, alignment, ret_addr);
+    }
+
+    fn resize(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+        const self: *ZeroingAllocator = @ptrCast(@alignCast(ctx));
+        // Refuse in-place shrinks so realloc copies to a fresh buffer and wipes the old one in `free`.
+        if (new_len < memory.len) return false;
+        return self.child.rawResize(memory, alignment, new_len, ret_addr);
+    }
+
+    fn remap(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+        _ = ctx;
+        _ = memory;
+        _ = alignment;
+        _ = new_len;
+        _ = ret_addr;
+        // Force realloc fallback (alloc + copy + free) so retired buffers are always wiped before free.
+        return null;
+    }
+
+    fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+        const self: *ZeroingAllocator = @ptrCast(@alignCast(ctx));
+        wipe.slice(memory);
+        self.child.rawFree(memory, alignment, ret_addr);
+    }
+};
+
 fn deriveWrappingKey(
     allocator: std.mem.Allocator,
     io: Io,
@@ -86,8 +134,9 @@ fn deriveWrappingKey(
         .p = params.p_cost,
     };
 
+    var zeroing: ZeroingAllocator = .{ .child = allocator };
     std.crypto.pwhash.argon2.kdf(
-        allocator,
+        zeroing.allocator(),
         out_key.asMutSlice(),
         passphrase,
         salt,
@@ -283,7 +332,9 @@ pub const EphemeralSession = struct {
     }
 
     /// Initializes an ephemeral session from `master_sk` and unconditionally wipes
-    /// `master_sk` before returning (zero master-key residency).
+    /// `master_sk` before returning (zero master-key residency), except when
+    /// `master_sk` aliases `self` (in which case `error.OverlappingBuffers` is
+    /// returned without mutating `self`).
     /// Leaves `self` untouched on validation error.
     pub fn initFromMasterKey(
         self: *EphemeralSession,
@@ -293,14 +344,14 @@ pub const EphemeralSession = struct {
         now_unix: u64,
         ttl_secs: u64,
     ) Error!void {
-        defer master_sk.deinit();
-
         if (slicesOverlap(std.mem.asBytes(self), master_sk.asSlice()) or
             slicesOverlap(std.mem.asBytes(self), session_id) or
             slicesOverlap(std.mem.asBytes(self), session_seed.asSlice()))
         {
             return error.OverlappingBuffers;
         }
+        defer master_sk.deinit();
+
         if (ttl_secs == 0 or ttl_secs > MAX_SESSION_TTL_SECS) return error.InvalidSessionTtl;
         const exp = std.math.add(u64, now_unix, ttl_secs) catch return error.InvalidSessionTtl;
 
@@ -316,7 +367,7 @@ pub const EphemeralSession = struct {
             .expires_at = exp,
             .master_pk_digest = digest,
         };
-        errdefer next.deinit();
+        defer next.deinit();
 
         next.session_sk.copyFrom(session_seed.asSlice()[0..hpke.XWing.SECRET_KEY_LEN]);
         hpke.XWing.derivePublicKey(&next.session_sk, &next.session_pk) catch return error.InvalidKey;
@@ -420,6 +471,65 @@ test "Argon2id identity wrap/unwrap round-trip, wrong passphrase, and AAD tamper
     try std.testing.expectError(error.EmptyPassphrase, wrapIdentityDeterministic(gpa, Io.failing, &master_sk, "", &salt, &nonce, fast_params, &wire));
 }
 
+test "deriveWrappingKey zeroes Argon2id workspace buffers before freeing" {
+    const InspectingAllocator = struct {
+        child: std.mem.Allocator,
+        freed_bytes: usize = 0,
+        saw_nonzero_on_free: bool = false,
+
+        fn allocator(self: *@This()) std.mem.Allocator {
+            return .{
+                .ptr = self,
+                .vtable = &.{
+                    .alloc = allocFn,
+                    .resize = resizeFn,
+                    .remap = remapFn,
+                    .free = freeFn,
+                },
+            };
+        }
+
+        fn allocFn(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return self.child.rawAlloc(len, alignment, ret_addr);
+        }
+
+        fn resizeFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return self.child.rawResize(memory, alignment, new_len, ret_addr);
+        }
+
+        fn remapFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return self.child.rawRemap(memory, alignment, new_len, ret_addr);
+        }
+
+        fn freeFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.freed_bytes += memory.len;
+            for (memory) |b| {
+                if (b != 0) self.saw_nonzero_on_free = true;
+            }
+            self.child.rawFree(memory, alignment, ret_addr);
+        }
+    };
+
+    var inspector: InspectingAllocator = .{ .child = std.testing.allocator };
+    var master_sk: wipe.Secret(hpke.XWing.SECRET_KEY_LEN) = .empty;
+    defer master_sk.deinit();
+    master_sk.copyFrom(&@as([hpke.XWing.SECRET_KEY_LEN]u8, @splat(0x5a)));
+
+    const salt: [SALT_LEN]u8 = @splat(0x13);
+    const nonce: [NONCE_LEN]u8 = @splat(0x24);
+    const fast_params: KdfParams = .{ .t_cost = 1, .m_cost_kib = 64, .p_cost = 1 };
+
+    var wire: [WRAPPED_IDENTITY_LEN]u8 = undefined;
+    _ = try wrapIdentityDeterministic(inspector.allocator(), Io.failing, &master_sk, "wipe-check-pass", &salt, &nonce, fast_params, &wire);
+
+    try std.testing.expect(inspector.freed_bytes >= 64 * 1024);
+    try std.testing.expect(!inspector.saw_nonzero_on_free);
+}
+
 test "EphemeralSession wipes master key, seals session-bound blobs, and auto-wipes on expiry" {
     const gpa = std.testing.allocator;
     const stanza = @import("stanza.zig");
@@ -453,6 +563,15 @@ test "EphemeralSession wipes master key, seals session-bound blobs, and auto-wip
 
     // Master key is distinct from ephemeral session key
     try std.testing.expect(!std.mem.eql(u8, &expected_master_pk, &sess.session_pk));
+
+    // Passing aliased &sess.session_sk as master_sk fails closed without corrupting live sess
+    const before_alias = sess.stateHash64();
+    try std.testing.expectError(
+        error.OverlappingBuffers,
+        sess.initFromMasterKey(&sess.session_sk, &sess_id, &sess_seed, 1_700_000_100, 3600),
+    );
+    try std.testing.expectEqual(before_alias, sess.stateHash64());
+    sess.assertInvariants();
 
     // Direct initFromMasterKey unconditionally zeroes caller's master_sk
     var sess2: EphemeralSession = .{};
