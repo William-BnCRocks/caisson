@@ -50,6 +50,18 @@ const opened = try caisson.bundle.unsealXWing(sealed, &secret_key, pt_buf);
 2. **v0.2.0:** Content-addressed blind-blob vault, OTP, revocable action capsules, sans-IO capability broker, and single-shot `caisson proxy` CLI with local Bitwarden/1Password adapters.
 3. **v0.3.0:** Persistent local capability daemon, hardware-backed/passkey unlock, and optional local desktop vault UI over the same encrypted store.
 
+## Vault Rekey & Key Rotation Guarantees
+
+`caisson rekey` rotates the active recipient set of a local vault directory under an exclusive vault lock:
+
+- **What `caisson rekey` enforces locally:** Re-seals every live record and `index.age` (with an authenticated digest of `recipients.txt`) to the new recipient set, and removes all retired local ciphertexts — superseded live blobs, unreferenced historical blobs left behind by prior `vault put` updates, and any crash-leftover `.caisson.tmp.*` staging files in `<vault-dir>/` and `<vault-dir>/blobs/`.
+- **What `caisson rekey` cannot change (off-system copies):** Copies already held outside the live vault directory — including filesystem snapshots (ZFS, Btrfs, APFS), Git history, cloud object-store versions, sync replicas, and offline backups — retain historical ciphertexts sealed to the retired key.
+- **Operator rotation checklist (lost or compromised key):**
+  1. Run `caisson rekey --dir <vault-dir> -k <current-identity> -r <new-recipient>` to rotate the active vault and retire local old-key blobs.
+  2. **Rotate the underlying secret values** (API keys, passwords, OAuth refresh tokens, SSH keys) at their upstream providers — rekeying alone cannot revoke access to secrets captured in prior backups or snapshots.
+  3. Revoke any action capsules issued before rotation with `caisson revoke` and distribute the updated revocation list to brokers.
+  4. Prune or expire old vault backups and snapshots according to your retention policy once secret rotation is complete.
+
 ## Security
 
 See [SECURITY.md](SECURITY.md) for vulnerability reporting.
