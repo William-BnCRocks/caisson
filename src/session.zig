@@ -344,13 +344,23 @@ pub const EphemeralSession = struct {
         now_unix: u64,
         ttl_secs: u64,
     ) Error!void {
-        if (slicesOverlap(std.mem.asBytes(self), master_sk.asSlice()) or
-            slicesOverlap(std.mem.asBytes(self), session_id) or
+        if (slicesOverlap(std.mem.asBytes(self), master_sk.asSlice())) {
+            return error.OverlappingBuffers;
+        }
+        defer master_sk.deinit();
+
+        if (slicesOverlap(std.mem.asBytes(self), session_id) or
             slicesOverlap(std.mem.asBytes(self), session_seed.asSlice()))
         {
             return error.OverlappingBuffers;
         }
-        defer master_sk.deinit();
+        if (std.crypto.timing_safe.eql(
+            [hpke.XWing.SECRET_KEY_LEN]u8,
+            master_sk.asSlice()[0..hpke.XWing.SECRET_KEY_LEN].*,
+            session_seed.asSlice()[0..hpke.XWing.SECRET_KEY_LEN].*,
+        )) {
+            return error.InvalidKey;
+        }
 
         if (ttl_secs == 0 or ttl_secs > MAX_SESSION_TTL_SECS) return error.InvalidSessionTtl;
         const exp = std.math.add(u64, now_unix, ttl_secs) catch return error.InvalidSessionTtl;
@@ -572,6 +582,26 @@ test "EphemeralSession wipes master key, seals session-bound blobs, and auto-wip
     );
     try std.testing.expectEqual(before_alias, sess.stateHash64());
     sess.assertInvariants();
+
+    // Passing external master_sk with aliased &sess.session_id still wipes external master_sk
+    var ext_master: wipe.Secret(hpke.XWing.SECRET_KEY_LEN) = .empty;
+    ext_master.copyFrom(master_sk.asSlice()[0..hpke.XWing.SECRET_KEY_LEN]);
+    try std.testing.expectError(
+        error.OverlappingBuffers,
+        sess.initFromMasterKey(&ext_master, &sess.session_id, &sess_seed, 1_700_000_100, 3600),
+    );
+    for (ext_master.asSlice()) |b| try std.testing.expectEqual(@as(u8, 0), b);
+    try std.testing.expectEqual(before_alias, sess.stateHash64());
+
+    // Passing a session seed equal to master_sk is rejected with InvalidKey and wipes master_sk
+    var same_master: wipe.Secret(hpke.XWing.SECRET_KEY_LEN) = .empty;
+    same_master.copyFrom(master_sk.asSlice()[0..hpke.XWing.SECRET_KEY_LEN]);
+    try std.testing.expectError(
+        error.InvalidKey,
+        sess.initFromMasterKey(&same_master, &sess_id, &master_sk, 1_700_000_100, 3600),
+    );
+    for (same_master.asSlice()) |b| try std.testing.expectEqual(@as(u8, 0), b);
+    try std.testing.expectEqual(before_alias, sess.stateHash64());
 
     // Direct initFromMasterKey unconditionally zeroes caller's master_sk
     var sess2: EphemeralSession = .{};
