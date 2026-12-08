@@ -459,26 +459,63 @@ pub fn rewriteBrokeredHttpRequest(
 }
 
 fn setSocketTimeouts(stream: Io.net.Stream) void {
-    if (builtin.os.tag == .windows) return;
+    if (builtin.os.tag == .windows) {
+        const ws = std.os.windows.ws2_32;
+        const WinSock = struct {
+            extern "ws2_32" fn setsockopt(
+                s: std.os.windows.HANDLE,
+                level: i32,
+                optname: i32,
+                optval: [*]const u8,
+                optlen: i32,
+            ) callconv(.winapi) i32;
+        };
+        const timeout_ms: std.os.windows.DWORD = @intCast(SOCKET_IO_TIMEOUT_SECS * 1000);
+        const opt = std.mem.asBytes(&timeout_ms);
+        _ = WinSock.setsockopt(stream.socket.handle, ws.SOL.SOCKET, ws.SO.RCVTIMEO, opt.ptr, @intCast(opt.len));
+        _ = WinSock.setsockopt(stream.socket.handle, ws.SOL.SOCKET, ws.SO.SNDTIMEO, opt.ptr, @intCast(opt.len));
+        return;
+    }
     const tv: std.posix.timeval = .{ .sec = SOCKET_IO_TIMEOUT_SECS, .usec = 0 };
     const tv_bytes = std.mem.asBytes(&tv);
     std.posix.setsockopt(stream.socket.handle, std.posix.SOL.SOCKET, std.posix.SO.RCVTIMEO, tv_bytes) catch {};
     std.posix.setsockopt(stream.socket.handle, std.posix.SOL.SOCKET, std.posix.SO.SNDTIMEO, tv_bytes) catch {};
 }
 
-fn shutdownActiveStream(io: Io, slot: *std.atomic.Value(i32)) void {
-    if (builtin.os.tag == .windows) return;
-    const fd = slot.load(.acquire);
-    if (fd >= 0) {
+const ActiveSocketSlot = struct {
+    const Handle = Io.net.Socket.Handle;
+    const EMPTY: usize = std.math.maxInt(usize);
+
+    raw: std.atomic.Value(usize) = .init(EMPTY),
+
+    fn set(self: *ActiveSocketSlot, h: Handle) void {
+        const encoded: usize = if (builtin.os.tag == .windows)
+            @intFromPtr(h)
+        else
+            @intCast(h);
+        self.raw.store(encoded, .release);
+    }
+
+    fn clear(self: *ActiveSocketSlot) void {
+        self.raw.store(EMPTY, .release);
+    }
+
+    fn shutdown(self: *const ActiveSocketSlot, io: Io) void {
+        const v = self.raw.load(.acquire);
+        if (v == EMPTY) return;
+        const handle: Handle = if (builtin.os.tag == .windows)
+            @ptrFromInt(v)
+        else
+            @intCast(v);
         const s: Io.net.Stream = .{
             .socket = .{
-                .handle = @intCast(fd),
+                .handle = handle,
                 .address = .{ .ip4 = .loopback(0) },
             },
         };
         s.shutdown(io, .both) catch {};
     }
-}
+};
 
 const LoopbackBroker = struct {
     gpa: std.mem.Allocator,
@@ -489,8 +526,8 @@ const LoopbackBroker = struct {
     secrets: *const BrokerSecretMap,
     upstream_override: ?LoopbackTarget,
     stop: std.atomic.Value(bool) = .init(false),
-    active_client_fd: std.atomic.Value(i32) = .init(-1),
-    active_upstream_fd: std.atomic.Value(i32) = .init(-1),
+    active_client_fd: ActiveSocketSlot = .{},
+    active_upstream_fd: ActiveSocketSlot = .{},
     thread: ?std.Thread = null,
 
     fn start(
@@ -528,8 +565,8 @@ const LoopbackBroker = struct {
     fn stopAndDestroy(self: *LoopbackBroker) void {
         self.stop.store(true, .release);
         // Interrupt any active client or upstream I/O before waking accept() and joining.
-        shutdownActiveStream(self.io, &self.active_upstream_fd);
-        shutdownActiveStream(self.io, &self.active_client_fd);
+        self.active_upstream_fd.shutdown(self.io);
+        self.active_client_fd.shutdown(self.io);
         const wake_addr: Io.net.IpAddress = .{ .ip4 = .loopback(self.port) };
         if (wake_addr.connect(self.io, .{ .mode = .stream })) |s| {
             s.close(self.io);
@@ -548,10 +585,8 @@ const LoopbackBroker = struct {
             defer stream.close(self.io);
             if (self.stop.load(.acquire)) break;
             setSocketTimeouts(stream);
-            if (builtin.os.tag != .windows) {
-                self.active_client_fd.store(@intCast(stream.socket.handle), .release);
-            }
-            defer if (builtin.os.tag != .windows) self.active_client_fd.store(-1, .release);
+            self.active_client_fd.set(stream.socket.handle);
+            defer self.active_client_fd.clear();
             if (self.stop.load(.acquire)) break;
             self.handleConnection(stream);
         }
@@ -685,10 +720,8 @@ const LoopbackBroker = struct {
             const upstream = try addr.connect(self.io, .{ .mode = .stream });
             defer upstream.close(self.io);
             setSocketTimeouts(upstream);
-            if (builtin.os.tag != .windows) {
-                self.active_upstream_fd.store(@intCast(upstream.socket.handle), .release);
-            }
-            defer if (builtin.os.tag != .windows) self.active_upstream_fd.store(-1, .release);
+            self.active_upstream_fd.set(upstream.socket.handle);
+            defer self.active_upstream_fd.clear();
             if (self.stop.load(.acquire)) return error.BrokerStopped;
 
             var up_wbuf: [4096]u8 = undefined;
@@ -719,10 +752,8 @@ const LoopbackBroker = struct {
         const upstream = try host_name.connect(self.io, hp.port, .{ .mode = .stream });
         defer upstream.close(self.io);
         setSocketTimeouts(upstream);
-        if (builtin.os.tag != .windows) {
-            self.active_upstream_fd.store(@intCast(upstream.socket.handle), .release);
-        }
-        defer if (builtin.os.tag != .windows) self.active_upstream_fd.store(-1, .release);
+        self.active_upstream_fd.set(upstream.socket.handle);
+        defer self.active_upstream_fd.clear();
         if (self.stop.load(.acquire)) return error.BrokerStopped;
 
         var ca_bundle: std.crypto.Certificate.Bundle = .empty;
@@ -793,7 +824,7 @@ const SshAgentListener = struct {
     io: Io,
     agent: *caisson.ssh_agent.AgentStore,
     stop: std.atomic.Value(bool) = .init(false),
-    active_client_fd: std.atomic.Value(i32) = .init(-1),
+    active_client_fd: ActiveSocketSlot = .{},
     thread: ?std.Thread = null,
     // POSIX fields
     posix_server: ?Io.net.Server = null,
@@ -882,7 +913,7 @@ const SshAgentListener = struct {
             if (self.win_pipe) |*p| p.close();
         } else {
             // Shut down any active client connection first, then self-connect to wake accept().
-            shutdownActiveStream(self.io, &self.active_client_fd);
+            self.active_client_fd.shutdown(self.io);
             if (self.sock_path) |sp| {
                 if (Io.net.UnixAddress.init(sp)) |ua| {
                     if (ua.connect(self.io)) |s| {
@@ -926,8 +957,8 @@ const SshAgentListener = struct {
             defer stream.close(self.io);
             if (self.stop.load(.acquire)) break;
             setSocketTimeouts(stream);
-            self.active_client_fd.store(@intCast(stream.socket.handle), .release);
-            defer self.active_client_fd.store(-1, .release);
+            self.active_client_fd.set(stream.socket.handle);
+            defer self.active_client_fd.clear();
             if (self.stop.load(.acquire)) break;
             self.handlePosixConn(stream);
         }

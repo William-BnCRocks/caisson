@@ -300,11 +300,22 @@ pub const WindowsSshPipeServer = if (builtin.os.tag == .windows) struct {
 
     const PIPE_ACCESS_DUPLEX: DWORD = 0x00000003;
     const FILE_FLAG_FIRST_PIPE_INSTANCE: DWORD = 0x00080000;
+    const FILE_FLAG_OVERLAPPED: DWORD = 0x40000000;
     const PIPE_TYPE_BYTE: DWORD = 0x00000000;
     const PIPE_READMODE_BYTE: DWORD = 0x00000000;
     const PIPE_WAIT: DWORD = 0x00000000;
     const PIPE_REJECT_REMOTE_CLIENTS: DWORD = 0x00000008;
     const PIPE_BUF_SIZE: DWORD = 65536;
+    const WAIT_OBJECT_0: DWORD = 0x00000000;
+    const INFINITE: DWORD = 0xFFFFFFFF;
+
+    const OVERLAPPED = extern struct {
+        Internal: usize = 0,
+        InternalHigh: usize = 0,
+        Offset: DWORD = 0,
+        OffsetHigh: DWORD = 0,
+        hEvent: ?HANDLE = null,
+    };
 
     extern "kernel32" fn CreateNamedPipeW(
         lpName: LPCWSTR,
@@ -316,25 +327,47 @@ pub const WindowsSshPipeServer = if (builtin.os.tag == .windows) struct {
         nDefaultTimeOut: DWORD,
         lpSecurityAttributes: ?*anyopaque,
     ) callconv(.winapi) HANDLE;
-    extern "kernel32" fn ConnectNamedPipe(hNamedPipe: HANDLE, lpOverlapped: ?*anyopaque) callconv(.winapi) BOOL;
+    extern "kernel32" fn CreateEventW(
+        lpEventAttributes: ?*anyopaque,
+        bManualReset: BOOL,
+        bInitialState: BOOL,
+        lpName: ?LPCWSTR,
+    ) callconv(.winapi) ?HANDLE;
+    extern "kernel32" fn SetEvent(hEvent: HANDLE) callconv(.winapi) BOOL;
+    extern "kernel32" fn ResetEvent(hEvent: HANDLE) callconv(.winapi) BOOL;
+    extern "kernel32" fn WaitForMultipleObjects(
+        nCount: DWORD,
+        lpHandles: [*]const HANDLE,
+        bWaitAll: BOOL,
+        dwMilliseconds: DWORD,
+    ) callconv(.winapi) DWORD;
+    extern "kernel32" fn GetOverlappedResult(
+        hFile: HANDLE,
+        lpOverlapped: *OVERLAPPED,
+        lpNumberOfBytesTransferred: *DWORD,
+        bWait: BOOL,
+    ) callconv(.winapi) BOOL;
+    extern "kernel32" fn ConnectNamedPipe(hNamedPipe: HANDLE, lpOverlapped: ?*OVERLAPPED) callconv(.winapi) BOOL;
     extern "kernel32" fn DisconnectNamedPipe(hNamedPipe: HANDLE) callconv(.winapi) BOOL;
-    extern "kernel32" fn CancelIoEx(hFile: HANDLE, lpOverlapped: ?*anyopaque) callconv(.winapi) BOOL;
+    extern "kernel32" fn CancelIoEx(hFile: HANDLE, lpOverlapped: ?*OVERLAPPED) callconv(.winapi) BOOL;
     extern "kernel32" fn ReadFile(
         hFile: HANDLE,
         lpBuffer: [*]u8,
         nNumberOfBytesToRead: DWORD,
-        lpNumberOfBytesRead: *DWORD,
-        lpOverlapped: ?*anyopaque,
+        lpNumberOfBytesRead: ?*DWORD,
+        lpOverlapped: ?*OVERLAPPED,
     ) callconv(.winapi) BOOL;
     extern "kernel32" fn WriteFile(
         hFile: HANDLE,
         lpBuffer: [*]const u8,
         nNumberOfBytesToWrite: DWORD,
-        lpNumberOfBytesWritten: *DWORD,
-        lpOverlapped: ?*anyopaque,
+        lpNumberOfBytesWritten: ?*DWORD,
+        lpOverlapped: ?*OVERLAPPED,
     ) callconv(.winapi) BOOL;
 
     handle: HANDLE,
+    stop_event: ?HANDLE,
+    io_event: ?HANDLE,
 
     pub fn create(pipe_name: []const u8) Error!WindowsSshPipeServer {
         if (!isValidWindowsSshPipeName(pipe_name)) return error.InvalidPipeName;
@@ -344,9 +377,15 @@ pub const WindowsSshPipeServer = if (builtin.os.tag == .windows) struct {
         }
         wide_buf[pipe_name.len] = 0;
 
+        const stop_event = CreateEventW(null, .TRUE, .FALSE, null) orelse return error.NamedPipeFailed;
+        errdefer win.CloseHandle(stop_event);
+
+        const io_event = CreateEventW(null, .TRUE, .FALSE, null) orelse return error.NamedPipeFailed;
+        errdefer win.CloseHandle(io_event);
+
         const h = CreateNamedPipeW(
             @ptrCast(&wide_buf),
-            PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE,
+            PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE | FILE_FLAG_OVERLAPPED,
             PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
             1,
             PIPE_BUF_SIZE,
@@ -355,38 +394,76 @@ pub const WindowsSshPipeServer = if (builtin.os.tag == .windows) struct {
             null,
         );
         if (h == win.INVALID_HANDLE_VALUE) return error.NamedPipeFailed;
-        return .{ .handle = h };
+        return .{
+            .handle = h,
+            .stop_event = stop_event,
+            .io_event = io_event,
+        };
+    }
+
+    fn waitOverlapped(self: *const WindowsSshPipeServer, ov: *OVERLAPPED, bytes_out: ?*DWORD) bool {
+        const io_ev = self.io_event orelse return false;
+        const stop_ev = self.stop_event orelse return false;
+        const handles = [2]HANDLE{ io_ev, stop_ev };
+        const wait_rc = WaitForMultipleObjects(2, &handles, .FALSE, INFINITE);
+        if (wait_rc != WAIT_OBJECT_0) {
+            // Cancel the pending operation and drain kernel completion before `ov` leaves stack.
+            _ = CancelIoEx(self.handle, ov);
+            var drained: DWORD = 0;
+            _ = GetOverlappedResult(self.handle, ov, &drained, .TRUE);
+            return false;
+        }
+        var transferred: DWORD = 0;
+        if (GetOverlappedResult(self.handle, ov, &transferred, .TRUE) == .FALSE) {
+            return false;
+        }
+        if (bytes_out) |out| out.* = transferred;
+        return true;
     }
 
     pub fn readExact(self: *const WindowsSshPipeServer, buf: []u8) bool {
+        const io_ev = self.io_event orelse return false;
         var offset: usize = 0;
         while (offset < buf.len) {
+            _ = ResetEvent(io_ev);
+            var ov: OVERLAPPED = .{ .hEvent = io_ev };
             var got: DWORD = 0;
             const want: DWORD = @intCast(buf.len - offset);
-            if (ReadFile(self.handle, buf[offset..].ptr, want, &got, null) == .FALSE or got == 0) {
-                return false;
+            if (ReadFile(self.handle, buf[offset..].ptr, want, &got, &ov) == .FALSE) {
+                if (win.GetLastError() != .IO_PENDING) return false;
+                if (!self.waitOverlapped(&ov, &got)) return false;
             }
+            if (got == 0) return false;
             offset += got;
         }
         return true;
     }
 
     pub fn writeAll(self: *const WindowsSshPipeServer, buf: []const u8) bool {
+        const io_ev = self.io_event orelse return false;
         var offset: usize = 0;
         while (offset < buf.len) {
+            _ = ResetEvent(io_ev);
+            var ov: OVERLAPPED = .{ .hEvent = io_ev };
             var put: DWORD = 0;
             const want: DWORD = @intCast(buf.len - offset);
-            if (WriteFile(self.handle, buf[offset..].ptr, want, &put, null) == .FALSE or put == 0) {
-                return false;
+            if (WriteFile(self.handle, buf[offset..].ptr, want, &put, &ov) == .FALSE) {
+                if (win.GetLastError() != .IO_PENDING) return false;
+                if (!self.waitOverlapped(&ov, &put)) return false;
             }
+            if (put == 0) return false;
             offset += put;
         }
         return true;
     }
 
-    /// Cancels all pending synchronous I/O (`ConnectNamedPipe`, `ReadFile`, `WriteFile`)
-    /// on this pipe handle from another thread so teardown cannot deadlock before `join()`.
+    /// Permanently signals the manual-reset stop event and cancels any pending overlapped I/O
+    /// (`ConnectNamedPipe`, `ReadFile`, `WriteFile`) so teardown is race-free even if called
+    /// before `serveNextConnection` enters `ConnectNamedPipe`.
     pub fn cancelIo(self: *const WindowsSshPipeServer) void {
+        if (self.stop_event) |ev| {
+            _ = SetEvent(ev);
+        }
         if (self.handle != win.INVALID_HANDLE_VALUE) {
             _ = CancelIoEx(self.handle, null);
         }
@@ -399,8 +476,17 @@ pub const WindowsSshPipeServer = if (builtin.os.tag == .windows) struct {
         nowUnixFn: *const fn (Io) u64,
         stop: *const std.atomic.Value(bool),
     ) bool {
-        if (ConnectNamedPipe(self.handle, null) == .FALSE) {
-            if (win.GetLastError() != .PIPE_CONNECTED) return false;
+        if (stop.load(.acquire)) return false;
+        const io_ev = self.io_event orelse return false;
+        _ = ResetEvent(io_ev);
+        var ov: OVERLAPPED = .{ .hEvent = io_ev };
+        if (ConnectNamedPipe(self.handle, &ov) == .FALSE) {
+            const err = win.GetLastError();
+            if (err == .IO_PENDING) {
+                if (!self.waitOverlapped(&ov, null)) return false;
+            } else if (err != .PIPE_CONNECTED) {
+                return false;
+            }
         }
         defer _ = DisconnectNamedPipe(self.handle);
         if (stop.load(.acquire)) return false;
@@ -427,6 +513,14 @@ pub const WindowsSshPipeServer = if (builtin.os.tag == .windows) struct {
         if (self.handle != win.INVALID_HANDLE_VALUE) {
             win.CloseHandle(self.handle);
             self.handle = win.INVALID_HANDLE_VALUE;
+        }
+        if (self.io_event) |ev| {
+            win.CloseHandle(ev);
+            self.io_event = null;
+        }
+        if (self.stop_event) |ev| {
+            win.CloseHandle(ev);
+            self.stop_event = null;
         }
     }
 } else struct {
