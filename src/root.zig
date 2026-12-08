@@ -13,6 +13,7 @@ pub const oauth = @import("oauth.zig");
 pub const audit_log = @import("audit_log.zig");
 pub const broker = @import("broker.zig");
 pub const session = @import("session.zig");
+pub const lease = @import("lease.zig");
 
 pub const version = "0.2.1";
 
@@ -39,4 +40,5 @@ test "caisson root compiles and exposes version" {
     _ = audit_log;
     _ = broker;
     _ = session;
+    _ = lease;
 }
