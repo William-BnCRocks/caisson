@@ -1,5 +1,6 @@
 const std = @import("std");
 const builtin = @import("builtin");
+const Io = std.Io;
 const caisson = @import("caisson");
 
 pub const PIPE_PREFIX = "\\\\.\\pipe\\caisson-ssh-";
@@ -13,6 +14,8 @@ pub const Error = error{
     UnsupportedPlatform,
     JobObjectFailed,
     NamedPipeFailed,
+    SpawnFailed,
+    OutOfMemory,
 };
 
 /// Formats a per-session Windows Named Pipe path:
@@ -39,20 +42,21 @@ pub fn isValidWindowsSshPipeName(pipe_name: []const u8) bool {
     return true;
 }
 
-/// Formats `GIT_SSH_COMMAND` for native Windows OpenSSH (`ssh.exe`) bound strictly
-/// to the per-session Caisson Named Pipe (`IdentitiesOnly=yes`).
+/// Formats `GIT_SSH_COMMAND` for native Windows OpenSSH (`ssh.exe`) using
+/// `IdentityAgent=SSH_AUTH_SOCK` so Git's `sh` shell parsing never mangles
+/// Windows Named Pipe backslashes and OpenSSH offers the in-memory agent keys.
 pub fn formatWindowsGitSshCommand(pipe_name: []const u8, out: []u8) Error![]const u8 {
     if (!isValidWindowsSshPipeName(pipe_name)) return error.InvalidPipeName;
-    return std.fmt.bufPrint(
-        out,
-        "ssh.exe -o IdentityAgent=\"{s}\" -o IdentitiesOnly=yes",
-        .{pipe_name},
-    ) catch return error.OutputTooSmall;
+    const cmd = "ssh.exe -o IdentityAgent=SSH_AUTH_SOCK";
+    if (out.len < cmd.len) return error.OutputTooSmall;
+    @memcpy(out[0..cmd.len], cmd);
+    return out[0..cmd.len];
 }
 
 /// Cross-platform child process teardown handle.
 /// On Windows, owns a Win32 Job Object configured with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`
-/// so all descendant processes terminate automatically if `caisson exec` exits.
+/// and spawns children suspended (`create_suspended = true`) so assignment happens
+/// strictly before any user code executes.
 /// On POSIX, acts as a zero-overhead no-op.
 pub const ChildJobGuard = if (builtin.os.tag == .windows) struct {
     const win = std.os.windows;
@@ -64,6 +68,7 @@ pub const ChildJobGuard = if (builtin.os.tag == .windows) struct {
 
     const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: DWORD = 0x00002000;
     const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS: c_int = 9;
+    const INFINITE: DWORD = 0xFFFFFFFF;
 
     const IO_COUNTERS = extern struct {
         ReadOperationCount: u64 = 0,
@@ -103,6 +108,10 @@ pub const ChildJobGuard = if (builtin.os.tag == .windows) struct {
         cbJobObjectInformationLength: DWORD,
     ) callconv(.winapi) BOOL;
     extern "kernel32" fn AssignProcessToJobObject(hJob: HANDLE, hProcess: HANDLE) callconv(.winapi) BOOL;
+    extern "kernel32" fn ResumeThread(hThread: HANDLE) callconv(.winapi) DWORD;
+    extern "kernel32" fn TerminateProcess(hProcess: HANDLE, uExitCode: win.UINT) callconv(.winapi) BOOL;
+    extern "kernel32" fn WaitForSingleObject(hHandle: HANDLE, dwMilliseconds: DWORD) callconv(.winapi) DWORD;
+    extern "kernel32" fn GetExitCodeProcess(hProcess: HANDLE, lpExitCode: *DWORD) callconv(.winapi) BOOL;
 
     handle: ?HANDLE = null,
 
@@ -129,6 +138,122 @@ pub const ChildJobGuard = if (builtin.os.tag == .windows) struct {
         }
     }
 
+    fn appendQuotedArgUtf8(gpa: std.mem.Allocator, out: *std.ArrayList(u8), arg: []const u8) !void {
+        const needs_quotes = arg.len == 0 or std.mem.indexOfAny(u8, arg, " \t\"") != null;
+        if (!needs_quotes) {
+            try out.appendSlice(gpa, arg);
+            return;
+        }
+        try out.append(gpa, '"');
+        var backslashes: usize = 0;
+        for (arg) |c| {
+            if (c == '\\') {
+                backslashes += 1;
+            } else if (c == '"') {
+                for (0..backslashes * 2 + 1) |_| try out.append(gpa, '\\');
+                try out.append(gpa, '"');
+                backslashes = 0;
+            } else {
+                for (0..backslashes) |_| try out.append(gpa, '\\');
+                backslashes = 0;
+                try out.append(gpa, c);
+            }
+        }
+        for (0..backslashes * 2) |_| try out.append(gpa, '\\');
+        try out.append(gpa, '"');
+    }
+
+    /// Creates the child process suspended, assigns it to this Job Object before
+    /// any code executes (failing closed and terminating the process if assignment
+    /// fails), resumes its main thread, and waits for its exit code.
+    pub fn spawnSuspendedAndWait(
+        self: *const ChildJobGuard,
+        gpa: std.mem.Allocator,
+        argv: []const []const u8,
+        env_map: *const std.process.Environ.Map,
+    ) Error!u8 {
+        if (argv.len == 0) return error.SpawnFailed;
+
+        var cmd_utf8: std.ArrayList(u8) = .empty;
+        defer {
+            caisson.wipe.slice(cmd_utf8.items);
+            cmd_utf8.deinit(gpa);
+        }
+        for (argv, 0..) |arg, idx| {
+            if (idx > 0) cmd_utf8.append(gpa, ' ') catch return error.OutOfMemory;
+            appendQuotedArgUtf8(gpa, &cmd_utf8, arg) catch return error.OutOfMemory;
+        }
+        const cmd_wide = std.unicode.utf8ToUtf16LeAllocZ(gpa, cmd_utf8.items) catch return error.SpawnFailed;
+        defer {
+            caisson.wipe.slice(std.mem.sliceAsBytes(cmd_wide));
+            gpa.free(cmd_wide);
+        }
+
+        // Build double-NUL-terminated UTF-16LE environment block.
+        var env_wide: std.ArrayList(u16) = .empty;
+        defer {
+            caisson.wipe.slice(std.mem.sliceAsBytes(env_wide.items));
+            env_wide.deinit(gpa);
+        }
+        var it = env_map.iterator();
+        while (it.next()) |entry| {
+            const k_w = std.unicode.utf8ToUtf16LeAlloc(gpa, entry.key_ptr.*) catch return error.SpawnFailed;
+            defer gpa.free(k_w);
+            const v_w = std.unicode.utf8ToUtf16LeAlloc(gpa, entry.value_ptr.*) catch return error.SpawnFailed;
+            defer {
+                caisson.wipe.slice(std.mem.sliceAsBytes(v_w));
+                gpa.free(v_w);
+            }
+            env_wide.appendSlice(gpa, k_w) catch return error.OutOfMemory;
+            env_wide.append(gpa, '=') catch return error.OutOfMemory;
+            env_wide.appendSlice(gpa, v_w) catch return error.OutOfMemory;
+            env_wide.append(gpa, 0) catch return error.OutOfMemory;
+        }
+        if (env_wide.items.len == 0) {
+            env_wide.append(gpa, 0) catch return error.OutOfMemory;
+        }
+        env_wide.append(gpa, 0) catch return error.OutOfMemory;
+        const env_block_z: [*:0]const u16 = @ptrCast(env_wide.items.ptr);
+
+        var si: win.STARTUPINFOW = std.mem.zeroes(win.STARTUPINFOW);
+        si.cb = @sizeOf(win.STARTUPINFOW);
+        var pi: win.PROCESS.INFORMATION = std.mem.zeroes(win.PROCESS.INFORMATION);
+
+        if (win.kernel32.CreateProcessW(
+            null,
+            cmd_wide.ptr,
+            null,
+            null,
+            .TRUE,
+            .{ .create_suspended = true, .create_unicode_environment = true },
+            env_block_z,
+            null,
+            &si,
+            &pi,
+        ) == .FALSE) {
+            return error.SpawnFailed;
+        }
+        defer win.CloseHandle(pi.hThread);
+        defer win.CloseHandle(pi.hProcess);
+
+        self.assignProcess(pi.hProcess) catch {
+            _ = TerminateProcess(pi.hProcess, 1);
+            _ = WaitForSingleObject(pi.hProcess, INFINITE);
+            return error.JobObjectFailed;
+        };
+
+        if (ResumeThread(pi.hThread) == 0xFFFFFFFF) {
+            _ = TerminateProcess(pi.hProcess, 1);
+            _ = WaitForSingleObject(pi.hProcess, INFINITE);
+            return error.JobObjectFailed;
+        }
+
+        _ = WaitForSingleObject(pi.hProcess, INFINITE);
+        var exit_code: DWORD = 1;
+        _ = GetExitCodeProcess(pi.hProcess, &exit_code);
+        return @truncate(exit_code);
+    }
+
     pub fn deinit(self: *ChildJobGuard) void {
         if (self.handle) |h| {
             win.CloseHandle(h);
@@ -143,6 +268,19 @@ pub const ChildJobGuard = if (builtin.os.tag == .windows) struct {
     pub fn assignProcess(self: *const ChildJobGuard, child_handle: anytype) Error!void {
         _ = self;
         _ = child_handle;
+    }
+
+    pub fn spawnSuspendedAndWait(
+        self: *const ChildJobGuard,
+        gpa: std.mem.Allocator,
+        argv: []const []const u8,
+        env_map: *const std.process.Environ.Map,
+    ) Error!u8 {
+        _ = self;
+        _ = gpa;
+        _ = argv;
+        _ = env_map;
+        return error.UnsupportedPlatform;
     }
 
     pub fn deinit(self: *ChildJobGuard) void {
@@ -180,6 +318,7 @@ pub const WindowsSshPipeServer = if (builtin.os.tag == .windows) struct {
     ) callconv(.winapi) HANDLE;
     extern "kernel32" fn ConnectNamedPipe(hNamedPipe: HANDLE, lpOverlapped: ?*anyopaque) callconv(.winapi) BOOL;
     extern "kernel32" fn DisconnectNamedPipe(hNamedPipe: HANDLE) callconv(.winapi) BOOL;
+    extern "kernel32" fn CancelIoEx(hFile: HANDLE, lpOverlapped: ?*anyopaque) callconv(.winapi) BOOL;
     extern "kernel32" fn ReadFile(
         hFile: HANDLE,
         lpBuffer: [*]u8,
@@ -245,31 +384,43 @@ pub const WindowsSshPipeServer = if (builtin.os.tag == .windows) struct {
         return true;
     }
 
+    /// Cancels all pending synchronous I/O (`ConnectNamedPipe`, `ReadFile`, `WriteFile`)
+    /// on this pipe handle from another thread so teardown cannot deadlock before `join()`.
+    pub fn cancelIo(self: *const WindowsSshPipeServer) void {
+        if (self.handle != win.INVALID_HANDLE_VALUE) {
+            _ = CancelIoEx(self.handle, null);
+        }
+    }
+
     pub fn serveNextConnection(
         self: *const WindowsSshPipeServer,
         agent: *caisson.ssh_agent.AgentStore,
-        now_unix: u64,
+        io: Io,
+        nowUnixFn: *const fn (Io) u64,
+        stop: *const std.atomic.Value(bool),
     ) bool {
         if (ConnectNamedPipe(self.handle, null) == .FALSE) {
             if (win.GetLastError() != .PIPE_CONNECTED) return false;
         }
         defer _ = DisconnectNamedPipe(self.handle);
+        if (stop.load(.acquire)) return false;
 
         var req_buf: [4 + caisson.ssh_agent.MAX_AGENT_MSG_LEN]u8 = undefined;
         defer caisson.wipe.slice(&req_buf);
         var resp_buf: [4 + caisson.ssh_agent.MAX_AGENT_MSG_LEN]u8 = undefined;
         defer caisson.wipe.slice(&resp_buf);
 
-        while (true) {
+        while (!stop.load(.acquire)) {
             if (!self.readExact(req_buf[0..4])) break;
             const body_len = std.mem.readInt(u32, req_buf[0..4], .big);
             if (body_len == 0 or body_len > caisson.ssh_agent.MAX_AGENT_MSG_LEN) break;
             if (!self.readExact(req_buf[4..][0..body_len])) break;
 
-            const resp = agent.handleFrame(req_buf[0 .. 4 + body_len], now_unix, &resp_buf) catch break;
+            // Sample fresh wall clock per request so expired leases stop signing immediately.
+            const resp = agent.handleFrame(req_buf[0 .. 4 + body_len], nowUnixFn(io), &resp_buf) catch break;
             if (!self.writeAll(resp)) break;
         }
-        return true;
+        return !stop.load(.acquire);
     }
 
     pub fn close(self: *WindowsSshPipeServer) void {
@@ -282,6 +433,9 @@ pub const WindowsSshPipeServer = if (builtin.os.tag == .windows) struct {
     pub fn create(pipe_name: []const u8) Error!WindowsSshPipeServer {
         _ = pipe_name;
         return error.UnsupportedPlatform;
+    }
+    pub fn cancelIo(self: *const WindowsSshPipeServer) void {
+        _ = self;
     }
     pub fn close(self: *WindowsSshPipeServer) void {
         _ = self;
@@ -300,10 +454,7 @@ test "formatWindowsSshPipeName and formatWindowsGitSshCommand enforce strict pip
 
     var cmd_buf: [MAX_GIT_SSH_CMD_LEN]u8 = undefined;
     const cmd = try formatWindowsGitSshCommand(pipe, &cmd_buf);
-    try std.testing.expectEqualStrings(
-        "ssh.exe -o IdentityAgent=\"\\\\.\\pipe\\caisson-ssh-0123456789abcdeffedcba9876543210\" -o IdentitiesOnly=yes",
-        cmd,
-    );
+    try std.testing.expectEqualStrings("ssh.exe -o IdentityAgent=SSH_AUTH_SOCK", cmd);
 
     // Reject shell injection or malformed pipe names
     try std.testing.expectError(error.InvalidPipeName, formatWindowsGitSshCommand("\\\\.\\pipe\\caisson-ssh-0123;calc", &cmd_buf));

@@ -10,6 +10,7 @@ pub const MAX_BROKER_RESP_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_GIT_CRED_INPUT_BYTES: usize = 8 * 1024;
 pub const MAX_GIT_CRED_FIELD_LEN: usize = 256;
 pub const MAX_EXEC_MANIFEST_BYTES: usize = caisson.lease.MAX_MANIFEST_BYTES;
+const SOCKET_IO_TIMEOUT_SECS: i64 = 5;
 
 pub const ExecArgs = struct {
     manifest_path: []const u8,
@@ -20,6 +21,41 @@ pub const ExecArgs = struct {
     broker_upstream: ?[]const u8 = null,
     child_argv: []const []const u8,
 };
+
+pub const LoopbackTarget = struct {
+    ipv4: [4]u8,
+    port: u16,
+};
+
+fn parseIpv4Literal(host: []const u8) ?[4]u8 {
+    var parts: [4]u8 = undefined;
+    var count: usize = 0;
+    var it = std.mem.splitScalar(u8, host, '.');
+    while (it.next()) |seg| {
+        if (count >= 4 or seg.len == 0 or seg.len > 3) return null;
+        parts[count] = std.fmt.parseInt(u8, seg, 10) catch return null;
+        count += 1;
+    }
+    return if (count == 4) parts else null;
+}
+
+fn parseHostPort(raw: []const u8, default_port: u16) !struct { host: []const u8, port: u16 } {
+    if (std.mem.indexOfScalar(u8, raw, ':')) |colon| {
+        const port = std.fmt.parseInt(u16, raw[colon + 1 ..], 10) catch return error.InvalidOrigin;
+        if (port == 0) return error.InvalidOrigin;
+        return .{ .host = raw[0..colon], .port = port };
+    }
+    return .{ .host = raw, .port = default_port };
+}
+
+/// Parses and validates a loopback-only IPv4 `127.x.y.z:port` upstream override.
+/// Fails closed with `error.NonLoopbackUpstream` for any address outside `127.0.0.0/8`.
+pub fn parseLoopbackUpstream(raw: []const u8) !LoopbackTarget {
+    const hp = try parseHostPort(raw, 80);
+    const ipv4 = parseIpv4Literal(hp.host) orelse return error.NonLoopbackUpstream;
+    if (ipv4[0] != 127) return error.NonLoopbackUpstream;
+    return .{ .ipv4 = ipv4, .port = hp.port };
+}
 
 /// Parses:
 /// `caisson exec --manifest <file> --dir <vault-dir> [-k <id>] [--passphrase-env <ENV>] [--revocations <rev.bin>] [--broker-upstream <127.0.0.1:port>] -- <cmd> [args...]`
@@ -48,7 +84,11 @@ pub fn parseExecArgs(args: []const []const u8) !ExecArgs {
             i += 2;
         } else if (std.mem.eql(u8, arg, "--passphrase-env")) {
             if (i + 1 >= args.len) return error.MissingFlagValue;
-            passphrase_env = args[i + 1];
+            const env_name = args[i + 1];
+            if (env_name.len == 0 or env_name[0] == '-' or !caisson.bundle.isValidEnvKey(env_name)) {
+                return error.MissingFlagValue;
+            }
+            passphrase_env = env_name;
             i += 2;
         } else if (std.mem.eql(u8, arg, "--revocations")) {
             if (i + 1 >= args.len) return error.MissingFlagValue;
@@ -56,6 +96,7 @@ pub fn parseExecArgs(args: []const []const u8) !ExecArgs {
             i += 2;
         } else if (std.mem.eql(u8, arg, "--broker-upstream")) {
             if (i + 1 >= args.len) return error.MissingFlagValue;
+            _ = try parseLoopbackUpstream(args[i + 1]);
             broker_upstream = args[i + 1];
             i += 2;
         } else if (std.mem.eql(u8, arg, "--")) {
@@ -277,14 +318,33 @@ fn isLowerHex(s: []const u8) bool {
     return true;
 }
 
+fn isHopByHopHeader(name: []const u8) bool {
+    const hop_headers = [_][]const u8{
+        "host",
+        "x-caisson-origin",
+        "connection",
+        "proxy-connection",
+        "keep-alive",
+        "proxy-authenticate",
+        "proxy-authorization",
+        "te",
+        "trailer",
+        "upgrade",
+    };
+    for (hop_headers) |h| {
+        if (std.ascii.eqlIgnoreCase(name, h)) return true;
+    }
+    return false;
+}
+
 /// Validates and rewrites an incoming loopback HTTP/1.1 request:
+/// - Rejects `Transfer-Encoding` and duplicate or invalid `Content-Length` headers.
 /// - Resolves target origin from `X-Caisson-Origin` (falling back to `Host`).
 /// - Substitutes any `caisson_ph_<32 hex>` placeholder tokens in headers ONLY when
 ///   bound to `target_origin` and unexpired in `leases`.
 /// - Fails closed (`error.OriginMismatch` / `error.LeaseNotFound` / `error.LeaseExpired`)
 ///   on any unknown, expired, or origin-mismatched placeholder.
-/// - Rewrites `Host: <target_origin>`, strips `X-Caisson-Origin` / `Connection`, and
-///   appends `Connection: close`.
+/// - Rewrites `Host: <target_origin>`, strips all hop-by-hop headers, and appends `Connection: close`.
 pub fn rewriteBrokeredHttpRequest(
     raw_req: []const u8,
     leases: *const caisson.lease.LeaseTable,
@@ -302,9 +362,10 @@ pub fn rewriteBrokeredHttpRequest(
         return error.InvalidHttpRequest;
     }
 
-    // First pass: extract X-Caisson-Origin (preferred) or Host.
+    // First pass: validate framing headers and extract X-Caisson-Origin (preferred) or Host.
     var x_origin: ?[]const u8 = null;
     var host_hdr: ?[]const u8 = null;
+    var saw_content_len = false;
     {
         var it = std.mem.splitSequence(u8, head[first_crlf + 2 ..], "\r\n");
         while (it.next()) |line| {
@@ -312,7 +373,15 @@ pub fn rewriteBrokeredHttpRequest(
             const colon = std.mem.indexOfScalar(u8, line, ':') orelse return error.InvalidHttpRequest;
             const name = std.mem.trim(u8, line[0..colon], " \t");
             const val = std.mem.trim(u8, line[colon + 1 ..], " \t");
-            if (std.ascii.eqlIgnoreCase(name, "x-caisson-origin")) {
+            if (name.len == 0) return error.InvalidHttpRequest;
+            if (std.ascii.eqlIgnoreCase(name, "transfer-encoding")) {
+                return error.UnsupportedTransferEncoding;
+            } else if (std.ascii.eqlIgnoreCase(name, "content-length")) {
+                if (saw_content_len) return error.DuplicateContentLength;
+                const cl = std.fmt.parseInt(usize, val, 10) catch return error.InvalidHttpRequest;
+                if (cl != body.len) return error.InvalidHttpRequest;
+                saw_content_len = true;
+            } else if (std.ascii.eqlIgnoreCase(name, "x-caisson-origin")) {
                 if (x_origin != null) return error.InvalidHttpRequest;
                 x_origin = val;
             } else if (std.ascii.eqlIgnoreCase(name, "host")) {
@@ -321,6 +390,7 @@ pub fn rewriteBrokeredHttpRequest(
             }
         }
     }
+    if (!saw_content_len and body.len > 0) return error.InvalidHttpRequest;
 
     const raw_origin = x_origin orelse host_hdr orelse return error.MissingOrigin;
     var result: RewrittenRequest = .{};
@@ -349,13 +419,7 @@ pub fn rewriteBrokeredHttpRequest(
         if (line.len == 0) continue;
         const colon = std.mem.indexOfScalar(u8, line, ':') orelse return error.InvalidHttpRequest;
         const name = std.mem.trim(u8, line[0..colon], " \t");
-        if (std.ascii.eqlIgnoreCase(name, "host") or
-            std.ascii.eqlIgnoreCase(name, "x-caisson-origin") or
-            std.ascii.eqlIgnoreCase(name, "connection") or
-            std.ascii.eqlIgnoreCase(name, "proxy-connection"))
-        {
-            continue;
-        }
+        if (isHopByHopHeader(name)) continue;
 
         const val = std.mem.trim(u8, line[colon + 1 ..], " \t");
         try appendSlice(out_buf, &pos, name);
@@ -394,25 +458,26 @@ pub fn rewriteBrokeredHttpRequest(
     return result;
 }
 
-fn parseHostPort(raw: []const u8, default_port: u16) !struct { host: []const u8, port: u16 } {
-    if (std.mem.indexOfScalar(u8, raw, ':')) |colon| {
-        const port = std.fmt.parseInt(u16, raw[colon + 1 ..], 10) catch return error.InvalidOrigin;
-        if (port == 0) return error.InvalidOrigin;
-        return .{ .host = raw[0..colon], .port = port };
-    }
-    return .{ .host = raw, .port = default_port };
+fn setSocketTimeouts(stream: Io.net.Stream) void {
+    if (builtin.os.tag == .windows) return;
+    const tv: std.posix.timeval = .{ .sec = SOCKET_IO_TIMEOUT_SECS, .usec = 0 };
+    const tv_bytes = std.mem.asBytes(&tv);
+    std.posix.setsockopt(stream.socket.handle, std.posix.SOL.SOCKET, std.posix.SO.RCVTIMEO, tv_bytes) catch {};
+    std.posix.setsockopt(stream.socket.handle, std.posix.SOL.SOCKET, std.posix.SO.SNDTIMEO, tv_bytes) catch {};
 }
 
-fn parseIpv4Literal(host: []const u8) ?[4]u8 {
-    var parts: [4]u8 = undefined;
-    var count: usize = 0;
-    var it = std.mem.splitScalar(u8, host, '.');
-    while (it.next()) |seg| {
-        if (count >= 4 or seg.len == 0 or seg.len > 3) return null;
-        parts[count] = std.fmt.parseInt(u8, seg, 10) catch return null;
-        count += 1;
+fn shutdownActiveStream(io: Io, slot: *std.atomic.Value(i32)) void {
+    if (builtin.os.tag == .windows) return;
+    const fd = slot.load(.acquire);
+    if (fd >= 0) {
+        const s: Io.net.Stream = .{
+            .socket = .{
+                .handle = @intCast(fd),
+                .address = .{ .ip4 = .loopback(0) },
+            },
+        };
+        s.shutdown(io, .both) catch {};
     }
-    return if (count == 4) parts else null;
 }
 
 const LoopbackBroker = struct {
@@ -422,8 +487,10 @@ const LoopbackBroker = struct {
     port: u16,
     leases: *const caisson.lease.LeaseTable,
     secrets: *const BrokerSecretMap,
-    upstream_override: ?[]const u8,
+    upstream_override: ?LoopbackTarget,
     stop: std.atomic.Value(bool) = .init(false),
+    active_client_fd: std.atomic.Value(i32) = .init(-1),
+    active_upstream_fd: std.atomic.Value(i32) = .init(-1),
     thread: ?std.Thread = null,
 
     fn start(
@@ -431,8 +498,13 @@ const LoopbackBroker = struct {
         io: Io,
         leases: *const caisson.lease.LeaseTable,
         secrets: *const BrokerSecretMap,
-        upstream_override: ?[]const u8,
+        upstream_override_raw: ?[]const u8,
     ) !*LoopbackBroker {
+        const parsed_override: ?LoopbackTarget = if (upstream_override_raw) |raw|
+            try parseLoopbackUpstream(raw)
+        else
+            null;
+
         const addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
         var server = try addr.listen(io, .{ .reuse_address = true });
         errdefer server.deinit(io);
@@ -446,7 +518,7 @@ const LoopbackBroker = struct {
             .port = bound_port,
             .leases = leases,
             .secrets = secrets,
-            .upstream_override = upstream_override,
+            .upstream_override = parsed_override,
         };
         errdefer gpa.destroy(self);
         self.thread = try std.Thread.spawn(.{}, serveLoop, .{self});
@@ -455,7 +527,9 @@ const LoopbackBroker = struct {
 
     fn stopAndDestroy(self: *LoopbackBroker) void {
         self.stop.store(true, .release);
-        // Wake blocking accept() via a self-connect on loopback.
+        // Interrupt any active client or upstream I/O before waking accept() and joining.
+        shutdownActiveStream(self.io, &self.active_upstream_fd);
+        shutdownActiveStream(self.io, &self.active_client_fd);
         const wake_addr: Io.net.IpAddress = .{ .ip4 = .loopback(self.port) };
         if (wake_addr.connect(self.io, .{ .mode = .stream })) |s| {
             s.close(self.io);
@@ -472,6 +546,12 @@ const LoopbackBroker = struct {
         while (!self.stop.load(.acquire)) {
             const stream = self.server.accept(self.io) catch break;
             defer stream.close(self.io);
+            if (self.stop.load(.acquire)) break;
+            setSocketTimeouts(stream);
+            if (builtin.os.tag != .windows) {
+                self.active_client_fd.store(@intCast(stream.socket.handle), .release);
+            }
+            defer if (builtin.os.tag != .windows) self.active_client_fd.store(-1, .release);
             if (self.stop.load(.acquire)) break;
             self.handleConnection(stream);
         }
@@ -498,9 +578,10 @@ const LoopbackBroker = struct {
         var total: usize = 0;
         var head_end: ?usize = null;
         var content_len: usize = 0;
+        var saw_content_len = false;
         while (total < req_buf.len) {
             const line = r.interface.takeDelimiterInclusive('\n') catch break;
-            if (total + line.len > req_buf.len) {
+            if (line.len > req_buf.len - total) {
                 self.writeHttpError(stream, "413 Payload Too Large");
                 return;
             }
@@ -512,12 +593,21 @@ const LoopbackBroker = struct {
             }
             if (std.mem.indexOfScalar(u8, line, ':')) |colon| {
                 const name = std.mem.trim(u8, line[0..colon], " \t");
+                if (std.ascii.eqlIgnoreCase(name, "transfer-encoding")) {
+                    self.writeHttpError(stream, "400 Bad Request");
+                    return;
+                }
                 if (std.ascii.eqlIgnoreCase(name, "content-length")) {
+                    if (saw_content_len) {
+                        self.writeHttpError(stream, "400 Bad Request");
+                        return;
+                    }
                     const val = std.mem.trim(u8, line[colon + 1 ..], " \t\r\n");
                     content_len = std.fmt.parseInt(usize, val, 10) catch {
                         self.writeHttpError(stream, "400 Bad Request");
                         return;
                     };
+                    saw_content_len = true;
                 }
             }
         }
@@ -526,13 +616,15 @@ const LoopbackBroker = struct {
             return;
         }
         if (content_len > 0) {
-            if (total + content_len > req_buf.len) {
+            // Overflow-safe bounds check before adding total + content_len.
+            if (content_len > req_buf.len - total) {
                 self.writeHttpError(stream, "413 Payload Too Large");
                 return;
             }
+            const body_dst = req_buf[total..][0..content_len];
             var body_read: usize = 0;
             while (body_read < content_len) {
-                const n = r.interface.readSliceShort(req_buf[total + body_read .. total + content_len]) catch break;
+                const n = r.interface.readSliceShort(body_dst[body_read..]) catch break;
                 if (n == 0) break;
                 body_read += n;
             }
@@ -563,12 +655,16 @@ const LoopbackBroker = struct {
             return;
         };
 
+        var response_committed = false;
         self.forwardUpstream(
             rewritten.targetOriginSlice(),
             wire_buf[0..rewritten.wire_len],
             stream,
+            &response_committed,
         ) catch {
-            self.writeHttpError(stream, "502 Bad Gateway");
+            if (!response_committed) {
+                self.writeHttpError(stream, "502 Bad Gateway");
+            }
         };
     }
 
@@ -577,16 +673,23 @@ const LoopbackBroker = struct {
         target_origin: []const u8,
         wire_req: []const u8,
         client_stream: Io.net.Stream,
+        response_committed: *bool,
     ) !void {
         var client_wbuf: [4096]u8 = undefined;
         var client_w = client_stream.writer(self.io, &client_wbuf);
 
         if (self.upstream_override) |override| {
-            const hp = try parseHostPort(override, 80);
-            const ipv4 = parseIpv4Literal(hp.host) orelse return error.InvalidOrigin;
-            const addr: Io.net.IpAddress = .{ .ip4 = .{ .bytes = ipv4, .port = hp.port } };
+            // Defense in depth: strictly enforce 127.0.0.0/8 loopback for plaintext override.
+            if (override.ipv4[0] != 127) return error.NonLoopbackUpstream;
+            const addr: Io.net.IpAddress = .{ .ip4 = .{ .bytes = override.ipv4, .port = override.port } };
             const upstream = try addr.connect(self.io, .{ .mode = .stream });
             defer upstream.close(self.io);
+            setSocketTimeouts(upstream);
+            if (builtin.os.tag != .windows) {
+                self.active_upstream_fd.store(@intCast(upstream.socket.handle), .release);
+            }
+            defer if (builtin.os.tag != .windows) self.active_upstream_fd.store(-1, .release);
+            if (self.stop.load(.acquire)) return error.BrokerStopped;
 
             var up_wbuf: [4096]u8 = undefined;
             defer caisson.wipe.array(up_wbuf.len, &up_wbuf);
@@ -598,11 +701,12 @@ const LoopbackBroker = struct {
             var up_r = upstream.reader(self.io, &up_rbuf);
             var relay_buf: [4096]u8 = undefined;
             var total_resp: usize = 0;
-            while (true) {
+            while (!self.stop.load(.acquire)) {
                 const n = up_r.interface.readSliceShort(&relay_buf) catch break;
                 if (n == 0) break;
+                if (n > MAX_BROKER_RESP_BYTES - total_resp) return error.ResponseTooLarge;
                 total_resp += n;
-                if (total_resp > MAX_BROKER_RESP_BYTES) return error.ResponseTooLarge;
+                response_committed.* = true;
                 try client_w.interface.writeAll(relay_buf[0..n]);
             }
             try client_w.interface.flush();
@@ -614,6 +718,12 @@ const LoopbackBroker = struct {
         const host_name = try Io.net.HostName.init(hp.host);
         const upstream = try host_name.connect(self.io, hp.port, .{ .mode = .stream });
         defer upstream.close(self.io);
+        setSocketTimeouts(upstream);
+        if (builtin.os.tag != .windows) {
+            self.active_upstream_fd.store(@intCast(upstream.socket.handle), .release);
+        }
+        defer if (builtin.os.tag != .windows) self.active_upstream_fd.store(-1, .release);
+        if (self.stop.load(.acquire)) return error.BrokerStopped;
 
         var ca_bundle: std.crypto.Certificate.Bundle = .empty;
         defer ca_bundle.deinit(self.gpa);
@@ -666,11 +776,12 @@ const LoopbackBroker = struct {
 
         var relay_buf: [4096]u8 = undefined;
         var total_resp: usize = 0;
-        while (true) {
+        while (!self.stop.load(.acquire)) {
             const n = try tls_client.reader.readSliceShort(&relay_buf);
             if (n == 0) break;
+            if (n > MAX_BROKER_RESP_BYTES - total_resp) return error.ResponseTooLarge;
             total_resp += n;
-            if (total_resp > MAX_BROKER_RESP_BYTES) return error.ResponseTooLarge;
+            response_committed.* = true;
             try client_w.interface.writeAll(relay_buf[0..n]);
         }
         try client_w.interface.flush();
@@ -682,6 +793,7 @@ const SshAgentListener = struct {
     io: Io,
     agent: *caisson.ssh_agent.AgentStore,
     stop: std.atomic.Value(bool) = .init(false),
+    active_client_fd: std.atomic.Value(i32) = .init(-1),
     thread: ?std.Thread = null,
     // POSIX fields
     posix_server: ?Io.net.Server = null,
@@ -761,12 +873,16 @@ const SshAgentListener = struct {
     fn stopAndDestroy(self: *SshAgentListener) void {
         self.stop.store(true, .release);
         if (builtin.os.tag == .windows) {
-            if (self.win_pipe) |*p| p.close();
+            // Cancel pending synchronous ConnectNamedPipe/ReadFile before joining, then close handle.
+            if (self.win_pipe) |*p| p.cancelIo();
             if (self.thread) |t| {
                 t.join();
                 self.thread = null;
             }
+            if (self.win_pipe) |*p| p.close();
         } else {
+            // Shut down any active client connection first, then self-connect to wake accept().
+            shutdownActiveStream(self.io, &self.active_client_fd);
             if (self.sock_path) |sp| {
                 if (Io.net.UnixAddress.init(sp)) |ua| {
                     if (ua.connect(self.io)) |s| {
@@ -798,7 +914,7 @@ const SshAgentListener = struct {
         if (builtin.os.tag != .windows) return;
         const pipe = &(self.win_pipe orelse return);
         while (!self.stop.load(.acquire)) {
-            if (!pipe.serveNextConnection(self.agent, store.nowUnix(self.io))) break;
+            if (!pipe.serveNextConnection(self.agent, self.io, &store.nowUnix, &self.stop)) break;
         }
     }
 
@@ -808,6 +924,10 @@ const SshAgentListener = struct {
         while (!self.stop.load(.acquire)) {
             const stream = srv.accept(self.io) catch break;
             defer stream.close(self.io);
+            if (self.stop.load(.acquire)) break;
+            setSocketTimeouts(stream);
+            self.active_client_fd.store(@intCast(stream.socket.handle), .release);
+            defer self.active_client_fd.store(-1, .release);
             if (self.stop.load(.acquire)) break;
             self.handlePosixConn(stream);
         }
@@ -860,6 +980,33 @@ const SshAgentListener = struct {
     }
 };
 
+/// Validates manifest constraints (blocked env keys, reserved `SSH_AUTH_SOCK`
+/// collision, and `AgentStore.MAX_KEYS` signing-handle capacity) before unlocking
+/// the master identity or reading the vault.
+pub fn validateExecManifest(
+    manifest: *const caisson.lease.Manifest,
+    isBlockedEnvKeyFn: *const fn ([]const u8) bool,
+) !void {
+    var signing_count: usize = 0;
+    for (manifest.entrySlice()) |*entry| {
+        if (entry.kind == .signing_handle) signing_count += 1;
+    }
+    if (signing_count > caisson.ssh_agent.MAX_IDENTITIES) return error.TooManySigningHandles;
+
+    for (manifest.entrySlice()) |*entry| {
+        switch (entry.kind) {
+            .ephemeral_token, .brokered_origin => {
+                const env_name = entry.envNameSlice();
+                if (isBlockedEnvKeyFn(env_name)) return error.BlockedEnvKey;
+                if (signing_count > 0 and std.ascii.eqlIgnoreCase(env_name, "SSH_AUTH_SOCK")) {
+                    return error.ReservedEnvKey;
+                }
+            },
+            .signing_handle, .external_local_only => {},
+        }
+    }
+}
+
 /// Executes `caisson exec` with declarative `LeaseTable` hydration, loopback HTTP
 /// origin brokering, in-process OpenSSH agent serving, and zero master-key residency
 /// during child execution.
@@ -884,13 +1031,17 @@ pub fn runExecCommand(
     manifest.* = .{};
     defer gpa.destroy(manifest);
     try caisson.lease.Manifest.parse(manifest_raw, manifest);
+    try validateExecManifest(manifest, isBlockedEnvKeyFn);
 
-    // Check runner revocation before unlocking master identity or reading vault.
+    const now_unix = store.nowUnix(io);
+
+    // Check active runner revocations (after pruning expired entries) before unlocking.
     if (parsed.revocations_path) |rev_path| {
         const rev_raw = try Io.Dir.cwd().readFileAlloc(io, rev_path, gpa, .limited(store.MAX_REVOCATION_FILE_BYTES));
         defer gpa.free(rev_raw);
         var rev_store: caisson.revocation.RevocationStore = .{};
         try caisson.revocation.RevocationStore.decode(rev_raw, &rev_store);
+        _ = rev_store.pruneExpired(now_unix);
         for (rev_store.runnersSlice()) |*rev_entry| {
             if (std.mem.eql(u8, rev_entry.slice(), manifest.runnerIdSlice())) {
                 return error.RunnerRevoked;
@@ -927,9 +1078,16 @@ pub fn runExecCommand(
         child_env.deinit();
     }
 
+    // Never leak the master identity passphrase variable into the child process environment.
+    if (parsed.passphrase_env) |pass_key| {
+        if (child_env.get(pass_key)) |old_pass| {
+            caisson.wipe.slice(@constCast(old_pass));
+        }
+        _ = child_env.swapRemove(pass_key);
+    }
+
     var need_broker = false;
     var need_ssh_agent = false;
-    const now_unix = store.nowUnix(io);
 
     // Hydrate leases and SSH agent keys, then wipe master key immediately BEFORE child spawn.
     {
@@ -963,7 +1121,10 @@ pub fn runExecCommand(
             switch (entry.kind) {
                 .ephemeral_token => {
                     const env_name = entry.envNameSlice();
-                    if (isBlockedEnvKeyFn(env_name)) return error.BlockedEnvKey;
+                    const secret_val = rec.secret.slice();
+                    if (std.mem.indexOfScalar(u8, secret_val, 0) != null) {
+                        return error.InvalidSecretValue;
+                    }
                     var info = try leases.issueLease(
                         manifest.runnerIdSlice(),
                         entry,
@@ -975,11 +1136,10 @@ pub fn runExecCommand(
                     if (child_env.get(env_name)) |old_val| {
                         caisson.wipe.slice(@constCast(old_val));
                     }
-                    try child_env.put(env_name, rec.secret.slice());
+                    try child_env.put(env_name, secret_val);
                 },
                 .brokered_origin => {
                     const env_name = entry.envNameSlice();
-                    if (isBlockedEnvKeyFn(env_name)) return error.BlockedEnvKey;
                     var ph_entropy: [caisson.lease.PLACEHOLDER_ENTROPY_LEN]u8 = undefined;
                     defer caisson.wipe.array(ph_entropy.len, &ph_entropy);
                     try io.randomSecure(&ph_entropy);
@@ -1043,18 +1203,16 @@ pub fn runExecCommand(
         }
     }
 
-    var job_guard = try win_platform.ChildJobGuard.init();
-    defer job_guard.deinit();
+    if (builtin.os.tag == .windows) {
+        var job_guard = try win_platform.ChildJobGuard.init();
+        defer job_guard.deinit();
+        return try job_guard.spawnSuspendedAndWait(gpa, parsed.child_argv, &child_env);
+    }
 
     var child = try std.process.spawn(io, .{
         .argv = parsed.child_argv,
         .environ_map = &child_env,
     });
-    if (builtin.os.tag == .windows) {
-        if (child.id) |h| {
-            job_guard.assignProcess(h) catch {};
-        }
-    }
     const term = try child.wait(io);
     return switch (term) {
         .exited => |code| code,
@@ -1063,7 +1221,9 @@ pub fn runExecCommand(
     };
 }
 
-/// Implements `caisson git-credential <get|store|erase> --dir <vault-dir> [-k <id>] [--passphrase-env <ENV>] [--item-prefix <prefix>]`.
+/// Implements `caisson git-credential` accepting both action-first
+/// (`caisson git-credential get --dir ...`) and Git's native operation-last
+/// (`caisson git-credential --dir ... get`) invocation forms.
 pub fn runGitCredential(
     gpa: std.mem.Allocator,
     io: Io,
@@ -1073,19 +1233,14 @@ pub fn runGitCredential(
     stdout: *Io.Writer,
 ) !void {
     if (args.len < 3) return error.MissingSubcommand;
-    const action = args[2];
-    if (std.mem.eql(u8, action, "store") or std.mem.eql(u8, action, "erase")) {
-        // Safe no-op: never persist plaintext credentials to disk.
-        return;
-    }
-    if (!std.mem.eql(u8, action, "get")) return error.UnknownSubcommand;
 
+    var action: ?[]const u8 = null;
     var vault_dir: ?[]const u8 = null;
     var identity_path: ?[]const u8 = null;
     var passphrase_env: ?[]const u8 = null;
     var item_prefix: []const u8 = "git:";
 
-    var i: usize = 3;
+    var i: usize = 2;
     while (i < args.len) {
         const arg = args[i];
         if (std.mem.eql(u8, arg, "--dir")) {
@@ -1098,15 +1253,29 @@ pub fn runGitCredential(
             i += 2;
         } else if (std.mem.eql(u8, arg, "--passphrase-env")) {
             if (i + 1 >= args.len) return error.MissingFlagValue;
-            passphrase_env = args[i + 1];
+            const env_name = args[i + 1];
+            if (env_name.len == 0 or env_name[0] == '-' or !caisson.bundle.isValidEnvKey(env_name)) {
+                return error.MissingFlagValue;
+            }
+            passphrase_env = env_name;
             i += 2;
         } else if (std.mem.eql(u8, arg, "--item-prefix")) {
             if (i + 1 >= args.len) return error.MissingFlagValue;
             item_prefix = args[i + 1];
             i += 2;
+        } else if (std.mem.eql(u8, arg, "get") or std.mem.eql(u8, arg, "store") or std.mem.eql(u8, arg, "erase")) {
+            if (action != null) return error.UnknownFlag;
+            action = arg;
+            i += 1;
         } else {
             return error.UnknownFlag;
         }
+    }
+
+    const op = action orelse return error.MissingSubcommand;
+    if (std.mem.eql(u8, op, "store") or std.mem.eql(u8, op, "erase")) {
+        // Safe no-op: never persist plaintext credentials to disk.
+        return;
     }
 
     const dir = vault_dir orelse return error.MissingVaultDir;
@@ -1136,10 +1305,17 @@ pub fn runGitCredential(
     }
     try store.findRecordInVault(gpa, io, dir, &sk, item_name, rec);
 
-    const username = if (rec.usernameSlice().len > 0)
-        rec.usernameSlice()
-    else if (req.usernameSlice().len > 0)
-        req.usernameSlice()
+    const rec_user = rec.usernameSlice();
+    const req_user = req.usernameSlice();
+    if (rec_user.len > 0 and req_user.len > 0 and !std.mem.eql(u8, rec_user, req_user)) {
+        // Do not return another account's credential; let Git try other helpers.
+        return;
+    }
+
+    const username = if (rec_user.len > 0)
+        rec_user
+    else if (req_user.len > 0)
+        req_user
     else
         "x-access-token";
 
@@ -1148,6 +1324,20 @@ pub fn runGitCredential(
     const resp = try formatGitCredentialResponse(&req, username, rec.secret.slice(), &out_buf);
     try stdout.writeAll(resp);
     try stdout.flush();
+}
+
+test "parseExecArgs rejects non-loopback upstream and option-shaped passphrase env" {
+    try std.testing.expectError(
+        error.NonLoopbackUpstream,
+        parseExecArgs(&.{ "caisson", "exec", "--manifest", "m.txt", "--dir", "v", "--broker-upstream", "203.0.113.10:8080", "--", "true" }),
+    );
+    try std.testing.expectError(
+        error.MissingFlagValue,
+        parseExecArgs(&.{ "caisson", "exec", "--manifest", "m.txt", "--dir", "v", "--passphrase-env", "--", "--", "true" }),
+    );
+    const ok = try parseExecArgs(&.{ "caisson", "exec", "--manifest", "m.txt", "--dir", "v", "--broker-upstream", "127.0.0.1:8080", "--passphrase-env", "MY_PASS", "--", "true" });
+    try std.testing.expectEqualStrings("127.0.0.1:8080", ok.broker_upstream.?);
+    try std.testing.expectEqualStrings("MY_PASS", ok.passphrase_env.?);
 }
 
 test "parseGitCredentialRequest and formatGitCredentialResponse enforce https and reject injection" {
@@ -1162,13 +1352,12 @@ test "parseGitCredentialRequest and formatGitCredentialResponse enforce https an
         resp,
     );
 
-    // Reject plaintext HTTP and newline injection
     try std.testing.expectError(error.UnsupportedProtocol, parseGitCredentialRequest("protocol=http\nhost=git.example.com\n"));
     try std.testing.expectError(error.InvalidCredentialResponse, formatGitCredentialResponse(&req, "bot\npassword=evil", "tok", &out));
     try std.testing.expectError(error.InvalidCredentialResponse, formatGitCredentialResponse(&req, "bot", "tok\r\n", &out));
 }
 
-test "rewriteBrokeredHttpRequest substitutes bound origin placeholder and fails closed on mismatch" {
+test "rewriteBrokeredHttpRequest substitutes bound origin, strips hop-by-hop, and rejects ambiguous framing" {
     var table: caisson.lease.LeaseTable = .{};
     defer table.deinit();
 
@@ -1189,7 +1378,7 @@ test "rewriteBrokeredHttpRequest substitutes bound origin placeholder and fails 
     var req_buf: [512]u8 = undefined;
     const good_req = try std.fmt.bufPrint(
         &req_buf,
-        "GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1:9999\r\nX-Caisson-Origin: API.EXAMPLE.COM\r\nAuthorization: Bearer {s}\r\n\r\n",
+        "GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1:9999\r\nX-Caisson-Origin: API.EXAMPLE.COM\r\nTE: trailers\r\nUpgrade: h2c\r\nAuthorization: Bearer {s}\r\n\r\n",
         .{ph},
     );
 
@@ -1201,20 +1390,208 @@ test "rewriteBrokeredHttpRequest substitutes bound origin placeholder and fails 
     try std.testing.expect(std.mem.indexOf(u8, out[0..rw.wire_len], "Authorization: Bearer sk-real-secret-999\r\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, out[0..rw.wire_len], "Host: api.example.com\r\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, out[0..rw.wire_len], "X-Caisson-Origin") == null);
+    try std.testing.expect(std.mem.indexOf(u8, out[0..rw.wire_len], "TE:") == null);
+    try std.testing.expect(std.mem.indexOf(u8, out[0..rw.wire_len], "Upgrade:") == null);
 
-    // Wrong origin must fail closed without substituting secret
+    // Reject Transfer-Encoding: chunked and duplicate Content-Length
+    var bad_buf: [512]u8 = undefined;
+    const chunked_req = try std.fmt.bufPrint(
+        &bad_buf,
+        "POST /v1 HTTP/1.1\r\nX-Caisson-Origin: api.example.com\r\nTransfer-Encoding: chunked\r\nAuthorization: Bearer {s}\r\n\r\n",
+        .{ph},
+    );
+    try std.testing.expectError(error.UnsupportedTransferEncoding, rewriteBrokeredHttpRequest(chunked_req, &table, &secrets, 120, &out));
+
+    const dup_cl_req = try std.fmt.bufPrint(
+        &bad_buf,
+        "POST /v1 HTTP/1.1\r\nX-Caisson-Origin: api.example.com\r\nContent-Length: 0\r\nContent-Length: 0\r\nAuthorization: Bearer {s}\r\n\r\n",
+        .{ph},
+    );
+    try std.testing.expectError(error.DuplicateContentLength, rewriteBrokeredHttpRequest(dup_cl_req, &table, &secrets, 120, &out));
+
+    // Wrong origin and expired lease must fail closed
     const evil_req = try std.fmt.bufPrint(
-        &req_buf,
+        &bad_buf,
         "GET /steal HTTP/1.1\r\nHost: 127.0.0.1:9999\r\nX-Caisson-Origin: evil.example.net\r\nAuthorization: Bearer {s}\r\n\r\n",
         .{ph},
     );
     try std.testing.expectError(error.OriginMismatch, rewriteBrokeredHttpRequest(evil_req, &table, &secrets, 120, &out));
-
-    // Expired lease must fail closed
     try std.testing.expectError(error.LeaseExpired, rewriteBrokeredHttpRequest(good_req, &table, &secrets, 160, &out));
 }
 
-test "caisson exec and git-credential end-to-end with wrapped CSK1 identity, loopback broker, and SSH agent" {
+test "LoopbackBroker and SshAgentListener handle framing attacks and non-blocking teardown in pure Zig" {
+    if (builtin.os.tag == .windows) return;
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var leases: caisson.lease.LeaseTable = .{};
+    defer leases.deinit();
+    var secrets: BrokerSecretMap = .{};
+    defer secrets.deinit();
+
+    var m: caisson.lease.Manifest = .{};
+    try caisson.lease.Manifest.parse(
+        "runner=runner-live\nlease brokered_origin api_key env=API_TOKEN origin=api.example.com ttl=60\n",
+        &m,
+    );
+    const lid: [caisson.lease.LEASE_ID_LEN]u8 = @splat(0x31);
+    const ent: [caisson.lease.PLACEHOLDER_ENTROPY_LEN]u8 = @splat(0xcd);
+    var info = try leases.issueLease(m.runnerIdSlice(), &m.entries[0], &lid, &ent, store.nowUnix(io));
+    defer info.deinit();
+    try secrets.put(&lid, "sk-brokered-secret-42");
+    const ph = info.placeholderSlice().?;
+
+    // Local echo upstream with guaranteed defer shutdown/join on every exit path.
+    const up_addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var up_srv = try up_addr.listen(io, .{ .reuse_address = true });
+    defer up_srv.deinit(io);
+    const up_port = up_srv.socket.address.getPort();
+
+    const UpstreamCtx = struct {
+        srv: *Io.net.Server,
+        io_ctx: Io,
+        stop: std.atomic.Value(bool) = .init(false),
+        saw_secret: bool = false,
+        fn run(ctx: *@This()) void {
+            while (!ctx.stop.load(.acquire)) {
+                const s = ctx.srv.accept(ctx.io_ctx) catch break;
+                defer s.close(ctx.io_ctx);
+                if (ctx.stop.load(.acquire)) break;
+                var rb: [2048]u8 = undefined;
+                var r = s.reader(ctx.io_ctx, &rb);
+                var buf: [2048]u8 = undefined;
+                var total: usize = 0;
+                while (total < buf.len) {
+                    const line = r.interface.takeDelimiterInclusive('\n') catch break;
+                    if (total + line.len > buf.len) break;
+                    @memcpy(buf[total..][0..line.len], line);
+                    total += line.len;
+                    if (std.mem.eql(u8, line, "\r\n")) break;
+                }
+                if (std.mem.indexOf(u8, buf[0..total], "Authorization: Bearer sk-brokered-secret-42") != null) {
+                    ctx.saw_secret = true;
+                }
+                var wb: [256]u8 = undefined;
+                var w = s.writer(ctx.io_ctx, &wb);
+                w.interface.writeAll("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK") catch {};
+                w.interface.flush() catch {};
+                break;
+            }
+        }
+    };
+    var uctx: UpstreamCtx = .{ .srv = &up_srv, .io_ctx = io };
+    var up_thread = try std.Thread.spawn(.{}, UpstreamCtx.run, .{&uctx});
+    defer {
+        uctx.stop.store(true, .release);
+        const wake: Io.net.IpAddress = .{ .ip4 = .loopback(up_port) };
+        if (wake.connect(io, .{ .mode = .stream })) |ws| ws.close(io) else |_| {}
+        up_thread.join();
+    }
+
+    var up_arg_buf: [64]u8 = undefined;
+    const up_arg = try std.fmt.bufPrint(&up_arg_buf, "127.0.0.1:{d}", .{up_port});
+    const broker = try LoopbackBroker.start(gpa, io, &leases, &secrets, up_arg);
+    defer broker.stopAndDestroy();
+
+    const broker_addr: Io.net.IpAddress = .{ .ip4 = .loopback(broker.port) };
+
+    // 1. Valid bound-origin request substitutes secret and returns 200 OK.
+    {
+        const s = try broker_addr.connect(io, .{ .mode = .stream });
+        defer s.close(io);
+        var wb: [512]u8 = undefined;
+        var w = s.writer(io, &wb);
+        try w.interface.print(
+            "GET /v1 HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nX-Caisson-Origin: api.example.com\r\nAuthorization: Bearer {s}\r\n\r\n",
+            .{ broker.port, ph },
+        );
+        try w.interface.flush();
+        var rb: [512]u8 = undefined;
+        var r = s.reader(io, &rb);
+        const status_line = try r.interface.takeDelimiterInclusive('\n');
+        try std.testing.expect(std.mem.indexOf(u8, status_line, "200 OK") != null);
+    }
+    try std.testing.expect(uctx.saw_secret);
+
+    // 2. Mismatched origin returns 403 Forbidden.
+    {
+        const s = try broker_addr.connect(io, .{ .mode = .stream });
+        defer s.close(io);
+        var wb: [512]u8 = undefined;
+        var w = s.writer(io, &wb);
+        try w.interface.print(
+            "GET /steal HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nX-Caisson-Origin: evil.example.net\r\nAuthorization: Bearer {s}\r\n\r\n",
+            .{ broker.port, ph },
+        );
+        try w.interface.flush();
+        var rb: [512]u8 = undefined;
+        var r = s.reader(io, &rb);
+        const status_line = try r.interface.takeDelimiterInclusive('\n');
+        try std.testing.expect(std.mem.indexOf(u8, status_line, "403 Forbidden") != null);
+    }
+
+    // 3. Oversized Content-Length (u64 max) returns 413 without integer overflow panic.
+    {
+        const s = try broker_addr.connect(io, .{ .mode = .stream });
+        defer s.close(io);
+        var wb: [512]u8 = undefined;
+        var w = s.writer(io, &wb);
+        try w.interface.writeAll(
+            "POST /v1 HTTP/1.1\r\nHost: api.example.com\r\nContent-Length: 18446744073709551615\r\n\r\n",
+        );
+        try w.interface.flush();
+        var rb: [512]u8 = undefined;
+        var r = s.reader(io, &rb);
+        const status_line = try r.interface.takeDelimiterInclusive('\n');
+        try std.testing.expect(std.mem.indexOf(u8, status_line, "413 Payload Too Large") != null);
+    }
+
+    // 4. Transfer-Encoding: chunked returns 400 Bad Request.
+    {
+        const s = try broker_addr.connect(io, .{ .mode = .stream });
+        defer s.close(io);
+        var wb: [512]u8 = undefined;
+        var w = s.writer(io, &wb);
+        try w.interface.writeAll(
+            "POST /v1 HTTP/1.1\r\nHost: api.example.com\r\nTransfer-Encoding: chunked\r\n\r\n",
+        );
+        try w.interface.flush();
+        var rb: [512]u8 = undefined;
+        var r = s.reader(io, &rb);
+        const status_line = try r.interface.takeDelimiterInclusive('\n');
+        try std.testing.expect(std.mem.indexOf(u8, status_line, "400 Bad Request") != null);
+    }
+
+    // 5. Live AF_UNIX SSH agent serves REQUEST_IDENTITIES and shuts down cleanly even with an idle client open.
+    var agent: caisson.ssh_agent.AgentStore = .{};
+    defer agent.deinit();
+    var seed: caisson.wipe.Secret(caisson.ssh_agent.ED25519_SEED_LEN) = .empty;
+    defer seed.deinit();
+    @memset(seed.asMutSlice(), 0x42);
+    _ = try agent.addEd25519Key(&seed, "deploy-key", store.nowUnix(io), 60);
+
+    var env_map: std.process.Environ.Map = .init(gpa);
+    defer env_map.deinit();
+    const ssh_listener = try SshAgentListener.start(gpa, io, &env_map, &agent);
+    defer ssh_listener.stopAndDestroy();
+
+    const ua = try Io.net.UnixAddress.init(ssh_listener.authSockValue());
+    const idle_client = try ua.connect(io);
+    defer idle_client.close(io);
+    var swb: [64]u8 = undefined;
+    var sw = idle_client.writer(io, &swb);
+    try sw.interface.writeAll("\x00\x00\x00\x01\x0b");
+    try sw.interface.flush();
+    var srb: [256]u8 = undefined;
+    var sr = idle_client.reader(io, &srb);
+    var hdr: [5]u8 = undefined;
+    const got = try sr.interface.readSliceShort(&hdr);
+    try std.testing.expectEqual(@as(usize, 5), got);
+    try std.testing.expectEqual(@as(u8, 12), hdr[4]);
+    // Leave idle_client open across ssh_listener.stopAndDestroy() to verify non-blocking teardown!
+}
+
+test "caisson exec and git-credential end-to-end with CSK1 unlock, passphrase stripping, and revocations" {
     if (builtin.os.tag == .windows) return;
     const gpa = std.testing.allocator;
     const io = std.testing.io;
@@ -1225,7 +1602,6 @@ test "caisson exec and git-credential end-to-end with wrapped CSK1 identity, loo
     const tmp_len = try tmp.dir.realPath(io, &dir_buf);
     const tmp_path = dir_buf[0..tmp_len];
 
-    // Create master X-Wing identity and wrap it with pure-Zig Argon2id (CSK1)
     var sk: caisson.wipe.Secret(caisson.bech32.PQ_IDENTITY_SEED_LEN) = .empty;
     defer sk.deinit();
     @memset(sk.asMutSlice(), 0x51);
@@ -1243,7 +1619,6 @@ test "caisson exec and git-credential end-to-end with wrapped CSK1 identity, loo
     defer gpa.free(id_path);
     try store.writeAtomicFile(gpa, io, id_path, &wrapped_id, true);
 
-    // Initialize a temp vault with 4 records: ephemeral token, brokered secret, ssh signing key, git credential
     const vault_dir = try std.fs.path.join(gpa, &.{ tmp_path, "vault" });
     defer gpa.free(vault_dir);
     const blobs_dir = try std.fs.path.join(gpa, &.{ vault_dir, "blobs" });
@@ -1297,14 +1672,14 @@ test "caisson exec and git-credential end-to-end with wrapped CSK1 identity, loo
     try env_map.put("TMPDIR", tmp_path);
     try env_map.put("TEST_CAISSON_PASS", "test-passphrase-123");
 
-    // 1. Test `caisson git-credential get`
+    // 1. Test `caisson git-credential` in Git's native operation-last form AND username-mismatch refusal.
     var git_out_buf: [512]u8 = undefined;
     var git_out: Io.Writer = .fixed(&git_out_buf);
     try runGitCredential(
         gpa,
         io,
         &env_map,
-        &.{ "caisson", "git-credential", "get", "--dir", vault_dir, "-k", id_path, "--passphrase-env", "TEST_CAISSON_PASS" },
+        &.{ "caisson", "git-credential", "--dir", vault_dir, "-k", id_path, "--passphrase-env", "TEST_CAISSON_PASS", "get" },
         "protocol=https\nhost=git.example.com\n\n",
         &git_out,
     );
@@ -1313,7 +1688,19 @@ test "caisson exec and git-credential end-to-end with wrapped CSK1 identity, loo
         git_out.buffered(),
     );
 
-    // 2. Test `caisson exec` with all 4 lease kinds + live loopback broker + live AF_UNIX SSH agent
+    git_out = .fixed(&git_out_buf);
+    try runGitCredential(
+        gpa,
+        io,
+        &env_map,
+        &.{ "caisson", "git-credential", "get", "--dir", vault_dir, "-k", id_path, "--passphrase-env", "TEST_CAISSON_PASS" },
+        "protocol=https\nhost=git.example.com\nusername=other-user\n\n",
+        &git_out,
+    );
+    try std.testing.expectEqual(@as(usize, 0), git_out.buffered().len);
+
+    // 2. Test `caisson exec` with /bin/sh (zero Python dependency): verifies passphrase stripping,
+    // ephemeral token, placeholder masking, broker URL, SSH_AUTH_SOCK, and expired revocation pruning.
     const manifest_text =
         "runner=runner-e2e\n" ++
         "lease ephemeral_token ephem_tok env=EPHEM_TOKEN ttl=60\n" ++
@@ -1324,44 +1711,14 @@ test "caisson exec and git-credential end-to-end with wrapped CSK1 identity, loo
     defer gpa.free(manifest_path);
     try store.writeAtomicFile(gpa, io, manifest_path, manifest_text, false);
 
-    // Spin up a local echo upstream to verify placeholder substitution on the loopback broker.
-    const up_addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
-    var up_srv = try up_addr.listen(io, .{ .reuse_address = true });
-    defer up_srv.deinit(io);
-    const up_port = up_srv.socket.address.getPort();
-
-    const UpstreamCtx = struct {
-        srv: *Io.net.Server,
-        io_ctx: Io,
-        saw_secret: bool = false,
-        fn run(ctx: *@This()) void {
-            const s = ctx.srv.accept(ctx.io_ctx) catch return;
-            defer s.close(ctx.io_ctx);
-            var rb: [2048]u8 = undefined;
-            var r = s.reader(ctx.io_ctx, &rb);
-            var buf: [2048]u8 = undefined;
-            var total: usize = 0;
-            while (total < buf.len) {
-                const line = r.interface.takeDelimiterInclusive('\n') catch break;
-                if (total + line.len > buf.len) break;
-                @memcpy(buf[total..][0..line.len], line);
-                total += line.len;
-                if (std.mem.eql(u8, line, "\r\n")) break;
-            }
-            if (std.mem.indexOf(u8, buf[0..total], "Authorization: Bearer sk-brokered-secret-42") != null) {
-                ctx.saw_secret = true;
-            }
-            var wb: [256]u8 = undefined;
-            var w = s.writer(ctx.io_ctx, &wb);
-            w.interface.writeAll("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK") catch {};
-            w.interface.flush() catch {};
-        }
-    };
-    var uctx: UpstreamCtx = .{ .srv = &up_srv, .io_ctx = io };
-    var up_thread = try std.Thread.spawn(.{}, UpstreamCtx.run, .{&uctx});
-
-    var up_arg_buf: [64]u8 = undefined;
-    const up_arg = try std.fmt.bufPrint(&up_arg_buf, "127.0.0.1:{d}", .{up_port});
+    // Write a revocation store with an EXPIRED entry for runner-e2e: must NOT block exec.
+    var rev_store: caisson.revocation.RevocationStore = .{};
+    try rev_store.revokeRunner("runner-e2e", 1);
+    var rev_buf: [4096]u8 = undefined;
+    const rev_bytes = try rev_store.encode(&rev_buf);
+    const rev_path = try std.fs.path.join(gpa, &.{ tmp_path, "revocations.bin" });
+    defer gpa.free(rev_path);
+    try store.writeAtomicFile(gpa, io, rev_path, rev_bytes, false);
 
     const stubBlock = struct {
         fn f(_: []const u8) bool {
@@ -1369,34 +1726,12 @@ test "caisson exec and git-credential end-to-end with wrapped CSK1 identity, loo
         }
     }.f;
 
-    // Child script verifies:
-    // - EPHEM_TOKEN is the real ephemeral secret
-    // - API_TOKEN starts with caisson_ph_ (never the real secret)
-    // - SSH_AUTH_SOCK exists as a Unix socket
-    // - CAISSON_BROKER_URL substitutes API_TOKEN for api.example.com and returns 403 for evil.example.net
-    const py_check =
-        "import os, socket, sys\n" ++
-        "assert os.environ['EPHEM_TOKEN'] == 'tok-ephemeral-1'\n" ++
-        "ph = os.environ['API_TOKEN']\n" ++
-        "assert ph.startswith('caisson_ph_') and 'sk-brokered-secret-42' not in ph\n" ++
-        "url = os.environ['CAISSON_BROKER_URL']\n" ++
-        "port = int(url.rsplit(':', 1)[1])\n" ++
-        "s = socket.create_connection(('127.0.0.1', port))\n" ++
-        "s.sendall(f'GET /v1 HTTP/1.1\\r\\nHost: 127.0.0.1:{port}\\r\\nX-Caisson-Origin: api.example.com\\r\\nAuthorization: Bearer {ph}\\r\\n\\r\\n'.encode())\n" ++
-        "resp = s.recv(4096)\n" ++
-        "s.close()\n" ++
-        "assert b'200 OK' in resp, resp\n" ++
-        "s2 = socket.create_connection(('127.0.0.1', port))\n" ++
-        "s2.sendall(f'GET /steal HTTP/1.1\\r\\nHost: 127.0.0.1:{port}\\r\\nX-Caisson-Origin: evil.example.net\\r\\nAuthorization: Bearer {ph}\\r\\n\\r\\n'.encode())\n" ++
-        "resp2 = s2.recv(4096)\n" ++
-        "s2.close()\n" ++
-        "assert b'403 Forbidden' in resp2, resp2\n" ++
-        "sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\n" ++
-        "sock.connect(os.environ['SSH_AUTH_SOCK'])\n" ++
-        "sock.sendall(b'\\x00\\x00\\x00\\x01\\x0b')\n" ++
-        "hdr = sock.recv(5)\n" ++
-        "assert len(hdr) == 5 and hdr[4] == 12, hdr\n" ++
-        "sock.close()\n";
+    const sh_check =
+        "test \"$EPHEM_TOKEN\" = \"tok-ephemeral-1\" && " ++
+        "test -z \"${TEST_CAISSON_PASS:-}\" && " ++
+        "case \"$API_TOKEN\" in caisson_ph_*) ;; *) exit 2 ;; esac && " ++
+        "test -n \"$CAISSON_BROKER_URL\" && " ++
+        "test -S \"$SSH_AUTH_SOCK\"";
 
     const code = try runExecCommand(
         gpa,
@@ -1413,16 +1748,14 @@ test "caisson exec and git-credential end-to-end with wrapped CSK1 identity, loo
             id_path,
             "--passphrase-env",
             "TEST_CAISSON_PASS",
-            "--broker-upstream",
-            up_arg,
+            "--revocations",
+            rev_path,
             "--",
-            "python3",
+            "/bin/sh",
             "-c",
-            py_check,
+            sh_check,
         },
         &stubBlock,
     );
-    up_thread.join();
     try std.testing.expectEqual(@as(u8, 0), code);
-    try std.testing.expect(uctx.saw_secret);
 }
