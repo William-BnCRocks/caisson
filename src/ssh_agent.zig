@@ -41,6 +41,7 @@ pub const Error = error{
     InvalidTtl,
     TooManyPrincipals,
     EmptyPrincipals,
+    UnsupportedCriticalOption,
     OutputTooSmall,
     OverlappingBuffers,
     StoreFull,
@@ -70,6 +71,13 @@ fn isPrintableAscii(s: []const u8, max_len: usize) bool {
         if (c < 0x20 or c > 0x7e) return false;
     }
     return true;
+}
+
+fn keyPairFromSeed(seed: *const wipe.Secret(ED25519_SEED_LEN)) Error!Ed25519.KeyPair {
+    var seed_copy: [ED25519_SEED_LEN]u8 = undefined;
+    defer wipe.array(ED25519_SEED_LEN, &seed_copy);
+    @memcpy(&seed_copy, seed.asSlice());
+    return Ed25519.KeyPair.generateDeterministic(seed_copy) catch return error.InvalidKey;
 }
 
 const WireWriter = struct {
@@ -146,11 +154,12 @@ const WireReader = struct {
 };
 
 /// Encodes a 32-byte Ed25519 public key into the 51-byte OpenSSH wire blob:
-/// `string "ssh-ed25519" || string pk[32]`.
+/// `string "ssh-ed25519" || string pk[32]`. Safe when `pk` aliases `out`.
 pub fn encodeEd25519PublicKeyBlob(pk: *const [ED25519_PK_LEN]u8, out: *[ED25519_PUBKEY_BLOB_LEN]u8) void {
+    const pk_copy = pk.*;
     var w: WireWriter = .{ .buf = out };
     w.writeString(ED25519_KEY_TYPE) catch unreachable;
-    w.writeString(pk) catch unreachable;
+    w.writeString(&pk_copy) catch unreachable;
     std.debug.assert(w.pos == ED25519_PUBKEY_BLOB_LEN);
 }
 
@@ -165,11 +174,12 @@ pub fn decodeEd25519PublicKeyBlob(blob: []const u8) Error![ED25519_PK_LEN]u8 {
 }
 
 /// Encodes a 64-byte Ed25519 signature into the 79-byte OpenSSH signature wire blob:
-/// `string "ssh-ed25519" || string sig[64]`.
+/// `string "ssh-ed25519" || string sig[64]`. Safe when `sig` aliases `out`.
 pub fn encodeEd25519SignatureBlob(sig: *const [ED25519_SIG_LEN]u8, out: *[ED25519_SIG_BLOB_LEN]u8) void {
+    const sig_copy = sig.*;
     var w: WireWriter = .{ .buf = out };
     w.writeString(ED25519_KEY_TYPE) catch unreachable;
-    w.writeString(sig) catch unreachable;
+    w.writeString(&sig_copy) catch unreachable;
     std.debug.assert(w.pos == ED25519_SIG_BLOB_LEN);
 }
 
@@ -204,6 +214,79 @@ pub const VerifiedCert = struct {
     }
 };
 
+const ParsedCert = struct {
+    serial: u64,
+    user_pk: [ED25519_PK_LEN]u8,
+    key_id: []const u8,
+    principals_raw: []const u8,
+    valid_after: u64,
+    valid_before: u64,
+    ca_pk: [ED25519_PK_LEN]u8,
+    signed_prefix_end: usize,
+    sig_bytes: [ED25519_SIG_LEN]u8,
+};
+
+fn parseCertStructure(cert_blob: []const u8) Error!ParsedCert {
+    var r: WireReader = .{ .buf = cert_blob };
+    const ctype = try r.readString();
+    if (!std.mem.eql(u8, ctype, ED25519_CERT_TYPE)) return error.InvalidFormat;
+
+    const nonce = try r.readString();
+    if (nonce.len == 0) return error.InvalidFormat;
+
+    const user_pk = try r.readString();
+    if (user_pk.len != ED25519_PK_LEN) return error.InvalidFormat;
+
+    const serial = try r.readU64();
+    const cert_type = try r.readU32();
+    if (cert_type != SSH_CERT_TYPE_USER) return error.InvalidFormat;
+
+    const key_id = try r.readString();
+    if (!isPrintableAscii(key_id, MAX_KEY_ID_LEN)) return error.InvalidIdentifier;
+
+    const principals_raw = try r.readString();
+    var pr: WireReader = .{ .buf = principals_raw };
+    var principal_count: usize = 0;
+    while (pr.remaining() > 0) {
+        principal_count += 1;
+        if (principal_count > MAX_PRINCIPALS) return error.TooManyPrincipals;
+        const p = try pr.readString();
+        if (!isPrintableAscii(p, MAX_PRINCIPAL_LEN)) return error.InvalidIdentifier;
+    }
+    if (principal_count == 0) return error.EmptyPrincipals;
+
+    const valid_after = try r.readU64();
+    const valid_before = try r.readU64();
+    if (valid_before <= valid_after) return error.InvalidTtl;
+    if (valid_before - valid_after > MAX_CERT_TTL_SECS) return error.InvalidTtl;
+
+    const critical_options = try r.readString();
+    if (critical_options.len != 0) return error.UnsupportedCriticalOption;
+
+    _ = try r.readString(); // extensions
+    _ = try r.readString(); // reserved
+
+    const sig_key_blob = try r.readString();
+    const ca_pk = try decodeEd25519PublicKeyBlob(sig_key_blob);
+    const signed_prefix_end = r.pos;
+
+    const sig_blob = try r.readString();
+    if (r.remaining() != 0) return error.InvalidFormat;
+    const sig_bytes = try decodeEd25519SignatureBlob(sig_blob);
+
+    return .{
+        .serial = serial,
+        .user_pk = user_pk[0..ED25519_PK_LEN].*,
+        .key_id = key_id,
+        .principals_raw = principals_raw,
+        .valid_after = valid_after,
+        .valid_before = valid_before,
+        .ca_pk = ca_pk,
+        .signed_prefix_end = signed_prefix_end,
+        .sig_bytes = sig_bytes,
+    };
+}
+
 /// Signs a short-lived OpenSSH `ssh-ed25519-cert-v01@openssh.com` user certificate
 /// using `ca_seed` (pure-Zig Ed25519). Enforces bounded TTL (`<= MAX_CERT_TTL_SECS`)
 /// and wipes all ephemeral CA keypair material before returning.
@@ -231,9 +314,7 @@ pub fn signUserCertDeterministic(
     if (params.valid_before <= params.valid_after) return error.InvalidTtl;
     if (params.valid_before - params.valid_after > MAX_CERT_TTL_SECS) return error.InvalidTtl;
 
-    var ca_kp = Ed25519.KeyPair.generateDeterministic(ca_seed.asSlice()[0..ED25519_SEED_LEN].*) catch {
-        return error.InvalidKey;
-    };
+    var ca_kp = try keyPairFromSeed(ca_seed);
     defer wipe.slice(std.mem.asBytes(&ca_kp));
 
     var principals_buf: [MAX_PRINCIPALS * (4 + MAX_PRINCIPAL_LEN)]u8 = undefined;
@@ -272,6 +353,7 @@ pub fn signUserCertDeterministic(
 
 /// Strictly verifies an OpenSSH `ssh-ed25519-cert-v01@openssh.com` user certificate
 /// against `ca_pk`, `expected_principal`, and `now_unix` (strict Ed25519 verification).
+/// Rejects unsupported critical options and lifetimes exceeding `MAX_CERT_TTL_SECS`.
 pub fn verifyUserCert(
     cert_blob: []const u8,
     ca_pk: *const [ED25519_PK_LEN]u8,
@@ -280,74 +362,37 @@ pub fn verifyUserCert(
 ) Error!VerifiedCert {
     if (!isPrintableAscii(expected_principal, MAX_PRINCIPAL_LEN)) return error.InvalidIdentifier;
 
-    var r: WireReader = .{ .buf = cert_blob };
-    const ctype = try r.readString();
-    if (!std.mem.eql(u8, ctype, ED25519_CERT_TYPE)) return error.InvalidFormat;
+    const parsed = try parseCertStructure(cert_blob);
 
-    const nonce = try r.readString();
-    if (nonce.len == 0) return error.InvalidFormat;
-
-    const user_pk = try r.readString();
-    if (user_pk.len != ED25519_PK_LEN) return error.InvalidFormat;
-
-    const serial = try r.readU64();
-    const cert_type = try r.readU32();
-    if (cert_type != SSH_CERT_TYPE_USER) return error.InvalidFormat;
-
-    const key_id = try r.readString();
-    if (!isPrintableAscii(key_id, MAX_KEY_ID_LEN)) return error.InvalidIdentifier;
-
-    const principals_raw = try r.readString();
-    var pr: WireReader = .{ .buf = principals_raw };
-    var principal_count: usize = 0;
-    var principal_matched = false;
-    while (pr.remaining() > 0) {
-        principal_count += 1;
-        if (principal_count > MAX_PRINCIPALS) return error.TooManyPrincipals;
-        const p = try pr.readString();
-        if (!isPrintableAscii(p, MAX_PRINCIPAL_LEN)) return error.InvalidIdentifier;
-        if (std.mem.eql(u8, p, expected_principal)) {
-            principal_matched = true;
-        }
-    }
-    if (principal_count == 0) return error.EmptyPrincipals;
-
-    const valid_after = try r.readU64();
-    const valid_before = try r.readU64();
-    if (valid_before <= valid_after) return error.InvalidTtl;
-
-    _ = try r.readString(); // critical options
-    _ = try r.readString(); // extensions
-    _ = try r.readString(); // reserved
-
-    const sig_key_blob = try r.readString();
-    const parsed_ca_pk = try decodeEd25519PublicKeyBlob(sig_key_blob);
-    const signed_prefix_end = r.pos;
-
-    const sig_blob = try r.readString();
-    if (r.remaining() != 0) return error.InvalidFormat;
-    const sig_bytes = try decodeEd25519SignatureBlob(sig_blob);
-
-    if (!std.crypto.timing_safe.eql([ED25519_PK_LEN]u8, parsed_ca_pk, ca_pk.*)) {
+    if (!std.crypto.timing_safe.eql([ED25519_PK_LEN]u8, parsed.ca_pk, ca_pk.*)) {
         return error.CaKeyMismatch;
     }
 
     const pk_obj = Ed25519.PublicKey.fromBytes(ca_pk.*) catch return error.InvalidKey;
-    const sig_obj = Ed25519.Signature.fromBytes(sig_bytes);
-    sig_obj.verifyStrict(cert_blob[0..signed_prefix_end], pk_obj) catch return error.SignatureInvalid;
+    const sig_obj = Ed25519.Signature.fromBytes(parsed.sig_bytes);
+    sig_obj.verifyStrict(cert_blob[0..parsed.signed_prefix_end], pk_obj) catch return error.SignatureInvalid;
 
-    if (now_unix < valid_after) return error.CertNotYetValid;
-    if (now_unix >= valid_before) return error.CertExpired;
+    if (now_unix < parsed.valid_after) return error.CertNotYetValid;
+    if (now_unix >= parsed.valid_before) return error.CertExpired;
+
+    var pr: WireReader = .{ .buf = parsed.principals_raw };
+    var principal_matched = false;
+    while (pr.remaining() > 0) {
+        const p = try pr.readString();
+        if (std.mem.eql(u8, p, expected_principal)) {
+            principal_matched = true;
+        }
+    }
     if (!principal_matched) return error.PrincipalMismatch;
 
     var out: VerifiedCert = .{
-        .serial = serial,
-        .user_pk = user_pk[0..ED25519_PK_LEN].*,
-        .valid_after = valid_after,
-        .valid_before = valid_before,
-        .key_id_len = @intCast(key_id.len),
+        .serial = parsed.serial,
+        .user_pk = parsed.user_pk,
+        .valid_after = parsed.valid_after,
+        .valid_before = parsed.valid_before,
+        .key_id_len = @intCast(parsed.key_id.len),
     };
-    @memcpy(out.key_id[0..key_id.len], key_id);
+    @memcpy(out.key_id[0..parsed.key_id.len], parsed.key_id);
     return out;
 }
 
@@ -383,15 +428,18 @@ const IdentitySlot = struct {
 
 /// Zero-heap, sans-IO OpenSSH `ssh-agent` protocol engine.
 /// Holds bounded-TTL Ed25519 signing seeds (raw `ssh-ed25519` or cert-backed
-/// `ssh-ed25519-cert-v01@openssh.com`), answers `REQUEST_IDENTITIES` and
-/// `SIGN_REQUEST` frames, and refuses mutating or unknown agent requests.
+/// `ssh-ed25519-cert-v01@openssh.com`), enforces a monotonic clock watermark so
+/// backward clock steps cannot revive expired keys, answers `REQUEST_IDENTITIES`
+/// and `SIGN_REQUEST` frames, and refuses mutating or unknown agent requests.
 pub const AgentStore = struct {
     slots: [MAX_IDENTITIES]IdentitySlot = @splat(.{}),
     active_count: usize = 0,
+    last_seen_unix: u64 = 0,
 
     pub fn deinit(self: *AgentStore) void {
         for (&self.slots) |*s| s.clear();
         self.active_count = 0;
+        self.last_seen_unix = 0;
     }
 
     pub fn assertInvariants(self: *const AgentStore) void {
@@ -421,6 +469,8 @@ pub const AgentStore = struct {
         var buf8: [8]u8 = undefined;
         std.mem.writeInt(u64, &buf8, @intCast(self.active_count), .little);
         h.update(&buf8);
+        std.mem.writeInt(u64, &buf8, self.last_seen_unix, .little);
+        h.update(&buf8);
         for (&self.slots) |*s| {
             h.update(&.{@intFromBool(s.active)});
             if (!s.active) continue;
@@ -444,9 +494,7 @@ pub const AgentStore = struct {
         now_unix: u64,
         ttl_secs: u64,
     ) Error![ED25519_PUBKEY_BLOB_LEN]u8 {
-        var kp = Ed25519.KeyPair.generateDeterministic(seed.asSlice()[0..ED25519_SEED_LEN].*) catch {
-            return error.InvalidKey;
-        };
+        var kp = try keyPairFromSeed(seed);
         defer wipe.slice(std.mem.asBytes(&kp));
 
         var pub_blob: [ED25519_PUBKEY_BLOB_LEN]u8 = undefined;
@@ -456,7 +504,8 @@ pub const AgentStore = struct {
     }
 
     /// Registers a bounded-TTL Ed25519 identity backed by an OpenSSH certificate blob
-    /// (`ssh-ed25519-cert-v01@openssh.com`). Verifies the cert's embedded public key matches `seed`.
+    /// (`ssh-ed25519-cert-v01@openssh.com`). Validates the full certificate structure
+    /// through the signature and verifies the embedded public key matches `seed`.
     pub fn addCertifiedKey(
         self: *AgentStore,
         seed: *const wipe.Secret(ED25519_SEED_LEN),
@@ -465,19 +514,11 @@ pub const AgentStore = struct {
         now_unix: u64,
         ttl_secs: u64,
     ) Error!void {
-        var kp = Ed25519.KeyPair.generateDeterministic(seed.asSlice()[0..ED25519_SEED_LEN].*) catch {
-            return error.InvalidKey;
-        };
+        var kp = try keyPairFromSeed(seed);
         defer wipe.slice(std.mem.asBytes(&kp));
 
-        // Verify cert_blob is an ssh-ed25519-cert-v01@openssh.com whose embedded user_pk matches seed
-        var r: WireReader = .{ .buf = cert_blob };
-        const ctype = try r.readString();
-        if (!std.mem.eql(u8, ctype, ED25519_CERT_TYPE)) return error.InvalidFormat;
-        _ = try r.readString(); // nonce
-        const cert_pk = try r.readString();
-        if (cert_pk.len != ED25519_PK_LEN) return error.InvalidFormat;
-        if (!std.crypto.timing_safe.eql([ED25519_PK_LEN]u8, cert_pk[0..ED25519_PK_LEN].*, kp.public_key.bytes)) {
+        const parsed = try parseCertStructure(cert_blob);
+        if (!std.crypto.timing_safe.eql([ED25519_PK_LEN]u8, parsed.user_pk, kp.public_key.bytes)) {
             return error.InvalidKey;
         }
 
@@ -542,11 +583,14 @@ pub const AgentStore = struct {
         return false;
     }
 
-    /// Wipes and removes all identities whose `expires_at <= now_unix`.
+    /// Advances the monotonic clock watermark to `max(last_seen_unix, now_unix)`
+    /// and wipes all identities whose `expires_at <= effective_now`.
     pub fn pruneExpired(self: *AgentStore, now_unix: u64) usize {
+        if (now_unix > self.last_seen_unix) self.last_seen_unix = now_unix;
+        const effective_now = self.last_seen_unix;
         var pruned: usize = 0;
         for (&self.slots) |*s| {
-            if (s.active and now_unix >= s.expires_at) {
+            if (s.active and effective_now >= s.expires_at) {
                 s.clear();
                 self.active_count -= 1;
                 pruned += 1;
@@ -557,9 +601,14 @@ pub const AgentStore = struct {
 
     /// Handles one length-prefixed OpenSSH `ssh-agent` request frame (`uint32 len || byte type || payload`)
     /// and writes the length-prefixed response frame into `out`.
-    /// Unknown, mutating, expired, or malformed requests fail closed with `SSH_AGENT_FAILURE`.
+    /// Transport framing errors (`request_frame.len < 4`, `body_len == 0` or `> MAX_AGENT_MSG_LEN`,
+    /// or `request_frame.len != 4 + body_len`) return `error.InvalidFormat` / `error.MessageTooLarge`
+    /// for the transport layer; well-framed unknown, mutating, expired, or malformed payloads
+    /// fail closed with an `SSH_AGENT_FAILURE` response frame.
+    /// Advances the store's monotonic clock watermark and wipes expired slots so backward clock
+    /// steps cannot revive an expired identity.
     pub fn handleFrame(
-        self: *const AgentStore,
+        self: *AgentStore,
         request_frame: []const u8,
         now_unix: u64,
         out: []u8,
@@ -572,6 +621,9 @@ pub const AgentStore = struct {
         if (body_len == 0 or body_len > MAX_AGENT_MSG_LEN) return error.MessageTooLarge;
         if (request_frame.len != 4 + body_len) return error.InvalidFormat;
 
+        _ = self.pruneExpired(now_unix);
+        const effective_now = self.last_seen_unix;
+
         const body = request_frame[4..];
         var r: WireReader = .{ .buf = body };
         const msg_type = try r.readU8();
@@ -579,7 +631,7 @@ pub const AgentStore = struct {
         switch (msg_type) {
             SSH_AGENTC_REQUEST_IDENTITIES => {
                 if (r.remaining() != 0) return writeFailureFrame(out);
-                return self.writeIdentitiesAnswer(now_unix, out);
+                return self.writeIdentitiesAnswer(effective_now, out);
             },
             SSH_AGENTC_SIGN_REQUEST => {
                 const key_blob = r.readString() catch return writeFailureFrame(out);
@@ -598,13 +650,11 @@ pub const AgentStore = struct {
                 }
                 const idx = matched_idx orelse return writeFailureFrame(out);
                 const slot = &self.slots[idx];
-                if (now_unix < slot.issued_at or now_unix >= slot.expires_at) {
+                if (effective_now < slot.issued_at or effective_now >= slot.expires_at) {
                     return writeFailureFrame(out);
                 }
 
-                var kp = Ed25519.KeyPair.generateDeterministic(slot.seed.asSlice()[0..ED25519_SEED_LEN].*) catch {
-                    return writeFailureFrame(out);
-                };
+                var kp = keyPairFromSeed(&slot.seed) catch return writeFailureFrame(out);
                 defer wipe.slice(std.mem.asBytes(&kp));
 
                 const sig = kp.sign(data, null) catch return writeFailureFrame(out);
@@ -618,7 +668,7 @@ pub const AgentStore = struct {
         }
     }
 
-    fn writeIdentitiesAnswer(self: *const AgentStore, now_unix: u64, out: []u8) Error![]u8 {
+    fn writeIdentitiesAnswer(self: *const AgentStore, effective_now: u64, out: []u8) Error![]u8 {
         if (out.len < 9) return error.OutputTooSmall;
         var w: WireWriter = .{ .buf = out };
         try w.writeU32(0); // length placeholder
@@ -626,14 +676,14 @@ pub const AgentStore = struct {
 
         var nkeys: u32 = 0;
         for (&self.slots) |*s| {
-            if (s.active and now_unix >= s.issued_at and now_unix < s.expires_at) {
+            if (s.active and effective_now >= s.issued_at and effective_now < s.expires_at) {
                 nkeys += 1;
             }
         }
         try w.writeU32(nkeys);
 
         for (&self.slots) |*s| {
-            if (s.active and now_unix >= s.issued_at and now_unix < s.expires_at) {
+            if (s.active and effective_now >= s.issued_at and effective_now < s.expires_at) {
                 try w.writeString(s.keyBlobSlice());
                 try w.writeString(s.commentSlice());
             }
@@ -681,23 +731,38 @@ pub fn encodeSignRequestFrame(
     try w.writeString(key_blob);
     try w.writeString(data);
     try w.writeU32(flags);
-    std.mem.writeInt(u32, out[0..4], @intCast(w.pos - 4), .big);
+    const body_len = std.math.cast(u32, w.pos - 4) orelse return error.MessageTooLarge;
+    std.mem.writeInt(u32, out[0..4], body_len, .big);
     return out[0..w.pos];
 }
 
-test "OpenSSH Ed25519 user certificate sign/verify, tamper, principal, and expiry checks" {
+test "OpenSSH Ed25519 user certificate sign/verify, critical options, max TTL, and in-place blob encoding" {
+    // 1. In-place aliased encoding for public key and signature blobs
+    var pk_inplace: [ED25519_PUBKEY_BLOB_LEN]u8 = @splat(0);
+    for (0..ED25519_PK_LEN) |i| pk_inplace[i] = @intCast(i + 1);
+    const expected_pk = pk_inplace[0..ED25519_PK_LEN].*;
+    encodeEd25519PublicKeyBlob(pk_inplace[0..ED25519_PK_LEN], &pk_inplace);
+    try std.testing.expectEqualSlices(u8, &expected_pk, &(try decodeEd25519PublicKeyBlob(&pk_inplace)));
+
+    var sig_inplace: [ED25519_SIG_BLOB_LEN]u8 = @splat(0);
+    for (0..ED25519_SIG_LEN) |i| sig_inplace[i] = @intCast(i + 10);
+    const expected_sig = sig_inplace[0..ED25519_SIG_LEN].*;
+    encodeEd25519SignatureBlob(sig_inplace[0..ED25519_SIG_LEN], &sig_inplace);
+    try std.testing.expectEqualSlices(u8, &expected_sig, &(try decodeEd25519SignatureBlob(&sig_inplace)));
+
+    // 2. Cert sign/verify, wrong principal, expiry, wrong CA, and tamper detection
     var ca_seed: wipe.Secret(ED25519_SEED_LEN) = .empty;
     defer ca_seed.deinit();
     ca_seed.copyFrom(&@as([ED25519_SEED_LEN]u8, @splat(0x11)));
 
-    var ca_kp = try Ed25519.KeyPair.generateDeterministic(ca_seed.asSlice()[0..ED25519_SEED_LEN].*);
+    var ca_kp = try keyPairFromSeed(&ca_seed);
     defer wipe.slice(std.mem.asBytes(&ca_kp));
 
     var user_seed: wipe.Secret(ED25519_SEED_LEN) = .empty;
     defer user_seed.deinit();
     user_seed.copyFrom(&@as([ED25519_SEED_LEN]u8, @splat(0x22)));
 
-    var user_kp = try Ed25519.KeyPair.generateDeterministic(user_seed.asSlice()[0..ED25519_SEED_LEN].*);
+    var user_kp = try keyPairFromSeed(&user_seed);
     defer wipe.slice(std.mem.asBytes(&user_kp));
 
     const nonce: [CERT_NONCE_LEN]u8 = @splat(0x33);
@@ -724,7 +789,6 @@ test "OpenSSH Ed25519 user certificate sign/verify, tamper, principal, and expir
     try std.testing.expectEqualSlices(u8, &user_kp.public_key.bytes, &verified.user_pk);
     try std.testing.expectEqualStrings("runner-01-session", verified.keyIdSlice());
 
-    // Wrong principal, not-yet-valid, expired, wrong CA, and bit-flip all fail closed
     try std.testing.expectError(error.PrincipalMismatch, verifyUserCert(cert, &ca_kp.public_key.bytes, "root", now + 100));
     try std.testing.expectError(error.CertNotYetValid, verifyUserCert(cert, &ca_kp.public_key.bytes, "git", now - 1));
     try std.testing.expectError(error.CertExpired, verifyUserCert(cert, &ca_kp.public_key.bytes, "git", now + 900));
@@ -735,9 +799,69 @@ test "OpenSSH Ed25519 user certificate sign/verify, tamper, principal, and expir
     var tampered = cert_buf;
     tampered[60] ^= 0x01;
     try std.testing.expectError(error.SignatureInvalid, verifyUserCert(tampered[0..cert.len], &ca_kp.public_key.bytes, "git", now + 100));
+
+    // 3. Signed certificate carrying critical options (force-command) must be rejected
+    var crit_buf: [1024]u8 = undefined;
+    var cw: WireWriter = .{ .buf = &crit_buf };
+    var pbuf: [64]u8 = undefined;
+    var pw: WireWriter = .{ .buf = &pbuf };
+    try pw.writeString("git");
+    var ca_pk_blob: [ED25519_PUBKEY_BLOB_LEN]u8 = undefined;
+    encodeEd25519PublicKeyBlob(&ca_kp.public_key.bytes, &ca_pk_blob);
+    var opt_buf: [64]u8 = undefined;
+    var ow: WireWriter = .{ .buf = &opt_buf };
+    try ow.writeString("force-command");
+    try ow.writeString("/bin/true");
+
+    try cw.writeString(ED25519_CERT_TYPE);
+    try cw.writeString(&nonce);
+    try cw.writeString(&user_kp.public_key.bytes);
+    try cw.writeU64(43);
+    try cw.writeU32(SSH_CERT_TYPE_USER);
+    try cw.writeString("crit-test");
+    try cw.writeString(pbuf[0..pw.pos]);
+    try cw.writeU64(now);
+    try cw.writeU64(now + 600);
+    try cw.writeString(opt_buf[0..ow.pos]); // nonempty critical options
+    try cw.writeString("");
+    try cw.writeString("");
+    try cw.writeString(&ca_pk_blob);
+    const crit_sig = (try ca_kp.sign(crit_buf[0..cw.pos], null)).toBytes();
+    var crit_sig_blob: [ED25519_SIG_BLOB_LEN]u8 = undefined;
+    encodeEd25519SignatureBlob(&crit_sig, &crit_sig_blob);
+    try cw.writeString(&crit_sig_blob);
+    try std.testing.expectError(
+        error.UnsupportedCriticalOption,
+        verifyUserCert(crit_buf[0..cw.pos], &ca_kp.public_key.bytes, "git", now + 100),
+    );
+
+    // 4. Signed certificate with lifetime > MAX_CERT_TTL_SECS must be rejected by verifier
+    var long_buf: [1024]u8 = undefined;
+    var lw: WireWriter = .{ .buf = &long_buf };
+    try lw.writeString(ED25519_CERT_TYPE);
+    try lw.writeString(&nonce);
+    try lw.writeString(&user_kp.public_key.bytes);
+    try lw.writeU64(44);
+    try lw.writeU32(SSH_CERT_TYPE_USER);
+    try lw.writeString("ttl-over-cap");
+    try lw.writeString(pbuf[0..pw.pos]);
+    try lw.writeU64(now);
+    try lw.writeU64(now + MAX_CERT_TTL_SECS + 1);
+    try lw.writeString("");
+    try lw.writeString("");
+    try lw.writeString("");
+    try lw.writeString(&ca_pk_blob);
+    const long_sig = (try ca_kp.sign(long_buf[0..lw.pos], null)).toBytes();
+    var long_sig_blob: [ED25519_SIG_BLOB_LEN]u8 = undefined;
+    encodeEd25519SignatureBlob(&long_sig, &long_sig_blob);
+    try lw.writeString(&long_sig_blob);
+    try std.testing.expectError(
+        error.InvalidTtl,
+        verifyUserCert(long_buf[0..lw.pos], &ca_kp.public_key.bytes, "git", now + 100),
+    );
 }
 
-test "AgentStore handles REQUEST_IDENTITIES, SIGN_REQUEST, cert-backed keys, expiry, and read-only refusal" {
+test "AgentStore handles REQUEST_IDENTITIES, SIGN_REQUEST, cert validation, monotonic expiry, and read-only refusal" {
     var store: AgentStore = .{};
     defer store.deinit();
     store.assertInvariants();
@@ -749,6 +873,19 @@ test "AgentStore handles REQUEST_IDENTITIES, SIGN_REQUEST, cert-backed keys, exp
     const now: u64 = 1_700_000_000;
     const pub_blob = try store.addEd25519Key(&seed, "git-signing", now, 300);
     store.assertInvariants();
+
+    // Truncated cert blob rejected by addCertifiedKey
+    var kp = try keyPairFromSeed(&seed);
+    defer wipe.slice(std.mem.asBytes(&kp));
+    var trunc_cert: [256]u8 = undefined;
+    var tw: WireWriter = .{ .buf = &trunc_cert };
+    try tw.writeString(ED25519_CERT_TYPE);
+    try tw.writeString(&@as([CERT_NONCE_LEN]u8, @splat(0x77)));
+    try tw.writeString(&kp.public_key.bytes);
+    try std.testing.expectError(
+        error.InvalidFormat,
+        store.addCertifiedKey(&seed, trunc_cert[0..tw.pos], "trunc", now, 300),
+    );
 
     // 1. REQUEST_IDENTITIES returns 1 key
     var req_id: [5]u8 = undefined;
@@ -779,8 +916,9 @@ test "AgentStore handles REQUEST_IDENTITIES, SIGN_REQUEST, cert-backed keys, exp
     const sig_obj = Ed25519.Signature.fromBytes(sig_bytes);
     try sig_obj.verifyStrict(payload, pk_obj);
 
-    // 3. Non-zero flags, unknown message type (e.g. ADD_IDENTITY=17), and expired time fail closed
-    const bad_flags_req = try encodeSignRequestFrame(&pub_blob, payload, 2, &sign_req_buf);
+    // 3. Non-zero flags and unknown message type (e.g. ADD_IDENTITY=17) fail closed
+    var bad_flags_buf: [256]u8 = undefined;
+    const bad_flags_req = try encodeSignRequestFrame(&pub_blob, payload, 2, &bad_flags_buf);
     const bf_resp = try store.handleFrame(bad_flags_req, now + 10, &resp_buf);
     try std.testing.expectEqual(SSH_AGENT_FAILURE, bf_resp[4]);
 
@@ -788,19 +926,30 @@ test "AgentStore handles REQUEST_IDENTITIES, SIGN_REQUEST, cert-backed keys, exp
     const mut_resp = try store.handleFrame(&add_id_req, now + 10, &resp_buf);
     try std.testing.expectEqual(SSH_AGENT_FAILURE, mut_resp[4]);
 
+    // 4. Zero-flag signing request fails closed at expiry, and backward clock step (now + 299) stays refused
     const exp_resp = try store.handleFrame(sign_req, now + 300, &resp_buf);
     try std.testing.expectEqual(SSH_AGENT_FAILURE, exp_resp[4]);
 
-    // 4. Expired key is hidden from REQUEST_IDENTITIES and reclaimed by pruneExpired
-    const exp_id_resp = try store.handleFrame(&req_id, now + 300, &resp_buf);
+    const rollback_resp = try store.handleFrame(sign_req, now + 299, &resp_buf);
+    try std.testing.expectEqual(SSH_AGENT_FAILURE, rollback_resp[4]);
+
+    // 5. Expired key is hidden from REQUEST_IDENTITIES and already wiped
+    const exp_id_resp = try store.handleFrame(&req_id, now + 299, &resp_buf);
     var er: WireReader = .{ .buf = exp_id_resp[4..] };
     try std.testing.expectEqual(SSH_AGENT_IDENTITIES_ANSWER, try er.readU8());
     try std.testing.expectEqual(@as(u32, 0), try er.readU32());
-    try std.testing.expectEqual(@as(usize, 1), store.pruneExpired(now + 300));
+    try std.testing.expectEqual(@as(usize, 0), store.active_count);
     store.assertInvariants();
 }
 
-test "AgentStore seeded DST chaos driver preserves invariants and error-path atomicity" {
+test "AgentStore seeded DST chaos driver preserves invariants and matches reference model" {
+    const RefSlot = struct {
+        active: bool = false,
+        blob: [ED25519_PUBKEY_BLOB_LEN]u8 = @splat(0),
+        issued_at: u64 = 0,
+        expires_at: u64 = 0,
+    };
+
     var store: AgentStore = .{};
     defer store.deinit();
     store.assertInvariants();
@@ -808,9 +957,9 @@ test "AgentStore seeded DST chaos driver preserves invariants and error-path ato
     var prng = std.Random.DefaultPrng.init(0xca15_5017_f00d_cafe);
     const rng = prng.random();
 
-    var known_blobs: [MAX_IDENTITIES][ED25519_PUBKEY_BLOB_LEN]u8 = @splat(@splat(0));
-    var known_count: usize = 0;
+    var ref: [MAX_IDENTITIES]RefSlot = @splat(.{});
     var now: u64 = 1_700_000_000;
+    var high_water: u64 = 0;
 
     var req_buf: [512]u8 = undefined;
     var resp_buf: [4096]u8 = undefined;
@@ -825,45 +974,78 @@ test "AgentStore seeded DST chaos driver preserves invariants and error-path ato
                 const ttl = rng.uintLessThan(u64, 300) + 1;
                 const before = store.stateHash64();
                 if (store.addEd25519Key(&seed, "dst-key", now, ttl)) |blob| {
-                    if (known_count < MAX_IDENTITIES) {
-                        known_blobs[known_count] = blob;
-                        known_count += 1;
+                    var placed = false;
+                    for (&ref) |*rs| {
+                        if (!rs.active) {
+                            rs.* = .{
+                                .active = true,
+                                .blob = blob,
+                                .issued_at = now,
+                                .expires_at = now + ttl,
+                            };
+                            placed = true;
+                            break;
+                        }
                     }
+                    try std.testing.expect(placed);
                 } else |_| {
                     try std.testing.expectEqual(before, store.stateHash64());
                 }
                 store.assertInvariants();
             },
             2 => {
-                // Sign request against known key (valid or expired/revoked)
-                if (known_count > 0) {
-                    const idx = rng.uintLessThan(usize, known_count);
-                    const req = try encodeSignRequestFrame(&known_blobs[idx], "dst-challenge", 0, &req_buf);
-                    const resp = try store.handleFrame(req, now, &resp_buf);
-                    try std.testing.expect(resp[4] == SSH_AGENT_SIGN_RESPONSE or resp[4] == SSH_AGENT_FAILURE);
+                // Sign request against a reference slot and assert exact expected outcome
+                const idx = rng.uintLessThan(usize, MAX_IDENTITIES);
+                high_water = @max(high_water, now);
+                for (&ref) |*rs| {
+                    if (rs.active and high_water >= rs.expires_at) rs.active = false;
+                }
+                const expected_ok = ref[idx].active and high_water >= ref[idx].issued_at and high_water < ref[idx].expires_at;
+                const req = try encodeSignRequestFrame(&ref[idx].blob, "dst-challenge", 0, &req_buf);
+                const resp = try store.handleFrame(req, now, &resp_buf);
+                if (expected_ok) {
+                    try std.testing.expectEqual(SSH_AGENT_SIGN_RESPONSE, resp[4]);
+                } else {
+                    try std.testing.expectEqual(SSH_AGENT_FAILURE, resp[4]);
                 }
                 store.assertInvariants();
             },
             3 => {
-                // Request identities
+                // Request identities and verify exact live count matches reference model
+                high_water = @max(high_water, now);
+                var expected_n: u32 = 0;
+                for (&ref) |*rs| {
+                    if (rs.active and high_water >= rs.expires_at) rs.active = false;
+                    if (rs.active and high_water >= rs.issued_at and high_water < rs.expires_at) expected_n += 1;
+                }
                 var req_id: [5]u8 = undefined;
                 encodeRequestIdentitiesFrame(&req_id);
                 const resp = try store.handleFrame(&req_id, now, &resp_buf);
-                try std.testing.expectEqual(SSH_AGENT_IDENTITIES_ANSWER, resp[4]);
+                var r: WireReader = .{ .buf = resp[4..] };
+                try std.testing.expectEqual(SSH_AGENT_IDENTITIES_ANSWER, try r.readU8());
+                try std.testing.expectEqual(expected_n, try r.readU32());
                 store.assertInvariants();
             },
             4 => {
-                // Revoke a known key
-                if (known_count > 0) {
-                    const idx = rng.uintLessThan(usize, known_count);
-                    _ = store.revokeKey(&known_blobs[idx]);
-                }
+                // Revoke a known slot
+                const idx = rng.uintLessThan(usize, MAX_IDENTITIES);
+                const did_revoke = store.revokeKey(&ref[idx].blob);
+                try std.testing.expectEqual(ref[idx].active, did_revoke);
+                ref[idx].active = false;
                 store.assertInvariants();
             },
             else => {
                 // Advance clock + prune expired + error-path atomicity check
                 now += rng.uintLessThan(u64, 200);
-                _ = store.pruneExpired(now);
+                high_water = @max(high_water, now);
+                var expected_pruned: usize = 0;
+                for (&ref) |*rs| {
+                    if (rs.active and high_water >= rs.expires_at) {
+                        rs.active = false;
+                        expected_pruned += 1;
+                    }
+                }
+                try std.testing.expectEqual(expected_pruned, store.pruneExpired(now));
                 var bad_seed: wipe.Secret(ED25519_SEED_LEN) = .empty;
                 defer bad_seed.deinit();
                 const before = store.stateHash64();
