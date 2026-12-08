@@ -15,6 +15,7 @@ pub const broker = @import("broker.zig");
 pub const session = @import("session.zig");
 pub const lease = @import("lease.zig");
 pub const ssh_agent = @import("ssh_agent.zig");
+pub const grant = @import("grant.zig");
 
 pub const version = "0.3.0";
 
@@ -43,4 +44,5 @@ test "caisson root compiles and exposes version" {
     _ = session;
     _ = lease;
     _ = ssh_agent;
+    _ = grant;
 }
