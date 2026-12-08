@@ -478,6 +478,61 @@ pub fn runGc(
     try stdout.flush();
 }
 
+fn isRegularEntry(dir: Io.Dir, io: Io, entry: Io.Dir.Entry) !bool {
+    return switch (entry.kind) {
+        .file => true,
+        .unknown => blk: {
+            const st = dir.statFile(io, entry.name, .{ .follow_symlinks = false }) catch |err| switch (err) {
+                error.FileNotFound => break :blk false,
+                else => return err,
+            };
+            break :blk st.kind == .file;
+        },
+        else => false,
+    };
+}
+
+fn syncDirPosix(dir: Io.Dir, io: Io) !void {
+    if (builtin.os.tag != .windows) {
+        const dir_file: Io.File = .{ .handle = dir.handle, .flags = .{ .nonblocking = false } };
+        try dir_file.sync(io);
+    }
+}
+
+fn purgeStaleTempFiles(gpa: std.mem.Allocator, io: Io, dir_path: []const u8) !usize {
+    var d = Io.Dir.cwd().openDir(io, dir_path, .{ .iterate = true }) catch |err| switch (err) {
+        error.FileNotFound => return 0,
+        else => return err,
+    };
+    defer d.close(io);
+
+    var stale: std.ArrayList([]u8) = .empty;
+    defer {
+        for (stale.items) |name| gpa.free(name);
+        stale.deinit(gpa);
+    }
+
+    var iter = d.iterate();
+    while (try iter.next(io)) |entry| {
+        if (!std.mem.startsWith(u8, entry.name, ".caisson.tmp.")) continue;
+        if (!try isRegularEntry(d, io, entry)) continue;
+        const dup = try gpa.dupe(u8, entry.name);
+        errdefer gpa.free(dup);
+        try stale.append(gpa, dup);
+    }
+
+    var removed: usize = 0;
+    for (stale.items) |name| {
+        d.deleteFile(io, name) catch |err| switch (err) {
+            error.FileNotFound => continue,
+            else => return err,
+        };
+        removed += 1;
+    }
+    if (removed > 0) try syncDirPosix(d, io);
+    return removed;
+}
+
 pub fn runRekey(
     gpa: std.mem.Allocator,
     io: Io,
@@ -585,58 +640,86 @@ pub fn runRekey(
         rekeyed += 1;
     }
 
-    try store.saveVaultRecipients(gpa, io, dir, recipients[0..rec_count]);
-    try store.saveVaultIndex(gpa, io, dir, new_index, recipients[0..rec_count], false);
-
-    // Retire all local ciphertext blobs in `<vault_dir>/blobs/` not referenced by
-    // `new_index` — both superseded live blobs from `old_index` and any unreferenced
-    // historical blobs left behind by earlier updates — so retired keys cannot decrypt
-    // leftover local files. Collect before deleting to avoid mutating the directory
-    // during iteration.
+    // Before switching `recipients.txt` and `index.age` to the new recipient set,
+    // purge crash-leftover `.caisson.tmp.*` staging files and unreferenced historical
+    // blobs referenced by neither `old_index` nor `new_index` so any filesystem error
+    // leaves the vault cleanly readable under the old identity. Superseded live blobs
+    // from `old_index` are collected by exact filename and deleted after the commit.
     var retired_superseded: usize = 0;
     var retired_historical: usize = 0;
+
+    retired_historical += try purgeStaleTempFiles(gpa, io, dir);
+
     const blobs_dir_path = try std.fs.path.join(gpa, &.{ dir, "blobs" });
     defer gpa.free(blobs_dir_path);
 
-    if (Io.Dir.cwd().openDir(io, blobs_dir_path, .{ .iterate = true })) |opened_dir| {
-        var blobs_dir = opened_dir;
-        defer blobs_dir.close(io);
+    var post_commit_superseded: std.ArrayList([]u8) = .empty;
+    defer {
+        for (post_commit_superseded.items) |name| gpa.free(name);
+        post_commit_superseded.deinit(gpa);
+    }
 
-        var to_delete: std.ArrayList(caisson.vault.BlobId) = .empty;
-        defer to_delete.deinit(gpa);
+    var opened_blobs_dir: ?Io.Dir = Io.Dir.cwd().openDir(io, blobs_dir_path, .{ .iterate = true }) catch |err| switch (err) {
+        error.FileNotFound => null,
+        else => return err,
+    };
+    defer if (opened_blobs_dir) |*bd| bd.close(io);
+
+    if (opened_blobs_dir) |blobs_dir| {
+        var pre_commit_delete: std.ArrayList([]u8) = .empty;
+        defer {
+            for (pre_commit_delete.items) |name| gpa.free(name);
+            pre_commit_delete.deinit(gpa);
+        }
 
         var iter = blobs_dir.iterate();
         while (try iter.next(io)) |entry| {
-            if (entry.kind != .file) continue;
+            if (std.mem.startsWith(u8, entry.name, ".caisson.tmp.")) {
+                if (!try isRegularEntry(blobs_dir, io, entry)) continue;
+                const dup = try gpa.dupe(u8, entry.name);
+                errdefer gpa.free(dup);
+                try pre_commit_delete.append(gpa, dup);
+                continue;
+            }
             if (!std.mem.endsWith(u8, entry.name, ".age")) continue;
             const stem = entry.name[0 .. entry.name.len - 4];
             const blob_id = store.parseHexFixed(caisson.vault.BLOB_ID_LEN, stem) catch continue;
             if (new_index.containsBlob(&blob_id)) continue;
-            try to_delete.append(gpa, blob_id);
+            if (!try isRegularEntry(blobs_dir, io, entry)) continue;
+
+            const dup = try gpa.dupe(u8, entry.name);
+            errdefer gpa.free(dup);
+            if (old_index.containsBlob(&blob_id)) {
+                try post_commit_superseded.append(gpa, dup);
+            } else {
+                try pre_commit_delete.append(gpa, dup);
+            }
         }
 
-        for (to_delete.items) |blob_id| {
-            const hex = std.fmt.bytesToHex(blob_id, .lower);
-            var name_buf: [caisson.vault.BLOB_ID_LEN * 2 + 4]u8 = undefined;
-            const fname = try std.fmt.bufPrint(&name_buf, "{s}.age", .{hex});
+        var pre_deleted: usize = 0;
+        for (pre_commit_delete.items) |fname| {
             blobs_dir.deleteFile(io, fname) catch |err| switch (err) {
                 error.FileNotFound => continue,
                 else => return err,
             };
-            if (old_index.containsBlob(&blob_id)) {
-                retired_superseded += 1;
-            } else {
-                retired_historical += 1;
-            }
+            pre_deleted += 1;
         }
+        retired_historical += pre_deleted;
+        if (pre_deleted > 0) try syncDirPosix(blobs_dir, io);
+    }
 
-        if (builtin.os.tag != .windows) {
-            const dir_file: Io.File = .{ .handle = blobs_dir.handle, .flags = .{ .nonblocking = false } };
-            try dir_file.sync(io);
+    try store.saveVaultRecipients(gpa, io, dir, recipients[0..rec_count]);
+    try store.saveVaultIndex(gpa, io, dir, new_index, recipients[0..rec_count], false);
+
+    if (opened_blobs_dir) |blobs_dir| {
+        for (post_commit_superseded.items) |fname| {
+            blobs_dir.deleteFile(io, fname) catch |err| switch (err) {
+                error.FileNotFound => continue,
+                else => return err,
+            };
+            retired_superseded += 1;
         }
-    } else |err| switch (err) {
-        error.FileNotFound => {},
-        else => return err,
+        if (retired_superseded > 0) try syncDirPosix(blobs_dir, io);
     }
 
     try stdout.print(
@@ -742,11 +825,26 @@ test "vault init refuses overwrite, put updates existing name, rekey removes old
     try runVault(gpa, io, &env_map, &.{ "caisson", "vault", "get", "--dir", vault_dir, "-k", id_a_path, "--name", "api" }, &out_writer);
     try std.testing.expectEqualStrings("rotated-value\n", out_writer.buffered());
 
-    // 4. rekey to B deletes both superseded live and unreferenced historical blobs,
-    //    prints explicit retirement and off-system backup notice, and makes record readable by B (not A).
+    // Plant an uppercase-hex unreferenced blob and crash-leftover `.caisson.tmp.*` staging
+    // files in both the vault root and `blobs/` to verify retirement removes all of them.
+    const upper_blob_full = try std.fs.path.join(gpa, &.{ vault_dir, "blobs", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA.age" });
+    defer gpa.free(upper_blob_full);
+    try store.writeAtomicFile(gpa, io, upper_blob_full, "old-key-ciphertext", false);
+
+    const root_tmp_full = try std.fs.path.join(gpa, &.{ vault_dir, ".caisson.tmp.deadbeef01" });
+    defer gpa.free(root_tmp_full);
+    try store.writeAtomicFile(gpa, io, root_tmp_full, "stale-index-ciphertext", false);
+
+    const blobs_tmp_full = try std.fs.path.join(gpa, &.{ vault_dir, "blobs", ".caisson.tmp.deadbeef02" });
+    defer gpa.free(blobs_tmp_full);
+    try store.writeAtomicFile(gpa, io, blobs_tmp_full, "stale-blob-ciphertext", false);
+
+    // 4. rekey to B deletes superseded live blobs, unreferenced historical blobs (including uppercase),
+    //    and crash-leftover `.caisson.tmp.*` files, prints explicit retirement and off-system backup
+    //    notice, and makes record readable by B (not A).
     out_writer = Io.Writer.fixed(&out_buf);
     try runRekey(gpa, io, &env_map, &.{ "caisson", "rekey", "--dir", vault_dir, "-k", id_a_path, "-r", rec_b_str }, &out_writer);
-    try std.testing.expect(std.mem.indexOf(u8, out_writer.buffered(), "retired 2 local blob(s) (1 superseded, 1 unreferenced historical)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out_writer.buffered(), "retired 5 local blob(s) (1 superseded, 4 unreferenced historical)") != null);
     try std.testing.expect(std.mem.indexOf(u8, out_writer.buffered(), "off-system backups") != null);
 
     const old_blob_rel = try std.fmt.allocPrint(gpa, "blobs/{s}.age", .{second_blob_hex});
@@ -755,6 +853,9 @@ test "vault init refuses overwrite, put updates existing name, rekey removes old
     defer gpa.free(old_blob_full);
     try std.testing.expectError(error.FileNotFound, Io.Dir.cwd().openFile(io, old_blob_full, .{}));
     try std.testing.expectError(error.FileNotFound, Io.Dir.cwd().openFile(io, hist_blob_full, .{}));
+    try std.testing.expectError(error.FileNotFound, Io.Dir.cwd().openFile(io, upper_blob_full, .{}));
+    try std.testing.expectError(error.FileNotFound, Io.Dir.cwd().openFile(io, root_tmp_full, .{}));
+    try std.testing.expectError(error.FileNotFound, Io.Dir.cwd().openFile(io, blobs_tmp_full, .{}));
 
     // Retired key A can no longer read the vault.
     out_writer = Io.Writer.fixed(&out_buf);

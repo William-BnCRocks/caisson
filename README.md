@@ -54,7 +54,7 @@ const opened = try caisson.bundle.unsealXWing(sealed, &secret_key, pt_buf);
 
 `caisson rekey` rotates the active recipient set of a local vault directory under an exclusive vault lock:
 
-- **What `caisson rekey` enforces locally:** Re-seals every live record and `index.age` (with an authenticated digest of `recipients.txt`) to the new recipient set, and removes all retired local ciphertexts in `<vault-dir>/blobs/` — both the superseded live blobs and any unreferenced historical blobs left behind by prior `vault put` updates.
+- **What `caisson rekey` enforces locally:** Re-seals every live record and `index.age` (with an authenticated digest of `recipients.txt`) to the new recipient set, and removes all retired local ciphertexts — superseded live blobs, unreferenced historical blobs left behind by prior `vault put` updates, and any crash-leftover `.caisson.tmp.*` staging files in `<vault-dir>/` and `<vault-dir>/blobs/`.
 - **What `caisson rekey` cannot change (off-system copies):** Copies already held outside the live vault directory — including filesystem snapshots (ZFS, Btrfs, APFS), Git history, cloud object-store versions, sync replicas, and offline backups — retain historical ciphertexts sealed to the retired key.
 - **Operator rotation checklist (lost or compromised key):**
   1. Run `caisson rekey --dir <vault-dir> -k <current-identity> -r <new-recipient>` to rotate the active vault and retire local old-key blobs.
