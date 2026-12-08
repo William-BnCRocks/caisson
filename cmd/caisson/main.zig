@@ -7,6 +7,8 @@ const cmd_vault = @import("cmd_vault.zig");
 const cmd_capsule = @import("cmd_capsule.zig");
 const cmd_proxy = @import("cmd_proxy.zig");
 const adapters = @import("adapters.zig");
+const cmd_exec = @import("cmd_exec.zig");
+const win_platform = @import("win_platform.zig");
 
 const MAX_CLI_INPUT_BYTES: usize = 16 * 1024 * 1024;
 const MAX_IDENTITY_FILE_BYTES: usize = 64 * 1024;
@@ -24,6 +26,8 @@ pub const Command = enum {
     gc,
     rekey,
     proxy,
+    exec,
+    git_credential,
     help,
     version,
     unknown,
@@ -43,6 +47,8 @@ pub fn parseCommand(args: []const []const u8) Command {
     if (std.mem.eql(u8, first, "gc")) return .gc;
     if (std.mem.eql(u8, first, "rekey")) return .rekey;
     if (std.mem.eql(u8, first, "proxy")) return .proxy;
+    if (std.mem.eql(u8, first, "exec")) return .exec;
+    if (std.mem.eql(u8, first, "git-credential")) return .git_credential;
     if (std.mem.eql(u8, first, "--version") or std.mem.eql(u8, first, "-V") or std.mem.eql(u8, first, "version")) {
         return .version;
     }
@@ -790,6 +796,8 @@ fn printHelp(stdout: *Io.Writer) !void {
             "  caisson gc --dir <vault-dir> -k <identity-file> [--apply]\n" ++
             "  caisson rekey --dir <vault-dir> -k <old-identity> -r <new-recipient> [-r ...]\n" ++
             "  caisson proxy --capsule <capsule.csn1> -k <broker-id> --url <https://...> --resolved-ip <ip> [--dry-run]\n" ++
+            "  caisson exec --manifest <manifest.txt> --dir <vault-dir> [-k <id>] [--passphrase-env <ENV>] [--revocations <rev.bin>] -- <cmd> [args...]\n" ++
+            "  caisson git-credential <get|store|erase> --dir <vault-dir> [-k <id>] [--passphrase-env <ENV>]\n" ++
             "  caisson [--version | --help]\n",
         .{caisson.versionSlice()},
     );
@@ -873,6 +881,19 @@ pub fn main(init: std.process.Init) !void {
         },
         .proxy => cmd_proxy.runProxy(gpa, io, init.environ_map, args, stdout) catch |err| {
             try stderr.print("caisson proxy: {s}\n", .{@errorName(err)});
+            try stderr.flush();
+            std.process.exit(1);
+        },
+        .exec => {
+            const code = cmd_exec.runExecCommand(gpa, io, init.environ_map, args, &isBlockedEnvKey) catch |err| {
+                try stderr.print("caisson exec: {s}\n", .{@errorName(err)});
+                try stderr.flush();
+                std.process.exit(1);
+            };
+            if (code != 0) std.process.exit(code);
+        },
+        .git_credential => cmd_exec.runGitCredential(gpa, io, init.environ_map, args, null, stdout) catch |err| {
+            try stderr.print("caisson git-credential: {s}\n", .{@errorName(err)});
             try stderr.flush();
             std.process.exit(1);
         },
@@ -1067,11 +1088,15 @@ test "parseCommand recognizes Stage 2 commands and references submodules" {
     try std.testing.expectEqual(Command.gc, parseCommand(&.{ "caisson", "gc" }));
     try std.testing.expectEqual(Command.rekey, parseCommand(&.{ "caisson", "rekey" }));
     try std.testing.expectEqual(Command.proxy, parseCommand(&.{ "caisson", "proxy" }));
+    try std.testing.expectEqual(Command.exec, parseCommand(&.{ "caisson", "exec" }));
+    try std.testing.expectEqual(Command.git_credential, parseCommand(&.{ "caisson", "git-credential" }));
     std.testing.refAllDecls(vault_store);
     std.testing.refAllDecls(cmd_vault);
     std.testing.refAllDecls(cmd_capsule);
     std.testing.refAllDecls(cmd_proxy);
     std.testing.refAllDecls(adapters);
+    std.testing.refAllDecls(cmd_exec);
+    std.testing.refAllDecls(win_platform);
 }
 
 test "runExec injects ordinary secrets and rejects blocked or out-of-contract manifest keys" {
