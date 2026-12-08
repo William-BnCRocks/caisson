@@ -458,7 +458,7 @@ pub fn rewriteBrokeredHttpRequest(
     return result;
 }
 
-fn setSocketTimeouts(stream: Io.net.Stream) void {
+pub fn setSocketTimeouts(stream: Io.net.Stream) void {
     // On Windows, Zig's Io.Threaded opens raw AFD handles (not Winsock sockets),
     // so Windows socket I/O deadlines are enforced by LoopbackBroker's watchdog timer.
     if (builtin.os.tag == .windows) return;
@@ -468,7 +468,7 @@ fn setSocketTimeouts(stream: Io.net.Stream) void {
     std.posix.setsockopt(stream.socket.handle, std.posix.SOL.SOCKET, std.posix.SO.SNDTIMEO, tv_bytes) catch {};
 }
 
-const WinWatchdogApi = if (builtin.os.tag == .windows) struct {
+pub const WinWatchdogApi = if (builtin.os.tag == .windows) struct {
     const win = std.os.windows;
     const HANDLE = win.HANDLE;
     const BOOL = win.BOOL;
@@ -476,20 +476,20 @@ const WinWatchdogApi = if (builtin.os.tag == .windows) struct {
     const LPCWSTR = ?[*:0]const u16;
     const INFINITE: DWORD = 0xFFFFFFFF;
 
-    extern "kernel32" fn CreateEventW(
+    pub extern "kernel32" fn CreateEventW(
         lpEventAttributes: ?*anyopaque,
         bManualReset: BOOL,
         bInitialState: BOOL,
         lpName: LPCWSTR,
     ) callconv(.winapi) ?HANDLE;
-    extern "kernel32" fn SetEvent(hEvent: HANDLE) callconv(.winapi) BOOL;
-    extern "kernel32" fn WaitForSingleObject(hHandle: HANDLE, dwMilliseconds: DWORD) callconv(.winapi) DWORD;
-    extern "kernel32" fn GetTickCount64() callconv(.winapi) u64;
+    pub extern "kernel32" fn SetEvent(hEvent: HANDLE) callconv(.winapi) BOOL;
+    pub extern "kernel32" fn WaitForSingleObject(hHandle: HANDLE, dwMilliseconds: DWORD) callconv(.winapi) DWORD;
+    pub extern "kernel32" fn GetTickCount64() callconv(.winapi) u64;
 
     /// Performs an abortive AFD disconnect (`IOCTL.AFD.PARTIAL_DISCONNECT` with `.ABORTIVE = true`)
     /// so stalled Windows reads and writes unblock with a normal disconnect status instead of
     /// `STATUS_CANCELLED` (which Zig's `std.Io.Threaded` treats as `unreachable`).
-    fn abortAfdSocket(handle: HANDLE) void {
+    pub fn abortAfdSocket(handle: HANDLE) void {
         const ev = CreateEventW(null, .TRUE, .FALSE, null) orelse return;
         defer win.CloseHandle(ev);
         var info: win.AFD.PARTIAL_DISCONNECT_INFO = .{
@@ -515,14 +515,14 @@ const WinWatchdogApi = if (builtin.os.tag == .windows) struct {
     }
 } else struct {};
 
-const ActiveSocketSlot = struct {
+pub const ActiveSocketSlot = struct {
     const Handle = Io.net.Socket.Handle;
     const EMPTY: usize = std.math.maxInt(usize);
 
     mutex: Io.Mutex = .init,
     raw: usize = EMPTY,
 
-    fn set(self: *ActiveSocketSlot, io: Io, h: Handle) void {
+    pub fn set(self: *ActiveSocketSlot, io: Io, h: Handle) void {
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
         self.raw = if (builtin.os.tag == .windows)
@@ -531,13 +531,13 @@ const ActiveSocketSlot = struct {
             @intCast(h);
     }
 
-    fn clear(self: *ActiveSocketSlot, io: Io) void {
+    pub fn clear(self: *ActiveSocketSlot, io: Io) void {
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
         self.raw = EMPTY;
     }
 
-    fn shutdown(self: *ActiveSocketSlot, io: Io) void {
+    pub fn shutdown(self: *ActiveSocketSlot, io: Io) void {
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
         if (self.raw == EMPTY) return;
@@ -927,10 +927,11 @@ const LoopbackBroker = struct {
     }
 };
 
-const SshAgentListener = struct {
+pub const SshAgentListener = struct {
     gpa: std.mem.Allocator,
     io: Io,
     agent: *caisson.ssh_agent.AgentStore,
+    agent_mutex: Io.Mutex = .init,
     stop: std.atomic.Value(bool) = .init(false),
     active_client_fd: ActiveSocketSlot = .{},
     thread: ?std.Thread = null,
@@ -942,14 +943,22 @@ const SshAgentListener = struct {
     win_pipe: ?win_platform.WindowsSshPipeServer = null,
     win_pipe_name: [win_platform.PIPE_NAME_LEN]u8 = @splat(0),
 
-    fn authSockValue(self: *const SshAgentListener) []const u8 {
+    pub fn authSockValue(self: *const SshAgentListener) []const u8 {
         if (builtin.os.tag == .windows) {
             return &self.win_pipe_name;
         }
         return self.sock_path.?;
     }
 
-    fn start(
+    /// Synchronized single-identity revocation for per-lease-ID revoke requests.
+    /// Leaves other identities on the same listener active.
+    pub fn revokeKey(self: *SshAgentListener, key_blob: []const u8) bool {
+        self.agent_mutex.lockUncancelable(self.io);
+        defer self.agent_mutex.unlock(self.io);
+        return self.agent.revokeKey(key_blob);
+    }
+
+    pub fn start(
         gpa: std.mem.Allocator,
         io: Io,
         env_map: *const std.process.Environ.Map,
@@ -1009,7 +1018,7 @@ const SshAgentListener = struct {
         return self;
     }
 
-    fn stopAndDestroy(self: *SshAgentListener) void {
+    pub fn stopAndDestroy(self: *SshAgentListener) void {
         self.stop.store(true, .release);
         if (builtin.os.tag == .windows) {
             // Cancel pending synchronous ConnectNamedPipe/ReadFile before joining, then close handle.
@@ -1053,7 +1062,7 @@ const SshAgentListener = struct {
         if (builtin.os.tag != .windows) return;
         const pipe = &(self.win_pipe orelse return);
         while (!self.stop.load(.acquire)) {
-            if (!pipe.serveNextConnection(self.agent, self.io, &store.nowUnix, &self.stop)) break;
+            if (!pipe.serveNextConnection(self.agent, &self.agent_mutex, self.io, &store.nowUnix, &self.stop)) break;
         }
     }
 
@@ -1108,11 +1117,16 @@ const SshAgentListener = struct {
             if (body_len == 0 or body_len > caisson.ssh_agent.MAX_AGENT_MSG_LEN) break;
             if (!readExact(&r.interface, req_frame[4..][0..body_len])) break;
 
+            self.agent_mutex.lockUncancelable(self.io);
             const resp = self.agent.handleFrame(
                 req_frame[0 .. 4 + body_len],
                 store.nowUnix(self.io),
                 resp_frame,
-            ) catch break;
+            ) catch {
+                self.agent_mutex.unlock(self.io);
+                break;
+            };
+            self.agent_mutex.unlock(self.io);
             w.interface.writeAll(resp) catch break;
             w.interface.flush() catch break;
         }
