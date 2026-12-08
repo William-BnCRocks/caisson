@@ -244,10 +244,9 @@ fn runEnvelopeChecks(
     @memset(fk.asMutSlice(), 0x77);
     const nonce: [caisson.stream.NONCE_LEN]u8 = @splat(0x88);
     const recs = [_]caisson.bundle.Recipient{.{ .mlkem768_x25519 = pk.* }};
-    var env_seed: caisson.wipe.Secret(caisson.bundle.ENCAPS_SEED_LEN) = .empty;
-    defer env_seed.deinit();
-    @memcpy(env_seed.asMutSlice()[0..enc_seed.asSlice().len], enc_seed.asSlice());
-    const seeds = [_]caisson.wipe.Secret(caisson.bundle.ENCAPS_SEED_LEN){env_seed};
+    var seeds: [1]caisson.wipe.Secret(caisson.bundle.ENCAPS_SEED_LEN) = @splat(.empty);
+    defer for (&seeds) |*s| s.deinit();
+    @memcpy(seeds[0].asMutSlice()[0..enc_seed.asSlice().len], enc_seed.asSlice());
     const aad: caisson.BundleAad = .{ .app_id = "smoke-app", .bundle_version = 1 };
 
     var scratch: [256]u8 = undefined;

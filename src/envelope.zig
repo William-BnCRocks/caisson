@@ -19,9 +19,11 @@ pub const Error = error{
     BundleRevoked,
     RecipientRetired,
     BundleVersionRolledBack,
+    ReusedFileKey,
     NoRecipients,
     TooManyRecipients,
     DuplicateRecipient,
+    InvalidRecipient,
     UnsupportedRecipient,
     SeedCountMismatch,
     OutputTooSmall,
@@ -53,6 +55,50 @@ fn slicesOverlap(a: []const u8, b: []const u8) bool {
         (b_start >= a_start and b_start - a_start < a.len);
 }
 
+fn hasSealCallerOverlap(
+    plain_scratch: []const u8,
+    out_buf: []const u8,
+    plaintext: []const u8,
+    app_id: []const u8,
+    rec_bytes: []const u8,
+) bool {
+    return slicesOverlap(plain_scratch, plaintext) or
+        slicesOverlap(plain_scratch, app_id) or
+        slicesOverlap(plain_scratch, rec_bytes) or
+        slicesOverlap(plain_scratch, out_buf) or
+        slicesOverlap(out_buf, plaintext) or
+        slicesOverlap(out_buf, app_id) or
+        slicesOverlap(out_buf, rec_bytes);
+}
+
+fn hasRekeyCallerOverlap(
+    plain_scratch: []const u8,
+    out_buf: []const u8,
+    existing_blob: []const u8,
+    existing_app_id: []const u8,
+    new_app_id: []const u8,
+    sk_bytes: []const u8,
+    rec_bytes: []const u8,
+    rev_bytes: []const u8,
+    ret_bytes: []const u8,
+) bool {
+    return slicesOverlap(plain_scratch, existing_blob) or
+        slicesOverlap(plain_scratch, existing_app_id) or
+        slicesOverlap(plain_scratch, new_app_id) or
+        slicesOverlap(plain_scratch, sk_bytes) or
+        slicesOverlap(plain_scratch, rec_bytes) or
+        slicesOverlap(plain_scratch, rev_bytes) or
+        slicesOverlap(plain_scratch, ret_bytes) or
+        slicesOverlap(plain_scratch, out_buf) or
+        slicesOverlap(out_buf, existing_blob) or
+        slicesOverlap(out_buf, existing_app_id) or
+        slicesOverlap(out_buf, new_app_id) or
+        slicesOverlap(out_buf, sk_bytes) or
+        slicesOverlap(out_buf, rec_bytes) or
+        slicesOverlap(out_buf, rev_bytes) or
+        slicesOverlap(out_buf, ret_bytes);
+}
+
 pub fn isValidAppId(app_id: []const u8) bool {
     if (app_id.len == 0 or app_id.len > MAX_APP_ID_LEN) return false;
     for (app_id) |c| {
@@ -65,6 +111,44 @@ pub fn isValidAppId(app_id: []const u8) bool {
     return true;
 }
 
+/// Validates that an X-Wing (`MLKEM768-X25519`) public key has a canonical ML-KEM-768
+/// encapsulation key and a canonical, non-low-order Curve25519 public key encoding
+/// (`bit 255 == 0` and integer value `< 2^255 - 19`).
+fn validateXWingPublicKey(pk: *const [hpke.XWing.PUBLIC_KEY_LEN]u8) Error!void {
+    const mlkem_len = std.crypto.kem.ml_kem.MLKem768.PublicKey.encoded_length;
+    comptime std.debug.assert(mlkem_len + std.crypto.dh.X25519.public_length == hpke.XWing.PUBLIC_KEY_LEN);
+
+    _ = std.crypto.kem.ml_kem.MLKem768.PublicKey.fromBytes(pk[0..mlkem_len]) catch {
+        return error.InvalidRecipient;
+    };
+
+    const x25519_pk = pk[mlkem_len..][0..std.crypto.dh.X25519.public_length];
+    if ((x25519_pk[31] & 0x80) != 0) return error.InvalidRecipient;
+
+    // Reject non-canonical field elements in [2^255 - 19, 2^255 - 1].
+    if (x25519_pk[31] == 0x7f) {
+        var all_ff = true;
+        for (x25519_pk[1..31]) |b| {
+            if (b != 0xff) {
+                all_ff = false;
+                break;
+            }
+        }
+        if (all_ff and x25519_pk[0] >= 0xed) return error.InvalidRecipient;
+    }
+
+    // Reject all-zero and small-order X25519 points.
+    const probe_scalar: [std.crypto.dh.X25519.secret_length]u8 = .{
+        0x08, 0, 0, 0, 0, 0, 0, 0,
+        0,    0, 0, 0, 0, 0, 0, 0,
+        0,    0, 0, 0, 0, 0, 0, 0,
+        0,    0, 0, 0, 0, 0, 0, 0x40,
+    };
+    _ = std.crypto.dh.X25519.scalarmult(probe_scalar, x25519_pk.*) catch {
+        return error.InvalidRecipient;
+    };
+}
+
 /// Computes the canonical 32-byte SHA-256 digest of a sealed bundle blob.
 pub fn bundleDigest(sealed_blob: []const u8) [DIGEST_LEN]u8 {
     var h = std.crypto.hash.sha2.Sha256.init(.{});
@@ -75,10 +159,11 @@ pub fn bundleDigest(sealed_blob: []const u8) [DIGEST_LEN]u8 {
     return out;
 }
 
-/// Computes the canonical 32-byte SHA-256 fingerprint of an X-Wing recipient public key.
+/// Computes the canonical 32-byte SHA-256 fingerprint of a validated X-Wing recipient public key.
 pub fn recipientFingerprint(recipient: bundle.Recipient) Error![DIGEST_LEN]u8 {
     switch (recipient) {
         .mlkem768_x25519 => |pk| {
+            try validateXWingPublicKey(&pk);
             var h = std.crypto.hash.sha2.Sha256.init(.{});
             h.update("caisson-recipient-fp-v1\x00xwing\x00");
             h.update(&pk);
@@ -177,16 +262,10 @@ pub fn sealForRecipients(
     const rec_bytes = std.mem.sliceAsBytes(recipients);
     const seed_bytes = std.mem.sliceAsBytes(encaps_seeds);
     const fk_bytes = file_key.asSlice();
-    if (slicesOverlap(plain_scratch, plaintext) or
-        slicesOverlap(plain_scratch, aad.app_id) or
-        slicesOverlap(plain_scratch, rec_bytes) or
+    if (hasSealCallerOverlap(plain_scratch, out_buf, plaintext, aad.app_id, rec_bytes) or
         slicesOverlap(plain_scratch, fk_bytes) or
         slicesOverlap(plain_scratch, payload_nonce) or
         slicesOverlap(plain_scratch, seed_bytes) or
-        slicesOverlap(plain_scratch, out_buf) or
-        slicesOverlap(out_buf, plaintext) or
-        slicesOverlap(out_buf, aad.app_id) or
-        slicesOverlap(out_buf, rec_bytes) or
         slicesOverlap(out_buf, fk_bytes) or
         slicesOverlap(out_buf, payload_nonce) or
         slicesOverlap(out_buf, seed_bytes))
@@ -228,7 +307,7 @@ pub fn sealForRecipients(
 
 /// `std.Io` convenience wrapper for `sealForRecipients` that generates fresh CSPRNG
 /// `file_key`, `payload_nonce`, and per-recipient encapsulation seeds and wipes them
-/// before returning.
+/// (along with `plain_scratch` on every non-overlap path) before returning.
 pub fn sealForRecipientsIo(
     io: std.Io,
     recipients: []const bundle.Recipient,
@@ -237,6 +316,12 @@ pub fn sealForRecipientsIo(
     plain_scratch: []u8,
     out_buf: []u8,
 ) Error![]u8 {
+    const rec_bytes = std.mem.sliceAsBytes(recipients);
+    if (hasSealCallerOverlap(plain_scratch, out_buf, plaintext, aad.app_id, rec_bytes)) {
+        return error.OverlappingBuffers;
+    }
+    defer wipe.slice(plain_scratch);
+
     if (recipients.len == 0) return error.NoRecipients;
     if (recipients.len > bundle.MAX_RECIPIENTS) return error.TooManyRecipients;
 
@@ -331,8 +416,9 @@ pub fn unsealForRecipient(
 ///
 /// Unseals `existing_blob` with an authorized `existing_recipient_sk` (enforcing
 /// `existing_aad` and `policy` fail-closed), refuses any retired host in `new_recipients`,
-/// and re-seals under `new_recipients` and `new_aad` using a fresh `file_key` and
-/// `payload_nonce` so removed/retired hosts cannot decrypt the re-keyed bundle.
+/// rejects same-app bundle version rollbacks and source `file_key` reuse, and re-seals
+/// under `new_recipients` and `new_aad` using a fresh `file_key` and `payload_nonce` so
+/// removed/retired hosts cannot decrypt the re-keyed bundle.
 /// Always wipes `plain_scratch` before returning.
 pub fn rekeyForRecipients(
     existing_blob: []const u8,
@@ -353,27 +439,23 @@ pub fn rekeyForRecipients(
     const seed_bytes = std.mem.sliceAsBytes(new_encaps_seeds);
     const rev_bytes = std.mem.sliceAsBytes(policy.revoked_bundle_digests);
     const ret_bytes = std.mem.sliceAsBytes(policy.retired_recipient_fingerprints);
-    if (slicesOverlap(plain_scratch, existing_blob) or
-        slicesOverlap(plain_scratch, existing_aad.app_id) or
-        slicesOverlap(plain_scratch, new_aad.app_id) or
-        slicesOverlap(plain_scratch, sk_bytes) or
-        slicesOverlap(plain_scratch, rec_bytes) or
+    if (hasRekeyCallerOverlap(
+        plain_scratch,
+        out_buf,
+        existing_blob,
+        existing_aad.app_id,
+        new_aad.app_id,
+        sk_bytes,
+        rec_bytes,
+        rev_bytes,
+        ret_bytes,
+    ) or
         slicesOverlap(plain_scratch, fk_bytes) or
         slicesOverlap(plain_scratch, new_payload_nonce) or
         slicesOverlap(plain_scratch, seed_bytes) or
-        slicesOverlap(plain_scratch, rev_bytes) or
-        slicesOverlap(plain_scratch, ret_bytes) or
-        slicesOverlap(plain_scratch, out_buf) or
-        slicesOverlap(out_buf, existing_blob) or
-        slicesOverlap(out_buf, existing_aad.app_id) or
-        slicesOverlap(out_buf, new_aad.app_id) or
-        slicesOverlap(out_buf, sk_bytes) or
-        slicesOverlap(out_buf, rec_bytes) or
         slicesOverlap(out_buf, fk_bytes) or
         slicesOverlap(out_buf, new_payload_nonce) or
-        slicesOverlap(out_buf, seed_bytes) or
-        slicesOverlap(out_buf, rev_bytes) or
-        slicesOverlap(out_buf, ret_bytes))
+        slicesOverlap(out_buf, seed_bytes))
     {
         return error.OverlappingBuffers;
     }
@@ -382,13 +464,24 @@ pub fn rekeyForRecipients(
     try validateRecipients(new_recipients, policy.retired_recipient_fingerprints);
     if (new_encaps_seeds.len != new_recipients.len) return error.SeedCountMismatch;
     if (new_aad.bundle_version < policy.min_bundle_version) return error.BundleVersionRolledBack;
+    if (std.mem.eql(u8, existing_aad.app_id, new_aad.app_id) and new_aad.bundle_version < existing_aad.bundle_version) {
+        return error.BundleVersionRolledBack;
+    }
     const expected_old_aad = try computeAadDigest(existing_aad);
     const new_aad_digest = try computeAadDigest(new_aad);
 
     try checkRevocationBeforeUnseal(existing_blob, existing_aad, existing_recipient_sk, policy);
 
-    const inner = bundle.unsealXWing(existing_blob, existing_recipient_sk, plain_scratch) catch |err| switch (err) {
-        error.AuthenticationFailed, error.NoMatchingIdentity, error.InvalidMac => return error.AuthenticationFailed,
+    var old_file_key: wipe.Secret(stanza.FILE_KEY_LEN) = .empty;
+    defer old_file_key.deinit();
+    const hdr = stanza.unwrapHeaderXWing(existing_blob, existing_recipient_sk, &old_file_key) catch |err| switch (err) {
+        error.NoMatchingIdentity, error.InvalidMac => return error.AuthenticationFailed,
+        else => return error.UnsealFailed,
+    };
+    if (old_file_key.eql(new_file_key)) return error.ReusedFileKey;
+
+    const inner = stream.decryptPayload(&old_file_key, existing_blob[hdr.payload_offset..], plain_scratch) catch |err| switch (err) {
+        error.AuthenticationFailed => return error.AuthenticationFailed,
         error.OutputTooSmall => return error.OutputTooSmall,
         error.OverlappingBuffers => return error.OverlappingBuffers,
         else => return error.UnsealFailed,
@@ -422,7 +515,7 @@ pub fn rekeyForRecipients(
 
 /// `std.Io` convenience wrapper for `rekeyForRecipients` that generates fresh CSPRNG
 /// `file_key`, `payload_nonce`, and per-recipient encapsulation seeds and wipes them
-/// before returning.
+/// (along with `plain_scratch` on every non-overlap path) before returning.
 pub fn rekeyForRecipientsIo(
     io: std.Io,
     existing_blob: []const u8,
@@ -434,6 +527,25 @@ pub fn rekeyForRecipientsIo(
     plain_scratch: []u8,
     out_buf: []u8,
 ) Error![]u8 {
+    const sk_bytes = existing_recipient_sk.asSlice();
+    const rec_bytes = std.mem.sliceAsBytes(new_recipients);
+    const rev_bytes = std.mem.sliceAsBytes(policy.revoked_bundle_digests);
+    const ret_bytes = std.mem.sliceAsBytes(policy.retired_recipient_fingerprints);
+    if (hasRekeyCallerOverlap(
+        plain_scratch,
+        out_buf,
+        existing_blob,
+        existing_aad.app_id,
+        new_aad.app_id,
+        sk_bytes,
+        rec_bytes,
+        rev_bytes,
+        ret_bytes,
+    )) {
+        return error.OverlappingBuffers;
+    }
+    defer wipe.slice(plain_scratch);
+
     if (new_recipients.len == 0) return error.NoRecipients;
     if (new_recipients.len > bundle.MAX_RECIPIENTS) return error.TooManyRecipients;
 
@@ -480,12 +592,11 @@ test "sealForRecipients / unsealForRecipient binds explicit AAD and wipes scratc
     defer fk.deinit();
     @memset(fk.asMutSlice(), 0x22);
     const nonce: [stream.NONCE_LEN]u8 = @splat(0x33);
-    var seed1: wipe.Secret(bundle.ENCAPS_SEED_LEN) = .empty;
-    defer seed1.deinit();
-    @memset(seed1.asMutSlice(), 0x44);
+    var seeds: [1]wipe.Secret(bundle.ENCAPS_SEED_LEN) = @splat(.empty);
+    defer for (&seeds) |*s| s.deinit();
+    @memset(seeds[0].asMutSlice(), 0x44);
 
     const recipients = [_]bundle.Recipient{.{ .mlkem768_x25519 = host1_pk }};
-    const seeds = [_]wipe.Secret(bundle.ENCAPS_SEED_LEN){seed1};
     const aad: BundleAad = .{ .app_id = "app/billing-api", .bundle_version = 7 };
 
     var plain_scratch: [512]u8 = @splat(0xaa);
@@ -548,13 +659,12 @@ test "rekeyForRecipients adds new host and removes retired host without re-enter
     defer fk1.deinit();
     @memset(fk1.asMutSlice(), 0x31);
     const nonce1: [stream.NONCE_LEN]u8 = @splat(0x32);
-    var seed1: wipe.Secret(bundle.ENCAPS_SEED_LEN) = .empty;
-    defer seed1.deinit();
-    @memset(seed1.asMutSlice(), 0x33);
+    var seeds_v1: [1]wipe.Secret(bundle.ENCAPS_SEED_LEN) = @splat(.empty);
+    defer for (&seeds_v1) |*s| s.deinit();
+    @memset(seeds_v1[0].asMutSlice(), 0x33);
 
     const aad_v1: BundleAad = .{ .app_id = "prod-web", .bundle_version = 1 };
     const rec_v1 = [_]bundle.Recipient{.{ .mlkem768_x25519 = host1_pk }};
-    const seeds_v1 = [_]wipe.Secret(bundle.ENCAPS_SEED_LEN){seed1};
 
     var scratch: [512]u8 = undefined;
     var blob_v1_buf: [4096]u8 = undefined;
@@ -565,21 +675,38 @@ test "rekeyForRecipients adds new host and removes retired host without re-enter
     defer fk2.deinit();
     @memset(fk2.asMutSlice(), 0x41);
     const nonce2: [stream.NONCE_LEN]u8 = @splat(0x42);
-    var seed2a: wipe.Secret(bundle.ENCAPS_SEED_LEN) = .empty;
-    defer seed2a.deinit();
-    @memset(seed2a.asMutSlice(), 0x43);
-    var seed2b: wipe.Secret(bundle.ENCAPS_SEED_LEN) = .empty;
-    defer seed2b.deinit();
-    @memset(seed2b.asMutSlice(), 0x44);
+    var seeds_v2: [2]wipe.Secret(bundle.ENCAPS_SEED_LEN) = @splat(.empty);
+    defer for (&seeds_v2) |*s| s.deinit();
+    @memset(seeds_v2[0].asMutSlice(), 0x43);
+    @memset(seeds_v2[1].asMutSlice(), 0x44);
 
     const aad_v2: BundleAad = .{ .app_id = "prod-web", .bundle_version = 2 };
     const rec_v2 = [_]bundle.Recipient{
         .{ .mlkem768_x25519 = host1_pk },
         .{ .mlkem768_x25519 = host2_pk },
     };
-    const seeds_v2 = [_]wipe.Secret(bundle.ENCAPS_SEED_LEN){ seed2a, seed2b };
 
     var blob_v2_buf: [8192]u8 = undefined;
+
+    // Reusing the source file_key during re-keying must fail closed.
+    try std.testing.expectError(
+        error.ReusedFileKey,
+        rekeyForRecipients(
+            blob_v1,
+            aad_v1,
+            &host1_sk,
+            .{},
+            &rec_v2,
+            aad_v2,
+            &fk1,
+            &nonce2,
+            &seeds_v2,
+            &scratch,
+            &blob_v2_buf,
+        ),
+    );
+    try std.testing.expect(wipe.isAllZero(&scratch));
+
     const blob_v2 = try rekeyForRecipients(
         blob_v1,
         aad_v1,
@@ -594,6 +721,28 @@ test "rekeyForRecipients adds new host and removes retired host without re-enter
         &blob_v2_buf,
     );
     try std.testing.expect(wipe.isAllZero(&scratch));
+
+    // Same-app bundle version downgrade must fail closed even under default policy.
+    var fk3: wipe.Secret(stanza.FILE_KEY_LEN) = .empty;
+    defer fk3.deinit();
+    @memset(fk3.asMutSlice(), 0x51);
+    const nonce3: [stream.NONCE_LEN]u8 = @splat(0x52);
+    try std.testing.expectError(
+        error.BundleVersionRolledBack,
+        rekeyForRecipients(
+            blob_v2,
+            aad_v2,
+            &host2_sk,
+            .{},
+            &rec_v2,
+            .{ .app_id = "prod-web", .bundle_version = 1 },
+            &fk3,
+            &nonce3,
+            &seeds_v2,
+            &scratch,
+            &blob_v1_buf,
+        ),
+    );
 
     var out: [256]u8 = undefined;
     try std.testing.expectEqualStrings("API_KEY=sk_live_ha", try unsealForRecipient(blob_v2, aad_v2, &host1_sk, .{}, &scratch, &out));
@@ -626,7 +775,7 @@ test "rekeyForRecipients adds new host and removes retired host without re-enter
     // Rekeying to an already-retired recipient fails closed.
     try std.testing.expectError(
         error.RecipientRetired,
-        rekeyForRecipients(blob_v2, aad_v2, &host2_sk, policy, &rec_v2, .{ .app_id = "prod-web", .bundle_version = 3 }, &fk2, &nonce2, &seeds_v2, &scratch, &blob_v1_buf),
+        rekeyForRecipients(blob_v2, aad_v2, &host2_sk, policy, &rec_v2, .{ .app_id = "prod-web", .bundle_version = 3 }, &fk3, &nonce3, &seeds_v2, &scratch, &blob_v1_buf),
     );
 
     // Rekeying to host2-only succeeds via std.Io wrapper, and host1 cannot decrypt v3 even without policy.
@@ -649,6 +798,93 @@ test "rekeyForRecipients adds new host and removes retired host without re-enter
         unsealForRecipient(blob_v3, aad_v3, &host1_sk, .{}, &scratch, &out),
     );
     try std.testing.expectEqualStrings("API_KEY=sk_live_ha", try unsealForRecipient(blob_v3, aad_v3, &host2_sk, policy, &scratch, &out));
+}
+
+test "non-canonical X-Wing recipient keys fail closed before fingerprinting or sealing" {
+    var sk: wipe.Secret(hpke.XWing.SECRET_KEY_LEN) = .empty;
+    defer sk.deinit();
+    @memset(sk.asMutSlice(), 0x19);
+    var pk: [hpke.XWing.PUBLIC_KEY_LEN]u8 = undefined;
+    try hpke.XWing.derivePublicKey(&sk, &pk);
+
+    // High bit set in the X25519 byte 31 must be rejected.
+    var high_bit_pk = pk;
+    high_bit_pk[hpke.XWing.PUBLIC_KEY_LEN - 1] |= 0x80;
+    try std.testing.expectError(error.InvalidRecipient, recipientFingerprint(.{ .mlkem768_x25519 = high_bit_pk }));
+
+    // Field element >= 2^255 - 19 (0xed, 0xff..0xff, 0x7f) must be rejected.
+    var overflow_pk = pk;
+    const mlkem_len = std.crypto.kem.ml_kem.MLKem768.PublicKey.encoded_length;
+    overflow_pk[mlkem_len] = 0xed;
+    @memset(overflow_pk[mlkem_len + 1 .. mlkem_len + 31], 0xff);
+    overflow_pk[mlkem_len + 31] = 0x7f;
+    try std.testing.expectError(error.InvalidRecipient, recipientFingerprint(.{ .mlkem768_x25519 = overflow_pk }));
+
+    // All-zero low-order X25519 point must be rejected.
+    var zero_x_pk = pk;
+    @memset(zero_x_pk[mlkem_len..], 0);
+    try std.testing.expectError(error.InvalidRecipient, recipientFingerprint(.{ .mlkem768_x25519 = zero_x_pk }));
+
+    // Sealing with a non-canonical recipient key fails closed and wipes scratch.
+    var scratch: [256]u8 = @splat(0x55);
+    var out_buf: [4096]u8 = undefined;
+    const bad_recs = [_]bundle.Recipient{.{ .mlkem768_x25519 = high_bit_pk }};
+    try std.testing.expectError(
+        error.InvalidRecipient,
+        sealForRecipientsIo(std.testing.io, &bad_recs, .{ .app_id = "canon-app", .bundle_version = 1 }, "secret", &scratch, &out_buf),
+    );
+    try std.testing.expect(wipe.isAllZero(&scratch));
+}
+
+test "I/O wrappers wipe plain_scratch on early errors and preserve buffers on overlap" {
+    var sk: wipe.Secret(hpke.XWing.SECRET_KEY_LEN) = .empty;
+    defer sk.deinit();
+    @memset(sk.asMutSlice(), 0x2a);
+
+    var scratch: [256]u8 = @splat(0xab);
+    var out_buf: [4096]u8 = undefined;
+
+    // Early NoRecipients error in sealForRecipientsIo must still wipe plain_scratch.
+    try std.testing.expectError(
+        error.NoRecipients,
+        sealForRecipientsIo(std.testing.io, &.{}, .{ .app_id = "early-err", .bundle_version = 1 }, "secret", &scratch, &out_buf),
+    );
+    try std.testing.expect(wipe.isAllZero(&scratch));
+
+    // Early NoRecipients error in rekeyForRecipientsIo must still wipe plain_scratch.
+    @memset(&scratch, 0xcd);
+    try std.testing.expectError(
+        error.NoRecipients,
+        rekeyForRecipientsIo(
+            std.testing.io,
+            "not-a-blob",
+            .{ .app_id = "early-err", .bundle_version = 1 },
+            &sk,
+            .{},
+            &.{},
+            .{ .app_id = "early-err", .bundle_version = 2 },
+            &scratch,
+            &out_buf,
+        ),
+    );
+    try std.testing.expect(wipe.isAllZero(&scratch));
+
+    // Overlap with plain_scratch returns OverlappingBuffers WITHOUT wiping caller secret.
+    try std.testing.expectError(
+        error.OverlappingBuffers,
+        rekeyForRecipientsIo(
+            std.testing.io,
+            "not-a-blob",
+            .{ .app_id = "early-err", .bundle_version = 1 },
+            &sk,
+            .{},
+            &.{},
+            .{ .app_id = "early-err", .bundle_version = 2 },
+            sk.asMutSlice(),
+            &out_buf,
+        ),
+    );
+    try std.testing.expectEqual(@as(u8, 0x2a), sk.asSlice()[0]);
 }
 
 test "envelope seeded adversarial DST: AAD swap, revocation, and ciphertext tampering fail closed" {
