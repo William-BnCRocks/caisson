@@ -80,6 +80,43 @@ pub const PopReplayCache = struct {
     has_pruned: bool = false,
     pruned_up_to_ts: u64 = 0,
 
+    pub fn assertInvariants(self: *const PopReplayCache) void {
+        for (&self.entries, 0..) |*slot, i| {
+            if (!slot.active) continue;
+            std.debug.assert(slot.valid_until_unix >= slot.proof_timestamp_unix);
+            for (self.entries[i + 1 ..]) |*other| {
+                if (!other.active) continue;
+                const dup = std.mem.eql(u8, &slot.capsule_digest, &other.capsule_digest) and
+                    std.mem.eql(u8, &slot.nonce, &other.nonce);
+                std.debug.assert(!dup);
+            }
+        }
+    }
+
+    pub fn stateHash64(self: *const PopReplayCache) u64 {
+        var h = std.hash.Wyhash.init(0xca15_5006_0001_0001);
+        var buf8: [8]u8 = undefined;
+        h.update(&.{@intFromBool(self.has_pruned)});
+        std.mem.writeInt(u64, &buf8, self.pruned_up_to_ts, .little);
+        h.update(&buf8);
+        var active: u64 = 0;
+        for (&self.entries) |*slot| {
+            if (slot.active) active += 1;
+        }
+        std.mem.writeInt(u64, &buf8, active, .little);
+        h.update(&buf8);
+        for (&self.entries) |*slot| {
+            if (!slot.active) continue;
+            h.update(&slot.capsule_digest);
+            h.update(&slot.nonce);
+            std.mem.writeInt(u64, &buf8, slot.proof_timestamp_unix, .little);
+            h.update(&buf8);
+            std.mem.writeInt(u64, &buf8, slot.valid_until_unix, .little);
+            h.update(&buf8);
+        }
+        return h.final();
+    }
+
     pub fn pruneExpired(self: *PopReplayCache, now_unix: u64) usize {
         var pruned: usize = 0;
         for (&self.entries) |*slot| {
@@ -1474,4 +1511,81 @@ test "PopReplayCache binary encode/decode preserves entries, pruned watermark, a
     try std.testing.expectError(error.OverlappingBuffers, cache.encode(std.mem.asBytes(&cache)));
     try std.testing.expectError(error.OverlappingBuffers, PopReplayCache.decode(std.mem.asBytes(&restored), &restored));
     try std.testing.expectError(error.PopReplay, restored.check(&cap_a, &n2, 1_700_000_105, 1_700_000_105));
+}
+
+test "PopReplayCache seeded DST chaos driver preserves invariants and error-path atomicity" {
+    var prng = std.Random.DefaultPrng.init(0xca15_5006_beef_cafe);
+    const rng = prng.random();
+
+    var cache: PopReplayCache = .{};
+    cache.assertInvariants();
+    var wire_buf: [PopReplayCache.MAX_WIRE_LEN]u8 = undefined;
+    var now: u64 = 1_700_000_000;
+
+    for (0..300) |_| {
+        const op = rng.uintLessThan(u8, 6);
+        switch (op) {
+            0, 1 => {
+                now += rng.uintLessThan(u64, 5);
+                var dig: [32]u8 = @splat(0xaa);
+                var nonce: [capsule.POP_NONCE_LEN]u8 = @splat(0);
+                nonce[0] = rng.uintLessThan(u8, 32);
+                const proof_ts = now;
+                const before = cache.stateHash64();
+                if (cache.record(&dig, &nonce, proof_ts, now, 60)) |_| {
+                    cache.assertInvariants();
+                } else |_| {
+                    // Note: check() inside record() may legitimately prune expired slots before returning PopReplay,
+                    // so re-check invariants unconditionally.
+                    cache.assertInvariants();
+                }
+                _ = before;
+            },
+            2 => {
+                // Backward clock jump or replay of pruned watermark must fail closed.
+                now += 80;
+                _ = cache.pruneExpired(now);
+                cache.assertInvariants();
+                if (cache.has_pruned) {
+                    var dig: [32]u8 = @splat(0xaa);
+                    var nonce: [capsule.POP_NONCE_LEN]u8 = @splat(0xfe);
+                    const before = cache.stateHash64();
+                    try std.testing.expectError(error.PopReplay, cache.record(&dig, &nonce, cache.pruned_up_to_ts, now, 60));
+                    try std.testing.expectEqual(before, cache.stateHash64());
+                }
+            },
+            3 => {
+                const encoded = try cache.encode(&wire_buf);
+                var decoded: PopReplayCache = .{};
+                try PopReplayCache.decode(encoded, &decoded);
+                decoded.assertInvariants();
+                // Re-encoding decoded must match byte-for-byte.
+                var wire_buf2: [PopReplayCache.MAX_WIRE_LEN]u8 = undefined;
+                const reencoded = try decoded.encode(&wire_buf2);
+                try std.testing.expectEqualSlices(u8, encoded, reencoded);
+            },
+            4 => {
+                // Single-bit flip in encoded payload must fail closed and leave live cache untouched.
+                const encoded = try cache.encode(&wire_buf);
+                var bad: [PopReplayCache.MAX_WIRE_LEN]u8 = undefined;
+                @memcpy(bad[0..encoded.len], encoded);
+                const flip_idx = rng.uintLessThan(usize, encoded.len);
+                bad[flip_idx] ^= 0x01;
+                const before = cache.stateHash64();
+                try std.testing.expectError(error.InvalidFormat, PopReplayCache.decode(bad[0..encoded.len], &cache));
+                try std.testing.expectEqual(before, cache.stateHash64());
+                cache.assertInvariants();
+            },
+            else => {
+                // Aliased buffers and OutputTooSmall must leave live cache untouched.
+                const before = cache.stateHash64();
+                var tiny: [4]u8 = .{ 0, 0, 0, 0 };
+                try std.testing.expectError(error.OutputTooSmall, cache.encode(&tiny));
+                try std.testing.expectEqual(before, cache.stateHash64());
+                try std.testing.expectError(error.OverlappingBuffers, PopReplayCache.decode(std.mem.asBytes(&cache), &cache));
+                try std.testing.expectEqual(before, cache.stateHash64());
+                cache.assertInvariants();
+            },
+        }
+    }
 }
