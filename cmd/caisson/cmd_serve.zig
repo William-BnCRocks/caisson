@@ -395,13 +395,26 @@ fn clearSocketReadTimeout(stream: Io.net.Stream) void {
     std.posix.setsockopt(stream.socket.handle, std.posix.SOL.SOCKET, std.posix.SO.RCVTIMEO, tv_bytes) catch {};
 }
 
-fn setSocketOwnerOnlyPerms(sock_path: []const u8) void {
-    if (builtin.os.tag != .linux) return;
-    if (sock_path.len >= Io.net.UnixAddress.max_len) return;
+fn verifyOwnerPrivateParentDir(io: Io, sock_path: []const u8) !void {
+    if (builtin.os.tag == .windows) return;
+    const parent = std.fs.path.dirname(sock_path) orelse ".";
+    const st = Io.Dir.cwd().statFile(io, parent, .{}) catch return error.InsecureSocketDirectory;
+    if (st.kind != .directory) return error.InsecureSocketDirectory;
+    if ((st.permissions.toMode() & 0o077) != 0) return error.InsecureSocketDirectory;
+}
+
+fn setSocketOwnerOnlyPerms(sock_path: []const u8) !void {
+    if (builtin.os.tag == .windows) return;
+    if (sock_path.len >= Io.net.UnixAddress.max_len) return error.SocketPermissionFailed;
     var z: [Io.net.UnixAddress.max_len + 1]u8 = @splat(0);
     @memcpy(z[0..sock_path.len], sock_path);
     z[sock_path.len] = 0;
-    _ = std.os.linux.chmod(@ptrCast(&z), 0o600);
+    if (builtin.os.tag == .linux) {
+        const rc = std.os.linux.chmod(@ptrCast(&z), 0o600);
+        if (std.os.linux.errno(rc) != .SUCCESS) return error.SocketPermissionFailed;
+    } else {
+        if (std.c.chmod(@ptrCast(&z), 0o600) != 0) return error.SocketPermissionFailed;
+    }
 }
 
 const WinWatchdogApi = if (builtin.os.tag == .windows) struct {
@@ -492,17 +505,37 @@ const TetherSlot = struct {
     runner_id_len: u8 = 0,
     expires_at: u64 = 0,
     sock: ActiveSocketSlot = .{},
+    win_pipe_conn: ?*win_platform.WindowsControlPipeConn = null,
     thread: ?std.Thread = null,
     done: std.atomic.Value(bool) = .init(false),
 
     fn runnerSlice(self: *const TetherSlot) []const u8 {
         return self.runner_id[0..@min(self.runner_id_len, caisson.lease.MAX_RUNNER_ID_LEN)];
     }
+
+    fn disconnect(self: *TetherSlot, io: Io) void {
+        self.sock.shutdown(io);
+        if (self.win_pipe_conn) |conn| {
+            conn.cancelIo();
+        }
+    }
 };
 
 const DetachedSigner = struct {
     agent: *caisson.ssh_agent.AgentStore,
     listener: *cmd_exec.SshAgentListener,
+};
+
+const SigningKeyRef = struct {
+    active: bool = false,
+    lease_id: [caisson.lease.LEASE_ID_LEN]u8 = @splat(0),
+    key_blob: [caisson.ssh_agent.ED25519_PUBKEY_BLOB_LEN]u8 = @splat(0),
+
+    fn clear(self: *SigningKeyRef) void {
+        caisson.wipe.array(self.lease_id.len, &self.lease_id);
+        caisson.wipe.array(self.key_blob.len, &self.key_blob);
+        self.active = false;
+    }
 };
 
 const RunnerSignerSlot = struct {
@@ -512,9 +545,25 @@ const RunnerSignerSlot = struct {
     expires_at: u64 = 0,
     agent: ?*caisson.ssh_agent.AgentStore = null,
     listener: ?*cmd_exec.SshAgentListener = null,
+    keys: [caisson.ssh_agent.MAX_IDENTITIES]SigningKeyRef = @splat(.{}),
+    key_count: usize = 0,
 
     fn runnerSlice(self: *const RunnerSignerSlot) []const u8 {
         return self.runner_id[0..@min(self.runner_id_len, caisson.lease.MAX_RUNNER_ID_LEN)];
+    }
+
+    fn revokeLeaseKey(self: *RunnerSignerSlot, lease_id: *const [caisson.lease.LEASE_ID_LEN]u8) bool {
+        if (!self.active) return false;
+        const listener = self.listener orelse return false;
+        for (&self.keys) |*k| {
+            if (k.active and std.crypto.timing_safe.eql([caisson.lease.LEASE_ID_LEN]u8, k.lease_id, lease_id.*)) {
+                _ = listener.revokeKey(&k.key_blob);
+                k.clear();
+                if (self.key_count > 0) self.key_count -= 1;
+                return true;
+            }
+        }
+        return false;
     }
 
     fn detach(self: *RunnerSignerSlot) ?DetachedSigner {
@@ -526,6 +575,8 @@ const RunnerSignerSlot = struct {
         caisson.wipe.array(self.runner_id.len, &self.runner_id);
         self.runner_id_len = 0;
         self.expires_at = 0;
+        for (&self.keys) |*k| k.clear();
+        self.key_count = 0;
         self.agent = null;
         self.listener = null;
         self.active = false;
@@ -543,7 +594,7 @@ fn destroyDetachedSigners(gpa: std.mem.Allocator, list: []const DetachedSigner) 
 
 const ResponseSink = union(enum) {
     stream: Io.net.Stream,
-    win_pipe: *const win_platform.WindowsControlPipeServer,
+    win_pipe: *const win_platform.WindowsControlPipeConn,
 
     fn writeHttp(
         self: ResponseSink,
@@ -552,14 +603,14 @@ const ResponseSink = union(enum) {
         content_type: []const u8,
         extra_header: ?[]const u8,
         body: []const u8,
-    ) void {
+    ) bool {
         var hdr_buf: [512]u8 = undefined;
         var fbs = Io.Writer.fixed(&hdr_buf);
-        fbs.print("HTTP/1.1 {s}\r\nContent-Type: {s}\r\n", .{ status_line, content_type }) catch return;
+        fbs.print("HTTP/1.1 {s}\r\nContent-Type: {s}\r\n", .{ status_line, content_type }) catch return false;
         if (extra_header) |hdr| {
-            fbs.print("{s}\r\n", .{hdr}) catch return;
+            fbs.print("{s}\r\n", .{hdr}) catch return false;
         }
-        fbs.print("Content-Length: {d}\r\nConnection: close\r\n\r\n", .{body.len}) catch return;
+        fbs.print("Content-Length: {d}\r\nConnection: close\r\n\r\n", .{body.len}) catch return false;
         const head = hdr_buf[0..fbs.end];
 
         switch (self) {
@@ -567,13 +618,15 @@ const ResponseSink = union(enum) {
                 var wbuf: [4096]u8 = undefined;
                 defer caisson.wipe.array(wbuf.len, &wbuf);
                 var w = st.writer(io, &wbuf);
-                w.interface.writeAll(head) catch return;
-                if (body.len > 0) w.interface.writeAll(body) catch return;
-                w.interface.flush() catch {};
+                w.interface.writeAll(head) catch return false;
+                if (body.len > 0) w.interface.writeAll(body) catch return false;
+                w.interface.flush() catch return false;
+                return true;
             },
             .win_pipe => |pipe| {
-                if (!pipe.writeAll(head)) return;
-                if (body.len > 0) _ = pipe.writeAll(body);
+                if (!pipe.writeAll(head)) return false;
+                if (body.len > 0 and !pipe.writeAll(body)) return false;
+                return true;
             },
         }
     }
@@ -638,7 +691,7 @@ pub const ServeDaemon = struct {
             if (runner_filter) |rf| {
                 if (!std.mem.eql(u8, t.runnerSlice(), rf)) continue;
             }
-            t.sock.shutdown(self.io);
+            t.disconnect(self.io);
         }
     }
 
@@ -706,7 +759,7 @@ pub const ServeDaemon = struct {
                 } else {
                     for (&self.tethers) |*t| {
                         if (t.active and now >= t.expires_at) {
-                            t.sock.shutdown(self.io);
+                            t.disconnect(self.io);
                         }
                     }
                     detached_count = self.detachSignersLocked(null, now, &detached);
@@ -760,7 +813,7 @@ pub const ServeDaemon = struct {
             self.watchdog_thread = null;
         }
         for (&self.tethers) |*t| {
-            t.sock.shutdown(self.io);
+            t.disconnect(self.io);
             if (t.thread) |th| {
                 th.join();
                 t.thread = null;
@@ -896,13 +949,19 @@ pub const ServeDaemon = struct {
             .unix_socket => {
                 if (builtin.os.tag == .windows) return error.UnsupportedTransport;
                 if (parsed.socket_path) |explicit| {
+                    // Fail closed before listening if the parent directory is accessible to group/other.
+                    try verifyOwnerPrivateParentDir(io, explicit);
                     const owned_sp = try gpa.dupe(u8, explicit);
                     errdefer gpa.free(owned_sp);
                     const ua = try Io.net.UnixAddress.init(owned_sp);
-                    const server = try ua.listen(io, .{});
+                    var server = try ua.listen(io, .{});
+                    errdefer {
+                        server.deinit(io);
+                        Io.Dir.cwd().deleteFile(io, owned_sp) catch {};
+                    }
+                    try setSocketOwnerOnlyPerms(owned_sp);
                     self.unix_sock_path = owned_sp;
                     self.server = server;
-                    setSocketOwnerOnlyPerms(owned_sp);
                 } else {
                     const base_dir = std.mem.trimEnd(
                         u8,
@@ -920,15 +979,20 @@ pub const ServeDaemon = struct {
                     const dir_path = try std.fmt.allocPrint(gpa, "{s}/caisson-serve-{s}", .{ root, hex });
                     errdefer gpa.free(dir_path);
                     try Io.Dir.cwd().createDir(io, dir_path, .fromMode(0o700));
-                    self.unix_sock_dir = dir_path;
+                    errdefer Io.Dir.cwd().deleteDir(io, dir_path) catch {};
 
                     const sock_path = try std.fmt.allocPrint(gpa, "{s}/serve.sock", .{dir_path});
                     errdefer gpa.free(sock_path);
                     const ua = try Io.net.UnixAddress.init(sock_path);
-                    const server = try ua.listen(io, .{});
+                    var server = try ua.listen(io, .{});
+                    errdefer {
+                        server.deinit(io);
+                        Io.Dir.cwd().deleteFile(io, sock_path) catch {};
+                    }
+                    try setSocketOwnerOnlyPerms(sock_path);
+                    self.unix_sock_dir = dir_path;
                     self.unix_sock_path = sock_path;
                     self.server = server;
-                    setSocketOwnerOnlyPerms(sock_path);
                 }
             },
             .named_pipe => {
@@ -977,55 +1041,71 @@ pub const ServeDaemon = struct {
         if (builtin.os.tag != .windows) return;
         const pipe = &(self.win_pipe orelse return);
         while (!self.stop.load(.acquire)) {
-            if (!pipe.acceptOne(&self.stop)) break;
-            defer pipe.disconnect();
-            if (self.stop.load(.acquire)) break;
-            self.handleWindowsPipeConnection(pipe);
+            var accepted = pipe.acceptOne(&self.stop) orelse break;
+            if (self.stop.load(.acquire)) {
+                accepted.close();
+                break;
+            }
+            const conn = self.gpa.create(win_platform.WindowsControlPipeConn) catch {
+                accepted.close();
+                continue;
+            };
+            conn.* = accepted;
+            const transferred = self.handleWindowsPipeConnection(conn);
+            if (!transferred) {
+                conn.drainAndClose(250);
+                self.gpa.destroy(conn);
+            }
         }
     }
 
-    fn handleWindowsPipeConnection(self: *ServeDaemon, pipe: *const win_platform.WindowsControlPipeServer) void {
-        const req_buf = self.gpa.alloc(u8, MAX_SERVE_REQ_BYTES) catch return;
+    fn handleWindowsPipeConnection(self: *ServeDaemon, conn: *win_platform.WindowsControlPipeConn) bool {
+        const req_buf = self.gpa.alloc(u8, MAX_SERVE_REQ_BYTES) catch return false;
         defer {
             caisson.wipe.slice(req_buf);
             self.gpa.free(req_buf);
         }
-        const sink: ResponseSink = .{ .win_pipe = pipe };
+        const sink: ResponseSink = .{ .win_pipe = conn };
+        const deadline_ms = monotonicMs(self.io) +| self.conn_timeout_ms;
 
         var total: usize = 0;
         var head_end: ?usize = null;
         while (total < req_buf.len) {
-            const n = pipe.readSome(req_buf[total..], self.conn_timeout_ms);
+            const prev_total = total;
+            const remaining_ms = deadline_ms -| monotonicMs(self.io);
+            const n = if (remaining_ms == 0) 0 else conn.readSome(req_buf[total..], remaining_ms);
             if (n == 0) break;
             total += n;
-            if (std.mem.indexOf(u8, req_buf[0..total], "\r\n\r\n")) |idx| {
-                head_end = idx + 4;
+            const scan_start = prev_total -| 3;
+            if (std.mem.indexOf(u8, req_buf[scan_start..total], "\r\n\r\n")) |idx| {
+                head_end = scan_start + idx + 4;
                 break;
             }
-            if (std.mem.indexOf(u8, req_buf[0..total], "\n\n")) |idx| {
-                head_end = idx + 2;
+            if (std.mem.indexOf(u8, req_buf[scan_start..total], "\n\n")) |idx| {
+                head_end = scan_start + idx + 2;
                 break;
             }
         }
         const hdr_end = head_end orelse {
-            sink.writeHttp(self.io, "400 Bad Request", "text/plain; charset=utf-8", null, "invalid_http_request\n");
-            return;
+            _ = sink.writeHttp(self.io, "400 Bad Request", "text/plain; charset=utf-8", null, "invalid_http_request\n");
+            return false;
         };
 
-        const parsed_hdr = self.parseRequestHeaders(req_buf[0..hdr_end], sink) orelse return;
+        const parsed_hdr = self.parseRequestHeaders(req_buf[0..hdr_end], sink) orelse return false;
         if (parsed_hdr.content_len > req_buf.len - hdr_end) {
-            sink.writeHttp(self.io, "413 Payload Too Large", "text/plain; charset=utf-8", null, "payload_too_large\n");
-            return;
+            _ = sink.writeHttp(self.io, "413 Payload Too Large", "text/plain; charset=utf-8", null, "payload_too_large\n");
+            return false;
         }
         while (total < hdr_end + parsed_hdr.content_len) {
-            const n = pipe.readSome(req_buf[total .. hdr_end + parsed_hdr.content_len], self.conn_timeout_ms);
+            const remaining_ms = deadline_ms -| monotonicMs(self.io);
+            const n = if (remaining_ms == 0) 0 else conn.readSome(req_buf[total .. hdr_end + parsed_hdr.content_len], remaining_ms);
             if (n == 0) {
-                sink.writeHttp(self.io, "400 Bad Request", "text/plain; charset=utf-8", null, "truncated_body\n");
-                return;
+                _ = sink.writeHttp(self.io, "400 Bad Request", "text/plain; charset=utf-8", null, "truncated_body\n");
+                return false;
             }
             total += n;
         }
-        _ = self.dispatchRequest(parsed_hdr, req_buf[hdr_end .. hdr_end + parsed_hdr.content_len], sink, null);
+        return self.dispatchRequest(parsed_hdr, req_buf[hdr_end .. hdr_end + parsed_hdr.content_len], sink, null, conn);
     }
 
     fn serveLoop(self: *ServeDaemon) void {
@@ -1049,6 +1129,12 @@ pub const ServeDaemon = struct {
             setSocketTimeouts(stream);
             self.active_client_fd.set(self.io, stream.socket.handle);
             self.armConnectionDeadline();
+            if (self.stop.load(.acquire)) {
+                self.clearConnectionDeadline();
+                self.active_client_fd.clear(self.io);
+                stream.close(self.io);
+                break;
+            }
             const transferred = self.handleStreamConnection(stream);
             self.clearConnectionDeadline();
             self.active_client_fd.clear(self.io);
@@ -1067,25 +1153,25 @@ pub const ServeDaemon = struct {
 
     fn parseRequestHeaders(self: *ServeDaemon, head: []const u8, sink: ResponseSink) ?ParsedRequestHead {
         const first_nl = std.mem.indexOfScalar(u8, head, '\n') orelse {
-            sink.writeHttp(self.io, "400 Bad Request", "text/plain; charset=utf-8", null, "invalid_request_line\n");
+            _ = sink.writeHttp(self.io, "400 Bad Request", "text/plain; charset=utf-8", null, "invalid_request_line\n");
             return null;
         };
         const req_line = std.mem.trimEnd(u8, head[0..first_nl], "\r");
         var tok = std.mem.tokenizeScalar(u8, req_line, ' ');
         const method = tok.next() orelse {
-            sink.writeHttp(self.io, "400 Bad Request", "text/plain; charset=utf-8", null, "invalid_request_line\n");
+            _ = sink.writeHttp(self.io, "400 Bad Request", "text/plain; charset=utf-8", null, "invalid_request_line\n");
             return null;
         };
         const target = tok.next() orelse {
-            sink.writeHttp(self.io, "400 Bad Request", "text/plain; charset=utf-8", null, "invalid_request_line\n");
+            _ = sink.writeHttp(self.io, "400 Bad Request", "text/plain; charset=utf-8", null, "invalid_request_line\n");
             return null;
         };
         const version = tok.next() orelse {
-            sink.writeHttp(self.io, "400 Bad Request", "text/plain; charset=utf-8", null, "invalid_request_line\n");
+            _ = sink.writeHttp(self.io, "400 Bad Request", "text/plain; charset=utf-8", null, "invalid_request_line\n");
             return null;
         };
         if (tok.next() != null or !std.mem.startsWith(u8, version, "HTTP/1.")) {
-            sink.writeHttp(self.io, "400 Bad Request", "text/plain; charset=utf-8", null, "invalid_request_line\n");
+            _ = sink.writeHttp(self.io, "400 Bad Request", "text/plain; charset=utf-8", null, "invalid_request_line\n");
             return null;
         }
 
@@ -1103,23 +1189,23 @@ pub const ServeDaemon = struct {
                 const name = std.mem.trim(u8, line[0..colon], " \t");
                 const val = std.mem.trim(u8, line[colon + 1 ..], " \t");
                 if (std.ascii.eqlIgnoreCase(name, "transfer-encoding")) {
-                    sink.writeHttp(self.io, "400 Bad Request", "text/plain; charset=utf-8", null, "unsupported_transfer_encoding\n");
+                    _ = sink.writeHttp(self.io, "400 Bad Request", "text/plain; charset=utf-8", null, "unsupported_transfer_encoding\n");
                     return null;
                 }
                 if (std.ascii.eqlIgnoreCase(name, "content-length")) {
                     if (saw_content_len) {
-                        sink.writeHttp(self.io, "400 Bad Request", "text/plain; charset=utf-8", null, "duplicate_content_length\n");
+                        _ = sink.writeHttp(self.io, "400 Bad Request", "text/plain; charset=utf-8", null, "duplicate_content_length\n");
                         return null;
                     }
                     content_len = std.fmt.parseInt(usize, val, 10) catch {
-                        sink.writeHttp(self.io, "400 Bad Request", "text/plain; charset=utf-8", null, "invalid_content_length\n");
+                        _ = sink.writeHttp(self.io, "400 Bad Request", "text/plain; charset=utf-8", null, "invalid_content_length\n");
                         return null;
                     };
                     saw_content_len = true;
                 }
                 if (std.ascii.eqlIgnoreCase(name, "authorization")) {
                     if (saw_auth) {
-                        sink.writeHttp(self.io, "400 Bad Request", "text/plain; charset=utf-8", null, "duplicate_authorization\n");
+                        _ = sink.writeHttp(self.io, "400 Bad Request", "text/plain; charset=utf-8", null, "duplicate_authorization\n");
                         return null;
                     }
                     saw_auth = true;
@@ -1129,7 +1215,7 @@ pub const ServeDaemon = struct {
                 }
                 if (std.ascii.eqlIgnoreCase(name, "x-caisson-recipient")) {
                     if (recipient_hdr != null) {
-                        sink.writeHttp(self.io, "400 Bad Request", "text/plain; charset=utf-8", null, "duplicate_recipient\n");
+                        _ = sink.writeHttp(self.io, "400 Bad Request", "text/plain; charset=utf-8", null, "duplicate_recipient\n");
                         return null;
                     }
                     recipient_hdr = val;
@@ -1138,7 +1224,7 @@ pub const ServeDaemon = struct {
         }
 
         if (self.require_bearer and (!saw_auth or !auth_ok)) {
-            sink.writeHttp(self.io, "401 Unauthorized", "text/plain; charset=utf-8", "WWW-Authenticate: Bearer", "unauthorized\n");
+            _ = sink.writeHttp(self.io, "401 Unauthorized", "text/plain; charset=utf-8", "WWW-Authenticate: Bearer", "unauthorized\n");
             return null;
         }
 
@@ -1168,7 +1254,7 @@ pub const ServeDaemon = struct {
         while (total < req_buf.len) {
             const line = r.interface.takeDelimiterInclusive('\n') catch break;
             if (line.len > req_buf.len - total) {
-                sink.writeHttp(self.io, "413 Payload Too Large", "text/plain; charset=utf-8", null, "payload_too_large\n");
+                _ = sink.writeHttp(self.io, "413 Payload Too Large", "text/plain; charset=utf-8", null, "payload_too_large\n");
                 return false;
             }
             @memcpy(req_buf[total..][0..line.len], line);
@@ -1180,7 +1266,7 @@ pub const ServeDaemon = struct {
         }
 
         const header_bytes = head_end orelse {
-            sink.writeHttp(self.io, "400 Bad Request", "text/plain; charset=utf-8", null, "invalid_http_request\n");
+            _ = sink.writeHttp(self.io, "400 Bad Request", "text/plain; charset=utf-8", null, "invalid_http_request\n");
             return false;
         };
 
@@ -1188,7 +1274,7 @@ pub const ServeDaemon = struct {
 
         if (parsed_hdr.content_len > 0) {
             if (parsed_hdr.content_len > req_buf.len - total) {
-                sink.writeHttp(self.io, "413 Payload Too Large", "text/plain; charset=utf-8", null, "payload_too_large\n");
+                _ = sink.writeHttp(self.io, "413 Payload Too Large", "text/plain; charset=utf-8", null, "payload_too_large\n");
                 return false;
             }
             const body_dst = req_buf[total..][0..parsed_hdr.content_len];
@@ -1199,13 +1285,13 @@ pub const ServeDaemon = struct {
                 body_read += n;
             }
             if (body_read < parsed_hdr.content_len) {
-                sink.writeHttp(self.io, "400 Bad Request", "text/plain; charset=utf-8", null, "truncated_body\n");
+                _ = sink.writeHttp(self.io, "400 Bad Request", "text/plain; charset=utf-8", null, "truncated_body\n");
                 return false;
             }
             total += parsed_hdr.content_len;
         }
 
-        return self.dispatchRequest(parsed_hdr, req_buf[header_bytes..total], sink, stream);
+        return self.dispatchRequest(parsed_hdr, req_buf[header_bytes..total], sink, stream, null);
     }
 
     fn dispatchRequest(
@@ -1214,61 +1300,65 @@ pub const ServeDaemon = struct {
         body: []const u8,
         sink: ResponseSink,
         raw_stream: ?Io.net.Stream,
+        raw_win_conn: ?*win_platform.WindowsControlPipeConn,
     ) bool {
         if (std.mem.eql(u8, hdr.target, "/healthz")) {
             if (!std.mem.eql(u8, hdr.method, "GET")) {
-                sink.writeHttp(self.io, "405 Method Not Allowed", "text/plain; charset=utf-8", null, "method_not_allowed\n");
+                _ = sink.writeHttp(self.io, "405 Method Not Allowed", "text/plain; charset=utf-8", null, "method_not_allowed\n");
                 return false;
             }
             self.handleHealthz(sink);
             return false;
         } else if (std.mem.eql(u8, hdr.target, "/v1/lease")) {
             if (!std.mem.eql(u8, hdr.method, "POST")) {
-                sink.writeHttp(self.io, "405 Method Not Allowed", "text/plain; charset=utf-8", null, "method_not_allowed\n");
+                _ = sink.writeHttp(self.io, "405 Method Not Allowed", "text/plain; charset=utf-8", null, "method_not_allowed\n");
                 return false;
             }
             self.handleLease(sink, body);
             return false;
         } else if (std.mem.eql(u8, hdr.target, "/v1/grant")) {
             if (!std.mem.eql(u8, hdr.method, "POST")) {
-                sink.writeHttp(self.io, "405 Method Not Allowed", "text/plain; charset=utf-8", null, "method_not_allowed\n");
+                _ = sink.writeHttp(self.io, "405 Method Not Allowed", "text/plain; charset=utf-8", null, "method_not_allowed\n");
                 return false;
             }
             self.handleGrant(sink, hdr.recipient_hdr, body);
             return false;
         } else if (std.mem.startsWith(u8, hdr.target, "/v1/tether?")) {
             if (!std.mem.eql(u8, hdr.method, "GET")) {
-                sink.writeHttp(self.io, "405 Method Not Allowed", "text/plain; charset=utf-8", null, "method_not_allowed\n");
+                _ = sink.writeHttp(self.io, "405 Method Not Allowed", "text/plain; charset=utf-8", null, "method_not_allowed\n");
                 return false;
             }
             const runner_query = hdr.target["/v1/tether?".len..];
             if (!std.mem.startsWith(u8, runner_query, "runner=")) {
-                sink.writeHttp(self.io, "400 Bad Request", "text/plain; charset=utf-8", null, "missing_runner\n");
+                _ = sink.writeHttp(self.io, "400 Bad Request", "text/plain; charset=utf-8", null, "missing_runner\n");
                 return false;
             }
             const runner_id = runner_query["runner=".len..];
             if (raw_stream) |st| {
                 return self.handleTetherStream(st, runner_id);
             }
-            sink.writeHttp(self.io, "501 Not Implemented", "text/plain; charset=utf-8", null, "tether_requires_stream\n");
+            if (raw_win_conn) |conn| {
+                return self.handleTetherPipe(conn, runner_id);
+            }
+            _ = sink.writeHttp(self.io, "501 Not Implemented", "text/plain; charset=utf-8", null, "tether_requires_stream\n");
             return false;
         } else if (std.mem.eql(u8, hdr.target, "/v1/revoke")) {
             if (!std.mem.eql(u8, hdr.method, "POST")) {
-                sink.writeHttp(self.io, "405 Method Not Allowed", "text/plain; charset=utf-8", null, "method_not_allowed\n");
+                _ = sink.writeHttp(self.io, "405 Method Not Allowed", "text/plain; charset=utf-8", null, "method_not_allowed\n");
                 return false;
             }
             self.handleRevoke(sink, body);
             return false;
         } else if (std.mem.eql(u8, hdr.target, "/v1/shutdown")) {
             if (!std.mem.eql(u8, hdr.method, "POST")) {
-                sink.writeHttp(self.io, "405 Method Not Allowed", "text/plain; charset=utf-8", null, "method_not_allowed\n");
+                _ = sink.writeHttp(self.io, "405 Method Not Allowed", "text/plain; charset=utf-8", null, "method_not_allowed\n");
                 return false;
             }
             self.stop.store(true, .release);
-            sink.writeHttp(self.io, "200 OK", "text/plain; charset=utf-8", null, "status=shutting_down\n");
+            _ = sink.writeHttp(self.io, "200 OK", "text/plain; charset=utf-8", null, "status=shutting_down\n");
             return false;
         } else {
-            sink.writeHttp(self.io, "404 Not Found", "text/plain; charset=utf-8", null, "not_found\n");
+            _ = sink.writeHttp(self.io, "404 Not Found", "text/plain; charset=utf-8", null, "not_found\n");
             return false;
         }
     }
@@ -1291,7 +1381,7 @@ pub const ServeDaemon = struct {
             cached_records = self.vault.count();
         }
         if (!is_valid) {
-            sink.writeHttp(self.io, "503 Service Unavailable", "text/plain; charset=utf-8", null, "status=locked\n");
+            _ = sink.writeHttp(self.io, "503 Service Unavailable", "text/plain; charset=utf-8", null, "status=locked\n");
             return;
         }
         const msg = std.fmt.bufPrint(
@@ -1299,7 +1389,7 @@ pub const ServeDaemon = struct {
             "status=ok\nsession_expires_at={d}\nactive_leases={d}\ncached_records={d}\n",
             .{ expires_at, active_leases, cached_records },
         ) catch return;
-        sink.writeHttp(self.io, "200 OK", "text/plain; charset=utf-8", null, msg);
+        _ = sink.writeHttp(self.io, "200 OK", "text/plain; charset=utf-8", null, msg);
     }
 
     fn isRunnerExternallyRevoked(self: *ServeDaemon, runner_id: []const u8, now_unix: u64) !bool {
@@ -1361,17 +1451,17 @@ pub const ServeDaemon = struct {
     fn handleTetherStream(self: *ServeDaemon, stream: Io.net.Stream, runner_id: []const u8) bool {
         const sink: ResponseSink = .{ .stream = stream };
         if (!caisson.lease.isValidIdent(runner_id, caisson.lease.MAX_RUNNER_ID_LEN)) {
-            sink.writeHttp(self.io, "400 Bad Request", "text/plain; charset=utf-8", null, "invalid_runner\n");
+            _ = sink.writeHttp(self.io, "400 Bad Request", "text/plain; charset=utf-8", null, "invalid_runner\n");
             return false;
         }
 
         const now = self.nowUnix();
         const ext_revoked = self.isRunnerExternallyRevoked(runner_id, now) catch {
-            sink.writeHttp(self.io, "500 Internal Server Error", "text/plain; charset=utf-8", null, "revocation_store_error\n");
+            _ = sink.writeHttp(self.io, "500 Internal Server Error", "text/plain; charset=utf-8", null, "revocation_store_error\n");
             return false;
         };
         if (ext_revoked) {
-            sink.writeHttp(self.io, "403 Forbidden", "text/plain; charset=utf-8", null, "runner_revoked\n");
+            _ = sink.writeHttp(self.io, "403 Forbidden", "text/plain; charset=utf-8", null, "runner_revoked\n");
             return false;
         }
 
@@ -1388,7 +1478,7 @@ pub const ServeDaemon = struct {
             if (!self.session.isValid(now)) {
                 err_status = "503 Service Unavailable";
                 err_body = "session_locked\n";
-            } else if (self.leases.isRunnerRevoked(runner_id)) {
+            } else if (self.leases.isRunnerRevoked(runner_id) or self.leases.revocation_saturated) {
                 err_status = "403 Forbidden";
                 err_body = "runner_revoked\n";
             } else {
@@ -1412,7 +1502,7 @@ pub const ServeDaemon = struct {
         }
 
         if (err_status) |st| {
-            sink.writeHttp(self.io, st, "text/plain; charset=utf-8", null, err_body);
+            _ = sink.writeHttp(self.io, st, "text/plain; charset=utf-8", null, err_body);
             return false;
         }
 
@@ -1450,6 +1540,103 @@ pub const ServeDaemon = struct {
         return true;
     }
 
+    fn tetherWaitPipeLoop(self: *ServeDaemon, slot_idx: usize, conn: *win_platform.WindowsControlPipeConn) void {
+        conn.waitForClose(&self.stop);
+        self.state_mutex.lockUncancelable(self.io);
+        const t = &self.tethers[slot_idx];
+        t.win_pipe_conn = null;
+        caisson.wipe.array(t.runner_id.len, &t.runner_id);
+        t.runner_id_len = 0;
+        t.expires_at = 0;
+        t.active = false;
+        t.done.store(true, .release);
+        self.state_mutex.unlock(self.io);
+        conn.close();
+        self.gpa.destroy(conn);
+    }
+
+    fn handleTetherPipe(self: *ServeDaemon, conn: *win_platform.WindowsControlPipeConn, runner_id: []const u8) bool {
+        const sink: ResponseSink = .{ .win_pipe = conn };
+        if (!caisson.lease.isValidIdent(runner_id, caisson.lease.MAX_RUNNER_ID_LEN)) {
+            _ = sink.writeHttp(self.io, "400 Bad Request", "text/plain; charset=utf-8", null, "invalid_runner\n");
+            return false;
+        }
+
+        const now = self.nowUnix();
+        const ext_revoked = self.isRunnerExternallyRevoked(runner_id, now) catch {
+            _ = sink.writeHttp(self.io, "500 Internal Server Error", "text/plain; charset=utf-8", null, "revocation_store_error\n");
+            return false;
+        };
+        if (ext_revoked) {
+            _ = sink.writeHttp(self.io, "403 Forbidden", "text/plain; charset=utf-8", null, "runner_revoked\n");
+            return false;
+        }
+
+        self.reapFinishedTethers();
+
+        var slot_idx: ?usize = null;
+        var err_status: ?[]const u8 = null;
+        var err_body: []const u8 = "";
+
+        {
+            self.state_mutex.lockUncancelable(self.io);
+            defer self.state_mutex.unlock(self.io);
+            _ = self.session.expireIfNeeded(now);
+            if (!self.session.isValid(now)) {
+                err_status = "503 Service Unavailable";
+                err_body = "session_locked\n";
+            } else if (self.leases.isRunnerRevoked(runner_id) or self.leases.revocation_saturated) {
+                err_status = "403 Forbidden";
+                err_body = "runner_revoked\n";
+            } else {
+                for (&self.tethers, 0..) |*t, idx| {
+                    if (!t.active and t.thread == null) {
+                        slot_idx = idx;
+                        t.active = true;
+                        @memcpy(t.runner_id[0..runner_id.len], runner_id);
+                        t.runner_id_len = @intCast(runner_id.len);
+                        t.expires_at = self.session.expires_at;
+                        t.done.store(false, .release);
+                        t.win_pipe_conn = conn;
+                        break;
+                    }
+                }
+                if (slot_idx == null) {
+                    err_status = "503 Service Unavailable";
+                    err_body = "tether_table_full\n";
+                }
+            }
+        }
+
+        if (err_status) |st| {
+            _ = sink.writeHttp(self.io, st, "text/plain; charset=utf-8", null, err_body);
+            return false;
+        }
+
+        const idx = slot_idx.?;
+        if (!conn.writeAll(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nCache-Control: no-store\r\nConnection: close\r\n\r\nstatus=tethered\n",
+        )) {
+            self.state_mutex.lockUncancelable(self.io);
+            self.tethers[idx].win_pipe_conn = null;
+            self.tethers[idx].active = false;
+            self.state_mutex.unlock(self.io);
+            return false;
+        }
+
+        const th = std.Thread.spawn(.{}, tetherWaitPipeLoop, .{ self, idx, conn }) catch {
+            self.state_mutex.lockUncancelable(self.io);
+            self.tethers[idx].win_pipe_conn = null;
+            self.tethers[idx].active = false;
+            self.state_mutex.unlock(self.io);
+            return false;
+        };
+        self.state_mutex.lockUncancelable(self.io);
+        self.tethers[idx].thread = th;
+        self.state_mutex.unlock(self.io);
+        return true;
+    }
+
     /// Custody-only `POST /v1/grant`: seals a single-runner `LeaseGrant` to the caller's
     /// ephemeral X-Wing public key (`X-Caisson-Recipient: age1pq1...`), clamping all TTLs
     /// to `<= session.expires_at`. For `signing_handle` entries, starts a per-runner ephemeral
@@ -1458,37 +1645,37 @@ pub const ServeDaemon = struct {
     fn handleGrant(self: *ServeDaemon, sink: ResponseSink, recipient_hdr: ?[]const u8, body: []const u8) void {
         const now = self.nowUnix();
         const recip_str = recipient_hdr orelse {
-            sink.writeHttp(self.io, "400 Bad Request", "text/plain; charset=utf-8", null, "missing_recipient\n");
+            _ = sink.writeHttp(self.io, "400 Bad Request", "text/plain; charset=utf-8", null, "missing_recipient\n");
             return;
         };
         const caller_recipient = caisson.bundle.Recipient.parse(recip_str) catch {
-            sink.writeHttp(self.io, "400 Bad Request", "text/plain; charset=utf-8", null, "invalid_recipient\n");
+            _ = sink.writeHttp(self.io, "400 Bad Request", "text/plain; charset=utf-8", null, "invalid_recipient\n");
             return;
         };
         if (caller_recipient != .mlkem768_x25519) {
-            sink.writeHttp(self.io, "400 Bad Request", "text/plain; charset=utf-8", null, "unsupported_recipient\n");
+            _ = sink.writeHttp(self.io, "400 Bad Request", "text/plain; charset=utf-8", null, "unsupported_recipient\n");
             return;
         }
 
         const manifest = self.gpa.create(caisson.lease.Manifest) catch {
-            sink.writeHttp(self.io, "500 Internal Server Error", "text/plain; charset=utf-8", null, "out_of_memory\n");
+            _ = sink.writeHttp(self.io, "500 Internal Server Error", "text/plain; charset=utf-8", null, "out_of_memory\n");
             return;
         };
         manifest.* = .{};
         defer self.gpa.destroy(manifest);
 
         caisson.lease.Manifest.parse(body, manifest) catch {
-            sink.writeHttp(self.io, "400 Bad Request", "text/plain; charset=utf-8", null, "invalid_manifest\n");
+            _ = sink.writeHttp(self.io, "400 Bad Request", "text/plain; charset=utf-8", null, "invalid_manifest\n");
             return;
         };
 
         manifest.assertVaultSyncAllowed() catch {
-            sink.writeHttp(self.io, "403 Forbidden", "text/plain; charset=utf-8", null, "external_local_only_disallowed\n");
+            _ = sink.writeHttp(self.io, "403 Forbidden", "text/plain; charset=utf-8", null, "external_local_only_disallowed\n");
             return;
         };
 
         if (manifest.entry_count == 0 or manifest.entry_count > caisson.grant.MAX_GRANT_ENTRIES) {
-            sink.writeHttp(self.io, "400 Bad Request", "text/plain; charset=utf-8", null, "invalid_entry_count\n");
+            _ = sink.writeHttp(self.io, "400 Bad Request", "text/plain; charset=utf-8", null, "invalid_entry_count\n");
             return;
         }
 
@@ -1499,7 +1686,7 @@ pub const ServeDaemon = struct {
             switch (entry.kind) {
                 .ephemeral_token, .brokered_origin => {
                     if (self.isBlockedEnvKeyFn(entry.envNameSlice())) {
-                        sink.writeHttp(self.io, "403 Forbidden", "text/plain; charset=utf-8", null, "blocked_env_key\n");
+                        _ = sink.writeHttp(self.io, "403 Forbidden", "text/plain; charset=utf-8", null, "blocked_env_key\n");
                         return;
                     }
                 },
@@ -1508,22 +1695,22 @@ pub const ServeDaemon = struct {
             }
         }
         if (signing_count > caisson.ssh_agent.MAX_IDENTITIES) {
-            sink.writeHttp(self.io, "400 Bad Request", "text/plain; charset=utf-8", null, "too_many_signing_handles\n");
+            _ = sink.writeHttp(self.io, "400 Bad Request", "text/plain; charset=utf-8", null, "too_many_signing_handles\n");
             return;
         }
 
         const runner_id = manifest.runnerIdSlice();
         const ext_revoked = self.isRunnerExternallyRevoked(runner_id, now) catch {
-            sink.writeHttp(self.io, "500 Internal Server Error", "text/plain; charset=utf-8", null, "revocation_store_error\n");
+            _ = sink.writeHttp(self.io, "500 Internal Server Error", "text/plain; charset=utf-8", null, "revocation_store_error\n");
             return;
         };
         if (ext_revoked) {
-            sink.writeHttp(self.io, "403 Forbidden", "text/plain; charset=utf-8", null, "runner_revoked\n");
+            _ = sink.writeHttp(self.io, "403 Forbidden", "text/plain; charset=utf-8", null, "runner_revoked\n");
             return;
         }
 
         const grant = self.gpa.create(caisson.grant.LeaseGrant) catch {
-            sink.writeHttp(self.io, "500 Internal Server Error", "text/plain; charset=utf-8", null, "out_of_memory\n");
+            _ = sink.writeHttp(self.io, "500 Internal Server Error", "text/plain; charset=utf-8", null, "out_of_memory\n");
             return;
         };
         grant.* = .{};
@@ -1533,7 +1720,7 @@ pub const ServeDaemon = struct {
         }
 
         const plain_scratch = self.gpa.alloc(u8, caisson.grant.MAX_PLAIN_GRANT_BYTES) catch {
-            sink.writeHttp(self.io, "500 Internal Server Error", "text/plain; charset=utf-8", null, "out_of_memory\n");
+            _ = sink.writeHttp(self.io, "500 Internal Server Error", "text/plain; charset=utf-8", null, "out_of_memory\n");
             return;
         };
         defer {
@@ -1542,7 +1729,7 @@ pub const ServeDaemon = struct {
         }
 
         const sealed_buf = self.gpa.alloc(u8, caisson.grant.MAX_SEALED_GRANT_BYTES) catch {
-            sink.writeHttp(self.io, "500 Internal Server Error", "text/plain; charset=utf-8", null, "out_of_memory\n");
+            _ = sink.writeHttp(self.io, "500 Internal Server Error", "text/plain; charset=utf-8", null, "out_of_memory\n");
             return;
         };
         defer {
@@ -1557,15 +1744,15 @@ pub const ServeDaemon = struct {
         var enc_seed: caisson.wipe.Secret(caisson.bundle.ENCAPS_SEED_LEN) = .empty;
         defer enc_seed.deinit();
         self.io.randomSecure(fk.asMutSlice()) catch {
-            sink.writeHttp(self.io, "500 Internal Server Error", "text/plain; charset=utf-8", null, "entropy_failed\n");
+            _ = sink.writeHttp(self.io, "500 Internal Server Error", "text/plain; charset=utf-8", null, "entropy_failed\n");
             return;
         };
         self.io.randomSecure(&nonce) catch {
-            sink.writeHttp(self.io, "500 Internal Server Error", "text/plain; charset=utf-8", null, "entropy_failed\n");
+            _ = sink.writeHttp(self.io, "500 Internal Server Error", "text/plain; charset=utf-8", null, "entropy_failed\n");
             return;
         };
         self.io.randomSecure(enc_seed.asMutSlice()) catch {
-            sink.writeHttp(self.io, "500 Internal Server Error", "text/plain; charset=utf-8", null, "entropy_failed\n");
+            _ = sink.writeHttp(self.io, "500 Internal Server Error", "text/plain; charset=utf-8", null, "entropy_failed\n");
             return;
         };
         var sealed_len: usize = 0;
@@ -1573,6 +1760,11 @@ pub const ServeDaemon = struct {
         var pending_agent: ?*caisson.ssh_agent.AgentStore = null;
         var pending_listener: ?*cmd_exec.SshAgentListener = null;
         var signer_committed = false;
+        var committed_signer_idx: ?usize = null;
+        var committed_signer_listener: ?*cmd_exec.SshAgentListener = null;
+        var issued_ids: [caisson.grant.MAX_GRANT_ENTRIES][caisson.lease.LEASE_ID_LEN]u8 = @splat(@splat(0));
+        var issued_count: usize = 0;
+        defer for (&issued_ids) |*id| caisson.wipe.array(id.len, id);
         defer {
             if (!signer_committed) {
                 if (pending_listener) |l| l.stopAndDestroy();
@@ -1651,6 +1843,11 @@ pub const ServeDaemon = struct {
                         };
                         const sec = rec.secret.slice();
                         if (entry.kind == .signing_handle) {
+                            if (rec.kind != .ssh_key) {
+                                err_status = "400 Bad Request";
+                                err_body = "record_kind_mismatch\n";
+                                break;
+                            }
                             var seed_chk: caisson.wipe.Secret(caisson.ssh_agent.ED25519_SEED_LEN) = .empty;
                             defer seed_chk.deinit();
                             cmd_exec.parseSigningSeed(sec, &seed_chk) catch {
@@ -1658,10 +1855,17 @@ pub const ServeDaemon = struct {
                                 err_body = "invalid_signing_key\n";
                                 break;
                             };
-                        } else if (sec.len == 0 or sec.len > caisson.grant.MAX_SECRET_LEN or containsCtlOrLineBreak(sec)) {
-                            err_status = "400 Bad Request";
-                            err_body = "invalid_secret_value\n";
-                            break;
+                        } else {
+                            if (rec.kind == .ssh_key) {
+                                err_status = "403 Forbidden";
+                                err_body = "signing_key_custody_violation\n";
+                                break;
+                            }
+                            if (sec.len == 0 or sec.len > caisson.grant.MAX_SECRET_LEN or containsCtlOrLineBreak(sec)) {
+                                err_status = "400 Bad Request";
+                                err_body = "invalid_secret_value\n";
+                                break;
+                            }
                         }
                     }
                 }
@@ -1677,16 +1881,22 @@ pub const ServeDaemon = struct {
                 }
 
                 if (err_status == null) {
-                    var issued_ids: [caisson.grant.MAX_GRANT_ENTRIES][caisson.lease.LEASE_ID_LEN]u8 = @splat(@splat(0));
-                    var issued_count: usize = 0;
+                    var pending_key_blobs: [caisson.ssh_agent.MAX_IDENTITIES][caisson.ssh_agent.ED25519_PUBKEY_BLOB_LEN]u8 = @splat(@splat(0));
+                    var pending_key_count: usize = 0;
+                    var pending_key_refs: [caisson.ssh_agent.MAX_IDENTITIES]SigningKeyRef = @splat(.{});
+                    defer {
+                        for (&pending_key_blobs) |*b| caisson.wipe.array(b.len, b);
+                        for (&pending_key_refs) |*r| r.clear();
+                    }
+
                     var committed = false;
                     defer {
                         if (!committed) {
                             for (issued_ids[0..issued_count]) |*id| {
                                 _ = self.leases.revokeLease(id);
                             }
+                            issued_count = 0;
                         }
-                        for (&issued_ids) |*id| caisson.wipe.array(id.len, id);
                     }
 
                     // Populate signing handles first so we know the listener endpoint before building GrantEntries.
@@ -1717,11 +1927,13 @@ pub const ServeDaemon = struct {
                             };
                             const entry_exp = @min(now +| entry.ttl_secs, grant.expires_at);
                             const entry_ttl = if (entry_exp > now) entry_exp - now else 1;
-                            _ = agent.addEd25519Key(&seed, entry.handleNameSlice(), now, entry_ttl) catch {
+                            const pub_blob = agent.addEd25519Key(&seed, entry.handleNameSlice(), now, entry_ttl) catch {
                                 err_status = "500 Internal Server Error";
                                 err_body = "signing_key_load_failed\n";
                                 break;
                             };
+                            pending_key_blobs[pending_key_count] = pub_blob;
+                            pending_key_count += 1;
                         }
                         if (err_status == null) {
                             var empty_env: std.process.Environ.Map = .init(self.gpa);
@@ -1736,6 +1948,8 @@ pub const ServeDaemon = struct {
                     }
 
                     if (err_status == null) {
+                        var signing_idx: usize = 0;
+                        const max_grant_ttl = if (grant.expires_at > now) grant.expires_at - now else 1;
                         for (manifest.entrySlice()) |*entry| {
                             var lease_id: [caisson.lease.LEASE_ID_LEN]u8 = undefined;
                             defer caisson.wipe.array(lease_id.len, &lease_id);
@@ -1757,7 +1971,9 @@ pub const ServeDaemon = struct {
                                 ent_ptr = &ph_ent;
                             }
 
-                            var info = self.leases.issueLease(runner_id, entry, &lease_id, ent_ptr, now) catch |err| {
+                            var clamped_entry = entry.*;
+                            clamped_entry.ttl_secs = @min(entry.ttl_secs, max_grant_ttl);
+                            var info = self.leases.issueLease(runner_id, &clamped_entry, &lease_id, ent_ptr, now) catch |err| {
                                 err_status = switch (err) {
                                     error.StoreFull => "503 Service Unavailable",
                                     error.RunnerRevoked, error.RevocationStoreFull => "403 Forbidden",
@@ -1774,6 +1990,13 @@ pub const ServeDaemon = struct {
                             const entry_exp = @min(info.expires_at, grant.expires_at);
 
                             if (entry.kind == .signing_handle) {
+                                pending_key_refs[signing_idx] = .{
+                                    .active = true,
+                                    .lease_id = lease_id,
+                                    .key_blob = pending_key_blobs[signing_idx],
+                                };
+                                signing_idx += 1;
+
                                 const ep = pending_listener.?.authSockValue();
                                 var ge = caisson.grant.GrantEntry.initSigningHandle(
                                     &lease_id,
@@ -1871,6 +2094,10 @@ pub const ServeDaemon = struct {
                             slot.expires_at = grant.expires_at;
                             slot.agent = pending_agent;
                             slot.listener = pending_listener;
+                            slot.keys = pending_key_refs;
+                            slot.key_count = pending_key_count;
+                            committed_signer_idx = sidx;
+                            committed_signer_listener = pending_listener;
                             signer_committed = true;
                         }
                         committed = true;
@@ -1880,30 +2107,53 @@ pub const ServeDaemon = struct {
         }
 
         if (err_status) |st| {
-            sink.writeHttp(self.io, st, "text/plain; charset=utf-8", null, err_body);
+            _ = sink.writeHttp(self.io, st, "text/plain; charset=utf-8", null, err_body);
             return;
         }
 
-        sink.writeHttp(self.io, "200 OK", "application/octet-stream", "Cache-Control: no-store", sealed_buf[0..sealed_len]);
+        if (!sink.writeHttp(self.io, "200 OK", "application/octet-stream", "Cache-Control: no-store", sealed_buf[0..sealed_len])) {
+            // Client disconnected before receiving the sealed grant: roll back this request's leases and signer slot.
+            var rollback_detached: [1]DetachedSigner = undefined;
+            var rollback_count: usize = 0;
+            {
+                self.state_mutex.lockUncancelable(self.io);
+                defer self.state_mutex.unlock(self.io);
+                for (issued_ids[0..issued_count]) |*id| {
+                    _ = self.leases.revokeLease(id);
+                }
+                if (committed_signer_idx) |sidx| {
+                    const slot = &self.signers[sidx];
+                    if (slot.active and slot.listener == committed_signer_listener) {
+                        if (slot.detach()) |d| {
+                            rollback_detached[0] = d;
+                            rollback_count = 1;
+                        }
+                    }
+                }
+            }
+            if (rollback_count > 0) {
+                destroyDetachedSigners(self.gpa, rollback_detached[0..rollback_count]);
+            }
+        }
     }
 
     fn handleLease(self: *ServeDaemon, sink: ResponseSink, body: []const u8) void {
         const now = self.nowUnix();
 
         const manifest = self.gpa.create(caisson.lease.Manifest) catch {
-            sink.writeHttp(self.io, "500 Internal Server Error", "text/plain; charset=utf-8", null, "out_of_memory\n");
+            _ = sink.writeHttp(self.io, "500 Internal Server Error", "text/plain; charset=utf-8", null, "out_of_memory\n");
             return;
         };
         manifest.* = .{};
         defer self.gpa.destroy(manifest);
 
         caisson.lease.Manifest.parse(body, manifest) catch {
-            sink.writeHttp(self.io, "400 Bad Request", "text/plain; charset=utf-8", null, "invalid_manifest\n");
+            _ = sink.writeHttp(self.io, "400 Bad Request", "text/plain; charset=utf-8", null, "invalid_manifest\n");
             return;
         };
 
         manifest.assertVaultSyncAllowed() catch {
-            sink.writeHttp(self.io, "403 Forbidden", "text/plain; charset=utf-8", null, "external_local_only_disallowed\n");
+            _ = sink.writeHttp(self.io, "403 Forbidden", "text/plain; charset=utf-8", null, "external_local_only_disallowed\n");
             return;
         };
 
@@ -1912,12 +2162,12 @@ pub const ServeDaemon = struct {
             switch (entry.kind) {
                 .ephemeral_token => {
                     if (self.isBlockedEnvKeyFn(entry.envNameSlice())) {
-                        sink.writeHttp(self.io, "403 Forbidden", "text/plain; charset=utf-8", null, "blocked_env_key\n");
+                        _ = sink.writeHttp(self.io, "403 Forbidden", "text/plain; charset=utf-8", null, "blocked_env_key\n");
                         return;
                     }
                 },
                 .brokered_origin, .signing_handle => {
-                    sink.writeHttp(self.io, "501 Not Implemented", "text/plain; charset=utf-8", null, "unsupported_lease_kind\n");
+                    _ = sink.writeHttp(self.io, "501 Not Implemented", "text/plain; charset=utf-8", null, "unsupported_lease_kind\n");
                     return;
                 },
                 .external_local_only => unreachable,
@@ -1926,16 +2176,16 @@ pub const ServeDaemon = struct {
 
         const runner_id = manifest.runnerIdSlice();
         const ext_revoked = self.isRunnerExternallyRevoked(runner_id, now) catch {
-            sink.writeHttp(self.io, "500 Internal Server Error", "text/plain; charset=utf-8", null, "revocation_store_error\n");
+            _ = sink.writeHttp(self.io, "500 Internal Server Error", "text/plain; charset=utf-8", null, "revocation_store_error\n");
             return;
         };
         if (ext_revoked) {
-            sink.writeHttp(self.io, "403 Forbidden", "text/plain; charset=utf-8", null, "runner_revoked\n");
+            _ = sink.writeHttp(self.io, "403 Forbidden", "text/plain; charset=utf-8", null, "runner_revoked\n");
             return;
         }
 
         const resp_buf = self.gpa.alloc(u8, MAX_SERVE_RESP_BYTES) catch {
-            sink.writeHttp(self.io, "500 Internal Server Error", "text/plain; charset=utf-8", null, "out_of_memory\n");
+            _ = sink.writeHttp(self.io, "500 Internal Server Error", "text/plain; charset=utf-8", null, "out_of_memory\n");
             return;
         };
         defer {
@@ -1988,6 +2238,11 @@ pub const ServeDaemon = struct {
                         }
                         break;
                     };
+                    if (rec.kind == .ssh_key) {
+                        err_status = "403 Forbidden";
+                        err_body = "signing_key_custody_violation\n";
+                        break;
+                    }
                     const sec = rec.secret.slice();
                     if (sec.len == 0 or containsCtlOrLineBreak(sec)) {
                         err_status = "400 Bad Request";
@@ -2067,10 +2322,10 @@ pub const ServeDaemon = struct {
         }
 
         if (err_status) |st| {
-            sink.writeHttp(self.io, st, "text/plain; charset=utf-8", null, err_body);
+            _ = sink.writeHttp(self.io, st, "text/plain; charset=utf-8", null, err_body);
             return;
         }
-        sink.writeHttp(self.io, "200 OK", "text/plain; charset=utf-8", null, resp_buf[0..fbs.end]);
+        _ = sink.writeHttp(self.io, "200 OK", "text/plain; charset=utf-8", null, resp_buf[0..fbs.end]);
     }
 
     fn handleRevoke(self: *ServeDaemon, sink: ResponseSink, body: []const u8) void {
@@ -2119,6 +2374,17 @@ pub const ServeDaemon = struct {
                 const hex = trimmed["lease=".len..];
                 if (store.parseHexFixed(caisson.lease.LEASE_ID_LEN, hex)) |lease_id| {
                     const removed: usize = if (self.leases.revokeLease(&lease_id)) 1 else 0;
+                    for (&self.signers) |*slot| {
+                        if (slot.revokeLeaseKey(&lease_id)) {
+                            if (slot.key_count == 0) {
+                                if (slot.detach()) |d| {
+                                    detached[detached_count] = d;
+                                    detached_count += 1;
+                                }
+                            }
+                            break;
+                        }
+                    }
                     const msg = std.fmt.bufPrint(&resp_buf, "revoked={d}\n", .{removed}) catch {
                         err_status = "500 Internal Server Error";
                         err_body = "format_error\n";
@@ -2140,10 +2406,10 @@ pub const ServeDaemon = struct {
         }
 
         if (err_status) |st| {
-            sink.writeHttp(self.io, st, "text/plain; charset=utf-8", null, err_body);
+            _ = sink.writeHttp(self.io, st, "text/plain; charset=utf-8", null, err_body);
             return;
         }
-        sink.writeHttp(self.io, "200 OK", "text/plain; charset=utf-8", null, resp_buf[0..ok_len]);
+        _ = sink.writeHttp(self.io, "200 OK", "text/plain; charset=utf-8", null, resp_buf[0..ok_len]);
     }
 };
 
@@ -2902,6 +3168,266 @@ test "ServeDaemon custody-only AF_UNIX: X-Wing /v1/grant, per-runner SSH signing
     try std.testing.expectEqual(@as(usize, 0), eof_n);
 
     // Per-runner SSH signing socket must no longer accept connections.
+    const dead_ua = try Io.net.UnixAddress.init(ssh_sock_path);
+    try std.testing.expect(std.meta.isError(dead_ua.connect(io)));
+}
+
+test "ServeDaemon enforces ssh_key custody, per-lease signing revoke, TTL clamping, and private explicit socket dir" {
+    if (builtin.os.tag == .windows) return;
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const tmp_len = try tmp.dir.realPath(io, &dir_buf);
+    const tmp_path = dir_buf[0..tmp_len];
+
+    const vault_dir = try std.fs.path.join(gpa, &.{ tmp_path, "vault" });
+    defer gpa.free(vault_dir);
+    try Io.Dir.cwd().createDir(io, vault_dir, .default_dir);
+    const blobs_dir = try std.fs.path.join(gpa, &.{ vault_dir, "blobs" });
+    defer gpa.free(blobs_dir);
+    try Io.Dir.cwd().createDir(io, blobs_dir, .default_dir);
+
+    var master_sk: caisson.wipe.Secret(caisson.bech32.PQ_IDENTITY_SEED_LEN) = .empty;
+    defer master_sk.deinit();
+    @memset(master_sk.asMutSlice(), 0x71);
+    var master_pk: [caisson.hpke.XWing.PUBLIC_KEY_LEN]u8 = undefined;
+    try caisson.hpke.XWing.derivePublicKey(&master_sk, &master_pk);
+    const recipients = [_]caisson.bundle.Recipient{.{ .mlkem768_x25519 = master_pk }};
+
+    var id_buf: [256]u8 = undefined;
+    const id_str = try caisson.bech32.encodePqIdentity(&master_sk, &id_buf);
+    const id_path = try std.fs.path.join(gpa, &.{ tmp_path, "id.txt" });
+    defer gpa.free(id_path);
+    try store.writeAtomicFile(gpa, io, id_path, id_str, true);
+
+    try store.saveVaultRecipients(gpa, io, vault_dir, &recipients);
+    const index = try gpa.create(caisson.vault_index.VaultIndex);
+    index.* = .{};
+    defer {
+        index.deinit();
+        gpa.destroy(index);
+    }
+    try store.saveVaultIndex(gpa, io, vault_dir, index, &recipients, true);
+
+    // Put 1 api_token and 2 ssh_key records.
+    const api_rec = try gpa.create(caisson.vault.Record);
+    api_rec.* = .{ .kind = .api_token };
+    defer {
+        api_rec.deinit();
+        gpa.destroy(api_rec);
+    }
+    try store.prepareRecordIdentity(index, "plain_tok", io, api_rec);
+    try api_rec.setTitle("plain_tok");
+    try api_rec.secret.set("tok_12345");
+    _ = try store.sealAndStoreRecord(gpa, io, vault_dir, api_rec, &recipients, index);
+
+    const ssh1 = try gpa.create(caisson.vault.Record);
+    ssh1.* = .{ .kind = .ssh_key };
+    defer {
+        ssh1.deinit();
+        gpa.destroy(ssh1);
+    }
+    try store.prepareRecordIdentity(index, "ssh_k1", io, ssh1);
+    try ssh1.setTitle("ssh_k1");
+    try ssh1.secret.set("1111111111111111111111111111111111111111111111111111111111111111");
+    _ = try store.sealAndStoreRecord(gpa, io, vault_dir, ssh1, &recipients, index);
+
+    const ssh2 = try gpa.create(caisson.vault.Record);
+    ssh2.* = .{ .kind = .ssh_key };
+    defer {
+        ssh2.deinit();
+        gpa.destroy(ssh2);
+    }
+    try store.prepareRecordIdentity(index, "ssh_k2", io, ssh2);
+    try ssh2.setTitle("ssh_k2");
+    try ssh2.secret.set("3333333333333333333333333333333333333333333333333333333333333333");
+    _ = try store.sealAndStoreRecord(gpa, io, vault_dir, ssh2, &recipients, index);
+
+    var env_map: std.process.Environ.Map = .init(gpa);
+    defer env_map.deinit();
+
+    // 1. Explicit --socket in world-accessible /tmp must be rejected fail-closed BEFORE listening.
+    try std.testing.expectError(
+        error.InsecureSocketDirectory,
+        ServeDaemon.start(
+            gpa,
+            io,
+            &env_map,
+            .{
+                .vault_dir = vault_dir,
+                .transport = .unix_socket,
+                .socket_path = "/tmp/caisson-insecure-test.sock",
+                .identity_path = id_path,
+                .ttl_secs = 200,
+            },
+            &testIsBlockedEnvKey,
+        ),
+    );
+
+    const daemon = try ServeDaemon.start(
+        gpa,
+        io,
+        &env_map,
+        .{
+            .vault_dir = vault_dir,
+            .transport = .unix_socket,
+            .identity_path = id_path,
+            .ttl_secs = 150,
+        },
+        &testIsBlockedEnvKey,
+    );
+    defer daemon.stopAndDestroy();
+
+    const sock_path = daemon.endpointSlice().?;
+
+    var caller_sk: caisson.wipe.Secret(caisson.hpke.XWing.SECRET_KEY_LEN) = .empty;
+    defer caller_sk.deinit();
+    @memset(caller_sk.asMutSlice(), 0x99);
+    var caller_pk: [caisson.hpke.XWing.PUBLIC_KEY_LEN]u8 = undefined;
+    try caisson.hpke.XWing.derivePublicKey(&caller_sk, &caller_pk);
+    var recip_buf: [2048]u8 = undefined;
+    const recip_str = try caisson.bech32.encodePqRecipient(&caller_pk, &recip_buf);
+
+    // 2. Requesting an .ssh_key record as ephemeral_token must fail closed (403) on BOTH /v1/grant and /v1/lease.
+    {
+        const bad_body = "runner = r1\nlease ephemeral_token ssh_k1 env=LEAKED_KEY ttl=60\n";
+        const req = try std.fmt.allocPrint(
+            gpa,
+            "POST /v1/grant HTTP/1.1\r\nHost: localhost\r\nX-Caisson-Recipient: {s}\r\nContent-Length: {d}\r\n\r\n{s}",
+            .{ recip_str, bad_body.len, bad_body },
+        );
+        defer gpa.free(req);
+        const resp = try sendRawUnixHttp(gpa, io, sock_path, req);
+        defer gpa.free(resp);
+        try std.testing.expect(std.mem.startsWith(u8, resp, "HTTP/1.1 403 Forbidden"));
+    }
+    {
+        const bad_body = "runner = r1\nlease ephemeral_token ssh_k1 env=LEAKED_KEY ttl=60\n";
+        const req = try std.fmt.allocPrint(
+            gpa,
+            "POST /v1/lease HTTP/1.1\r\nHost: localhost\r\nContent-Length: {d}\r\n\r\n{s}",
+            .{ bad_body.len, bad_body },
+        );
+        defer gpa.free(req);
+        const resp = try sendRawUnixHttp(gpa, io, sock_path, req);
+        defer gpa.free(resp);
+        try std.testing.expect(std.mem.startsWith(u8, resp, "HTTP/1.1 403 Forbidden"));
+    }
+    // Requesting a non-.ssh_key record as signing_handle must fail closed (400).
+    {
+        const bad_body = "runner = r1\nlease signing_handle plain_tok handle=bad ttl=60\n";
+        const req = try std.fmt.allocPrint(
+            gpa,
+            "POST /v1/grant HTTP/1.1\r\nHost: localhost\r\nX-Caisson-Recipient: {s}\r\nContent-Length: {d}\r\n\r\n{s}",
+            .{ recip_str, bad_body.len, bad_body },
+        );
+        defer gpa.free(req);
+        const resp = try sendRawUnixHttp(gpa, io, sock_path, req);
+        defer gpa.free(resp);
+        try std.testing.expect(std.mem.startsWith(u8, resp, "HTTP/1.1 400 Bad Request"));
+    }
+
+    // 3. Issue a grant with TWO signing handles and ttl=600 (must clamp stored leases to <= session.expires_at).
+    const two_body =
+        "runner = r-sign\n" ++
+        "lease signing_handle ssh_k1 handle=k1 ttl=600\n" ++
+        "lease signing_handle ssh_k2 handle=k2 ttl=600\n";
+    const grant_req = try std.fmt.allocPrint(
+        gpa,
+        "POST /v1/grant HTTP/1.1\r\nHost: localhost\r\nX-Caisson-Recipient: {s}\r\nContent-Length: {d}\r\n\r\n{s}",
+        .{ recip_str, two_body.len, two_body },
+    );
+    defer gpa.free(grant_req);
+    const grant_resp = try sendRawUnixHttp(gpa, io, sock_path, grant_req);
+    defer gpa.free(grant_resp);
+    try std.testing.expect(std.mem.startsWith(u8, grant_resp, "HTTP/1.1 200 OK"));
+
+    const sep = std.mem.indexOf(u8, grant_resp, "\r\n\r\n").?;
+    const plain_scratch = try gpa.alloc(u8, caisson.grant.MAX_PLAIN_GRANT_BYTES);
+    defer gpa.free(plain_scratch);
+    const opened = try gpa.create(caisson.grant.LeaseGrant);
+    opened.* = .{};
+    defer {
+        opened.deinit();
+        gpa.destroy(opened);
+    }
+    try caisson.grant.LeaseGrant.unsealXWing(grant_resp[sep + 4 ..], &caller_sk, plain_scratch, opened);
+    try std.testing.expectEqual(@as(usize, 2), opened.entry_count);
+
+    // Verify stored leases in LeaseTable are clamped to <= grant.expires_at.
+    {
+        daemon.state_mutex.lockUncancelable(io);
+        defer daemon.state_mutex.unlock(io);
+        for (&daemon.leases.slots) |*slot| {
+            if (slot.active) {
+                try std.testing.expect(slot.info.expires_at <= opened.expires_at);
+            }
+        }
+    }
+
+    const ssh_sock_path = opened.entries[0].endpointSlice();
+
+    // Helper to query identity count on ssh_sock_path.
+    const countIdentities = struct {
+        fn run(a: std.mem.Allocator, io_ctx: Io, sp: []const u8) !u32 {
+            const ua = try Io.net.UnixAddress.init(sp);
+            const st = try ua.connect(io_ctx);
+            defer st.close(io_ctx);
+            var wb: [32]u8 = undefined;
+            var w = st.writer(io_ctx, &wb);
+            try w.interface.writeAll(&[_]u8{ 0, 0, 0, 1, 11 });
+            try w.interface.flush();
+            var rb: [256]u8 = undefined;
+            var r = st.reader(io_ctx, &rb);
+            var h4: [4]u8 = undefined;
+            try r.interface.readSliceAll(&h4);
+            const rlen = std.mem.readInt(u32, &h4, .big);
+            const body = try a.alloc(u8, rlen);
+            defer a.free(body);
+            try r.interface.readSliceAll(body);
+            try std.testing.expectEqual(@as(u8, 12), body[0]);
+            return std.mem.readInt(u32, body[1..5], .big);
+        }
+    }.run;
+
+    try std.testing.expectEqual(@as(u32, 2), try countIdentities(gpa, io, ssh_sock_path));
+
+    // 4. Per-lease-ID revoke of the FIRST signing lease must remove ONLY that identity (count drops 2 -> 1).
+    const id0_hex = std.fmt.bytesToHex(opened.entries[0].lease_id, .lower);
+    const rev0_body = try std.fmt.allocPrint(gpa, "lease={s}\n", .{id0_hex});
+    defer gpa.free(rev0_body);
+    const rev0_req = try std.fmt.allocPrint(
+        gpa,
+        "POST /v1/revoke HTTP/1.1\r\nHost: localhost\r\nContent-Length: {d}\r\n\r\n{s}",
+        .{ rev0_body.len, rev0_body },
+    );
+    defer gpa.free(rev0_req);
+    const rev0_resp = try sendRawUnixHttp(gpa, io, sock_path, rev0_req);
+    defer gpa.free(rev0_resp);
+    try std.testing.expect(std.mem.startsWith(u8, rev0_resp, "HTTP/1.1 200 OK"));
+    try std.testing.expect(std.mem.indexOf(u8, rev0_resp, "revoked=1\n") != null);
+
+    try std.testing.expectEqual(@as(u32, 1), try countIdentities(gpa, io, ssh_sock_path));
+
+    // 5. Per-lease-ID revoke of the SECOND signing lease tears down the listener cleanly.
+    const id1_hex = std.fmt.bytesToHex(opened.entries[1].lease_id, .lower);
+    const rev1_body = try std.fmt.allocPrint(gpa, "lease={s}\n", .{id1_hex});
+    defer gpa.free(rev1_body);
+    const rev1_req = try std.fmt.allocPrint(
+        gpa,
+        "POST /v1/revoke HTTP/1.1\r\nHost: localhost\r\nContent-Length: {d}\r\n\r\n{s}",
+        .{ rev1_body.len, rev1_body },
+    );
+    defer gpa.free(rev1_req);
+    const rev1_resp = try sendRawUnixHttp(gpa, io, sock_path, rev1_req);
+    defer gpa.free(rev1_resp);
+    try std.testing.expect(std.mem.startsWith(u8, rev1_resp, "HTTP/1.1 200 OK"));
+    try std.testing.expect(std.mem.indexOf(u8, rev1_resp, "revoked=1\n") != null);
+
     const dead_ua = try Io.net.UnixAddress.init(ssh_sock_path);
     try std.testing.expect(std.meta.isError(dead_ua.connect(io)));
 }
