@@ -459,54 +459,64 @@ pub fn rewriteBrokeredHttpRequest(
 }
 
 fn setSocketTimeouts(stream: Io.net.Stream) void {
-    if (builtin.os.tag == .windows) {
-        const ws = std.os.windows.ws2_32;
-        const WinSock = struct {
-            extern "ws2_32" fn setsockopt(
-                s: std.os.windows.HANDLE,
-                level: i32,
-                optname: i32,
-                optval: [*]const u8,
-                optlen: i32,
-            ) callconv(.winapi) i32;
-        };
-        const timeout_ms: std.os.windows.DWORD = @intCast(SOCKET_IO_TIMEOUT_SECS * 1000);
-        const opt = std.mem.asBytes(&timeout_ms);
-        _ = WinSock.setsockopt(stream.socket.handle, ws.SOL.SOCKET, ws.SO.RCVTIMEO, opt.ptr, @intCast(opt.len));
-        _ = WinSock.setsockopt(stream.socket.handle, ws.SOL.SOCKET, ws.SO.SNDTIMEO, opt.ptr, @intCast(opt.len));
-        return;
-    }
+    // On Windows, Zig's Io.Threaded opens raw AFD handles (not Winsock sockets),
+    // so Windows socket I/O deadlines are enforced by LoopbackBroker's watchdog timer.
+    if (builtin.os.tag == .windows) return;
     const tv: std.posix.timeval = .{ .sec = SOCKET_IO_TIMEOUT_SECS, .usec = 0 };
     const tv_bytes = std.mem.asBytes(&tv);
     std.posix.setsockopt(stream.socket.handle, std.posix.SOL.SOCKET, std.posix.SO.RCVTIMEO, tv_bytes) catch {};
     std.posix.setsockopt(stream.socket.handle, std.posix.SOL.SOCKET, std.posix.SO.SNDTIMEO, tv_bytes) catch {};
 }
 
+const WinWatchdogApi = if (builtin.os.tag == .windows) struct {
+    const win = std.os.windows;
+    const HANDLE = win.HANDLE;
+    const BOOL = win.BOOL;
+    const DWORD = win.DWORD;
+    const LPCWSTR = ?[*:0]const u16;
+
+    extern "kernel32" fn CreateEventW(
+        lpEventAttributes: ?*anyopaque,
+        bManualReset: BOOL,
+        bInitialState: BOOL,
+        lpName: LPCWSTR,
+    ) callconv(.winapi) ?HANDLE;
+    extern "kernel32" fn SetEvent(hEvent: HANDLE) callconv(.winapi) BOOL;
+    extern "kernel32" fn WaitForSingleObject(hHandle: HANDLE, dwMilliseconds: DWORD) callconv(.winapi) DWORD;
+    extern "kernel32" fn GetTickCount64() callconv(.winapi) u64;
+    extern "kernel32" fn CancelIoEx(hFile: HANDLE, lpOverlapped: ?*anyopaque) callconv(.winapi) BOOL;
+} else struct {};
+
 const ActiveSocketSlot = struct {
     const Handle = Io.net.Socket.Handle;
     const EMPTY: usize = std.math.maxInt(usize);
 
-    raw: std.atomic.Value(usize) = .init(EMPTY),
+    mutex: Io.Mutex = .init,
+    raw: usize = EMPTY,
 
-    fn set(self: *ActiveSocketSlot, h: Handle) void {
-        const encoded: usize = if (builtin.os.tag == .windows)
+    fn set(self: *ActiveSocketSlot, io: Io, h: Handle) void {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        self.raw = if (builtin.os.tag == .windows)
             @intFromPtr(h)
         else
             @intCast(h);
-        self.raw.store(encoded, .release);
     }
 
-    fn clear(self: *ActiveSocketSlot) void {
-        self.raw.store(EMPTY, .release);
+    fn clear(self: *ActiveSocketSlot, io: Io) void {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        self.raw = EMPTY;
     }
 
-    fn shutdown(self: *const ActiveSocketSlot, io: Io) void {
-        const v = self.raw.load(.acquire);
-        if (v == EMPTY) return;
+    fn shutdown(self: *ActiveSocketSlot, io: Io) void {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        if (self.raw == EMPTY) return;
         const handle: Handle = if (builtin.os.tag == .windows)
-            @ptrFromInt(v)
+            @ptrFromInt(self.raw)
         else
-            @intCast(v);
+            @intCast(self.raw);
         const s: Io.net.Stream = .{
             .socket = .{
                 .handle = handle,
@@ -514,6 +524,9 @@ const ActiveSocketSlot = struct {
             },
         };
         s.shutdown(io, .both) catch {};
+        if (builtin.os.tag == .windows) {
+            _ = WinWatchdogApi.CancelIoEx(handle, null);
+        }
     }
 };
 
@@ -528,7 +541,36 @@ const LoopbackBroker = struct {
     stop: std.atomic.Value(bool) = .init(false),
     active_client_fd: ActiveSocketSlot = .{},
     active_upstream_fd: ActiveSocketSlot = .{},
+    win_deadline_ms: std.atomic.Value(u64) = .init(0),
+    win_wake_event: if (builtin.os.tag == .windows) ?std.os.windows.HANDLE else void = if (builtin.os.tag == .windows) null else {},
+    watchdog_thread: ?std.Thread = null,
     thread: ?std.Thread = null,
+
+    fn armWindowsDeadline(self: *LoopbackBroker) void {
+        if (builtin.os.tag != .windows) return;
+        const timeout_ms: u64 = @intCast(SOCKET_IO_TIMEOUT_SECS * 1000);
+        self.win_deadline_ms.store(WinWatchdogApi.GetTickCount64() +| timeout_ms, .release);
+    }
+
+    fn clearWindowsDeadline(self: *LoopbackBroker) void {
+        if (builtin.os.tag != .windows) return;
+        self.win_deadline_ms.store(0, .release);
+    }
+
+    fn watchdogLoop(self: *LoopbackBroker) void {
+        if (builtin.os.tag != .windows) return;
+        const wake_ev = self.win_wake_event orelse return;
+        while (!self.stop.load(.acquire)) {
+            _ = WinWatchdogApi.WaitForSingleObject(wake_ev, 250);
+            if (self.stop.load(.acquire)) break;
+            const deadline = self.win_deadline_ms.load(.acquire);
+            if (deadline != 0 and WinWatchdogApi.GetTickCount64() >= deadline) {
+                self.active_upstream_fd.shutdown(self.io);
+                self.active_client_fd.shutdown(self.io);
+                self.win_deadline_ms.store(0, .release);
+            }
+        }
+    }
 
     fn start(
         gpa: std.mem.Allocator,
@@ -558,12 +600,33 @@ const LoopbackBroker = struct {
             .upstream_override = parsed_override,
         };
         errdefer gpa.destroy(self);
+
+        if (builtin.os.tag == .windows) {
+            self.win_wake_event = WinWatchdogApi.CreateEventW(null, .TRUE, .FALSE, null) orelse return error.WatchdogInitFailed;
+            errdefer if (self.win_wake_event) |ev| {
+                std.os.windows.CloseHandle(ev);
+                self.win_wake_event = null;
+            };
+            self.watchdog_thread = try std.Thread.spawn(.{}, watchdogLoop, .{self});
+            errdefer {
+                self.stop.store(true, .release);
+                if (self.win_wake_event) |ev| _ = WinWatchdogApi.SetEvent(ev);
+                if (self.watchdog_thread) |wt| {
+                    wt.join();
+                    self.watchdog_thread = null;
+                }
+            }
+        }
+
         self.thread = try std.Thread.spawn(.{}, serveLoop, .{self});
         return self;
     }
 
     fn stopAndDestroy(self: *LoopbackBroker) void {
         self.stop.store(true, .release);
+        if (builtin.os.tag == .windows) {
+            if (self.win_wake_event) |ev| _ = WinWatchdogApi.SetEvent(ev);
+        }
         // Interrupt any active client or upstream I/O before waking accept() and joining.
         self.active_upstream_fd.shutdown(self.io);
         self.active_client_fd.shutdown(self.io);
@@ -575,6 +638,16 @@ const LoopbackBroker = struct {
             t.join();
             self.thread = null;
         }
+        if (self.watchdog_thread) |wt| {
+            wt.join();
+            self.watchdog_thread = null;
+        }
+        if (builtin.os.tag == .windows) {
+            if (self.win_wake_event) |ev| {
+                std.os.windows.CloseHandle(ev);
+                self.win_wake_event = null;
+            }
+        }
         self.server.deinit(self.io);
         self.gpa.destroy(self);
     }
@@ -585,8 +658,10 @@ const LoopbackBroker = struct {
             defer stream.close(self.io);
             if (self.stop.load(.acquire)) break;
             setSocketTimeouts(stream);
-            self.active_client_fd.set(stream.socket.handle);
-            defer self.active_client_fd.clear();
+            self.active_client_fd.set(self.io, stream.socket.handle);
+            defer self.active_client_fd.clear(self.io);
+            self.armWindowsDeadline();
+            defer self.clearWindowsDeadline();
             if (self.stop.load(.acquire)) break;
             self.handleConnection(stream);
         }
@@ -720,8 +795,9 @@ const LoopbackBroker = struct {
             const upstream = try addr.connect(self.io, .{ .mode = .stream });
             defer upstream.close(self.io);
             setSocketTimeouts(upstream);
-            self.active_upstream_fd.set(upstream.socket.handle);
-            defer self.active_upstream_fd.clear();
+            self.active_upstream_fd.set(self.io, upstream.socket.handle);
+            defer self.active_upstream_fd.clear(self.io);
+            self.armWindowsDeadline();
             if (self.stop.load(.acquire)) return error.BrokerStopped;
 
             var up_wbuf: [4096]u8 = undefined;
@@ -739,6 +815,7 @@ const LoopbackBroker = struct {
                 if (n == 0) break;
                 if (n > MAX_BROKER_RESP_BYTES - total_resp) return error.ResponseTooLarge;
                 total_resp += n;
+                self.armWindowsDeadline();
                 response_committed.* = true;
                 try client_w.interface.writeAll(relay_buf[0..n]);
             }
@@ -752,8 +829,9 @@ const LoopbackBroker = struct {
         const upstream = try host_name.connect(self.io, hp.port, .{ .mode = .stream });
         defer upstream.close(self.io);
         setSocketTimeouts(upstream);
-        self.active_upstream_fd.set(upstream.socket.handle);
-        defer self.active_upstream_fd.clear();
+        self.active_upstream_fd.set(self.io, upstream.socket.handle);
+        defer self.active_upstream_fd.clear(self.io);
+        self.armWindowsDeadline();
         if (self.stop.load(.acquire)) return error.BrokerStopped;
 
         var ca_bundle: std.crypto.Certificate.Bundle = .empty;
@@ -812,6 +890,7 @@ const LoopbackBroker = struct {
             if (n == 0) break;
             if (n > MAX_BROKER_RESP_BYTES - total_resp) return error.ResponseTooLarge;
             total_resp += n;
+            self.armWindowsDeadline();
             response_committed.* = true;
             try client_w.interface.writeAll(relay_buf[0..n]);
         }
@@ -957,8 +1036,8 @@ const SshAgentListener = struct {
             defer stream.close(self.io);
             if (self.stop.load(.acquire)) break;
             setSocketTimeouts(stream);
-            self.active_client_fd.set(stream.socket.handle);
-            defer self.active_client_fd.clear();
+            self.active_client_fd.set(self.io, stream.socket.handle);
+            defer self.active_client_fd.clear(self.io);
             if (self.stop.load(.acquire)) break;
             self.handlePosixConn(stream);
         }
