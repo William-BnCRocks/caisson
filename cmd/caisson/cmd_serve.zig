@@ -812,8 +812,12 @@ pub const ServeDaemon = struct {
             wt.join();
             self.watchdog_thread = null;
         }
+        {
+            self.state_mutex.lockUncancelable(self.io);
+            defer self.state_mutex.unlock(self.io);
+            self.disconnectTethersLocked(null);
+        }
         for (&self.tethers) |*t| {
-            t.disconnect(self.io);
             if (t.thread) |th| {
                 th.join();
                 t.thread = null;
