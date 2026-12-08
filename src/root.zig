@@ -16,6 +16,17 @@ pub const session = @import("session.zig");
 pub const lease = @import("lease.zig");
 pub const ssh_agent = @import("ssh_agent.zig");
 pub const grant = @import("grant.zig");
+pub const envelope = @import("envelope.zig");
+
+pub const BundleAad = envelope.BundleAad;
+pub const RevocationPolicy = envelope.RevocationPolicy;
+pub const sealForRecipients = envelope.sealForRecipients;
+pub const sealForRecipientsIo = envelope.sealForRecipientsIo;
+pub const unsealForRecipient = envelope.unsealForRecipient;
+pub const rekeyForRecipients = envelope.rekeyForRecipients;
+pub const rekeyForRecipientsIo = envelope.rekeyForRecipientsIo;
+pub const bundleDigest = envelope.bundleDigest;
+pub const recipientFingerprint = envelope.recipientFingerprint;
 
 pub const version = "0.3.0";
 
@@ -45,4 +56,5 @@ test "caisson root compiles and exposes version" {
     _ = lease;
     _ = ssh_agent;
     _ = grant;
+    _ = envelope;
 }
