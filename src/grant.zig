@@ -6,6 +6,7 @@ const stream = @import("stream.zig");
 const bundle = @import("bundle.zig");
 const session = @import("session.zig");
 const lease = @import("lease.zig");
+const vault = @import("vault.zig");
 
 pub const GRANT_MAGIC = "CSG1";
 pub const GRANT_VERSION: u8 = 1;
@@ -51,27 +52,6 @@ fn slicesOverlap(a: []const u8, b: []const u8) bool {
         (b_start >= a_start and b_start - a_start < a.len);
 }
 
-fn isValidIdent(s: []const u8, max_len: usize) bool {
-    if (s.len == 0 or s.len > max_len) return false;
-    for (s) |c| {
-        const ok = (c >= 'a' and c <= 'z') or
-            (c >= 'A' and c <= 'Z') or
-            (c >= '0' and c <= '9') or
-            c == '-' or c == '_' or c == '.';
-        if (!ok) return false;
-    }
-    return true;
-}
-
-fn isValidEnvName(s: []const u8) bool {
-    if (s.len == 0 or s.len > lease.MAX_ENV_NAME_LEN) return false;
-    if (!(std.ascii.isAlphabetic(s[0]) or s[0] == '_')) return false;
-    for (s[1..]) |c| {
-        if (!(std.ascii.isAlphanumeric(c) or c == '_')) return false;
-    }
-    return true;
-}
-
 fn isValidEndpoint(s: []const u8) bool {
     if (s.len == 0 or s.len > MAX_ENDPOINT_LEN) return false;
     for (s) |c| {
@@ -111,8 +91,7 @@ pub const GrantEntry = struct {
     has_placeholder: bool = false,
     endpoint: [MAX_ENDPOINT_LEN]u8 = @splat(0),
     endpoint_len: u16 = 0,
-    secret: [MAX_SECRET_LEN]u8 = @splat(0),
-    secret_len: u16 = 0,
+    secret: vault.RedactedBuffer(MAX_SECRET_LEN) = .{},
     expires_at: u64 = 0,
 
     pub fn itemNameSlice(self: *const GrantEntry) []const u8 {
@@ -141,7 +120,7 @@ pub const GrantEntry = struct {
     }
 
     pub fn secretSlice(self: *const GrantEntry) []const u8 {
-        return self.secret[0..@min(self.secret_len, MAX_SECRET_LEN)];
+        return self.secret.slice();
     }
 
     pub fn deinit(self: *GrantEntry) void {
@@ -152,7 +131,7 @@ pub const GrantEntry = struct {
         wipe.array(self.handle_name.len, &self.handle_name);
         wipe.array(self.placeholder.len, &self.placeholder);
         wipe.array(self.endpoint.len, &self.endpoint);
-        wipe.array(self.secret.len, &self.secret);
+        self.secret.deinit();
         self.kind = .ephemeral_token;
         self.item_name_len = 0;
         self.env_name_len = 0;
@@ -160,7 +139,6 @@ pub const GrantEntry = struct {
         self.handle_name_len = 0;
         self.has_placeholder = false;
         self.endpoint_len = 0;
-        self.secret_len = 0;
         self.expires_at = 0;
     }
 
@@ -171,20 +149,19 @@ pub const GrantEntry = struct {
         secret: []const u8,
         expires_at: u64,
     ) Error!GrantEntry {
-        if (!isValidIdent(item_name, lease.MAX_ITEM_NAME_LEN)) return error.InvalidIdentifier;
-        if (!isValidEnvName(env_name)) return error.InvalidEnvName;
+        if (!lease.isValidIdent(item_name, lease.MAX_ITEM_NAME_LEN)) return error.InvalidIdentifier;
+        if (!lease.isValidEnvName(env_name)) return error.InvalidEnvName;
         if (secret.len == 0 or secret.len > MAX_SECRET_LEN) return error.InvalidSecret;
         var e: GrantEntry = .{
             .lease_id = lease_id.*,
             .kind = .ephemeral_token,
             .item_name_len = @intCast(item_name.len),
             .env_name_len = @intCast(env_name.len),
-            .secret_len = @intCast(secret.len),
             .expires_at = expires_at,
         };
         @memcpy(e.item_name[0..item_name.len], item_name);
         @memcpy(e.env_name[0..env_name.len], env_name);
-        @memcpy(e.secret[0..secret.len], secret);
+        e.secret.set(secret) catch return error.InvalidSecret;
         return e;
     }
 
@@ -197,8 +174,8 @@ pub const GrantEntry = struct {
         secret: []const u8,
         expires_at: u64,
     ) Error!GrantEntry {
-        if (!isValidIdent(item_name, lease.MAX_ITEM_NAME_LEN)) return error.InvalidIdentifier;
-        if (!isValidEnvName(env_name)) return error.InvalidEnvName;
+        if (!lease.isValidIdent(item_name, lease.MAX_ITEM_NAME_LEN)) return error.InvalidIdentifier;
+        if (!lease.isValidEnvName(env_name)) return error.InvalidEnvName;
         if (!isValidPlaceholder(placeholder)) return error.InvalidPlaceholder;
         if (secret.len == 0 or secret.len > MAX_SECRET_LEN) return error.InvalidSecret;
         var e: GrantEntry = .{
@@ -208,14 +185,13 @@ pub const GrantEntry = struct {
             .env_name_len = @intCast(env_name.len),
             .placeholder = placeholder.*,
             .has_placeholder = true,
-            .secret_len = @intCast(secret.len),
             .expires_at = expires_at,
         };
         const nlen = lease.normalizeOrigin(origin_raw, &e.origin) catch return error.InvalidOrigin;
         e.origin_len = @intCast(nlen);
         @memcpy(e.item_name[0..item_name.len], item_name);
         @memcpy(e.env_name[0..env_name.len], env_name);
-        @memcpy(e.secret[0..secret.len], secret);
+        e.secret.set(secret) catch return error.InvalidSecret;
         return e;
     }
 
@@ -226,8 +202,8 @@ pub const GrantEntry = struct {
         endpoint: []const u8,
         expires_at: u64,
     ) Error!GrantEntry {
-        if (!isValidIdent(item_name, lease.MAX_ITEM_NAME_LEN)) return error.InvalidIdentifier;
-        if (!isValidIdent(handle_name, lease.MAX_HANDLE_NAME_LEN)) return error.InvalidIdentifier;
+        if (!lease.isValidIdent(item_name, lease.MAX_ITEM_NAME_LEN)) return error.InvalidIdentifier;
+        if (!lease.isValidIdent(handle_name, lease.MAX_HANDLE_NAME_LEN)) return error.InvalidIdentifier;
         if (!isValidEndpoint(endpoint)) return error.InvalidEndpoint;
         var e: GrantEntry = .{
             .lease_id = lease_id.*,
@@ -244,7 +220,7 @@ pub const GrantEntry = struct {
     }
 
     pub fn validate(self: *const GrantEntry, grant_issued_at: u64, grant_expires_at: u64) Error!void {
-        if (self.item_name_len > lease.MAX_ITEM_NAME_LEN or !isValidIdent(self.itemNameSlice(), lease.MAX_ITEM_NAME_LEN)) {
+        if (self.item_name_len > lease.MAX_ITEM_NAME_LEN or !lease.isValidIdent(self.itemNameSlice(), lease.MAX_ITEM_NAME_LEN)) {
             return error.InvalidIdentifier;
         }
         if (self.expires_at <= grant_issued_at or self.expires_at > grant_expires_at) {
@@ -254,33 +230,33 @@ pub const GrantEntry = struct {
         if (self.origin_len > lease.MAX_ORIGIN_LEN) return error.InvalidOrigin;
         if (self.handle_name_len > lease.MAX_HANDLE_NAME_LEN) return error.InvalidIdentifier;
         if (self.endpoint_len > MAX_ENDPOINT_LEN) return error.InvalidEndpoint;
-        if (self.secret_len > MAX_SECRET_LEN) return error.InvalidSecret;
+        if (self.secret.len > MAX_SECRET_LEN) return error.InvalidSecret;
 
         switch (self.kind) {
             .external_local_only => return error.ExternalLocalOnlyDisallowed,
             .ephemeral_token => {
-                if (!isValidEnvName(self.envNameSlice())) return error.InvalidEnvName;
+                if (!lease.isValidEnvName(self.envNameSlice())) return error.InvalidEnvName;
                 if (self.origin_len != 0 or self.handle_name_len != 0 or self.has_placeholder or self.endpoint_len != 0) {
                     return error.InvalidFormat;
                 }
-                if (self.secret_len == 0) return error.InvalidSecret;
+                if (self.secret.len == 0) return error.InvalidSecret;
             },
             .brokered_origin => {
-                if (!isValidEnvName(self.envNameSlice())) return error.InvalidEnvName;
+                if (!lease.isValidEnvName(self.envNameSlice())) return error.InvalidEnvName;
                 var norm: [lease.MAX_ORIGIN_LEN]u8 = undefined;
                 const nlen = lease.normalizeOrigin(self.originSlice(), &norm) catch return error.InvalidOrigin;
                 if (!std.mem.eql(u8, norm[0..nlen], self.originSlice())) return error.InvalidOrigin;
                 if (!self.has_placeholder or !isValidPlaceholder(&self.placeholder)) return error.InvalidPlaceholder;
                 if (self.handle_name_len != 0 or self.endpoint_len != 0) return error.InvalidFormat;
-                if (self.secret_len == 0) return error.InvalidSecret;
+                if (self.secret.len == 0) return error.InvalidSecret;
             },
             .signing_handle => {
-                if (!isValidIdent(self.handleNameSlice(), lease.MAX_HANDLE_NAME_LEN)) return error.InvalidIdentifier;
+                if (!lease.isValidIdent(self.handleNameSlice(), lease.MAX_HANDLE_NAME_LEN)) return error.InvalidIdentifier;
                 if (!isValidEndpoint(self.endpointSlice())) return error.InvalidEndpoint;
                 if (self.env_name_len != 0 or self.origin_len != 0 or self.has_placeholder) {
                     return error.InvalidFormat;
                 }
-                if (self.secret_len != 0) return error.SigningKeyExportDisallowed;
+                if (self.secret.len != 0) return error.SigningKeyExportDisallowed;
             },
         }
     }
@@ -292,7 +268,7 @@ pub const GrantEntry = struct {
 /// Security invariants:
 /// - `expires_at` is strictly clamped to `<= session_expires_at` and `<= issued_at + MAX_GRANT_TTL_SECS`.
 /// - `.external_local_only` is never permitted inside a grant.
-/// - `.signing_handle` entries carry only per-runner endpoint metadata and MUST have `secret_len == 0`.
+/// - `.signing_handle` entries carry only per-runner endpoint metadata and MUST have `secret.len == 0`.
 pub const LeaseGrant = struct {
     session_id: [session.SESSION_ID_LEN]u8 = @splat(0),
     runner_id: [lease.MAX_RUNNER_ID_LEN]u8 = @splat(0),
@@ -330,7 +306,11 @@ pub const LeaseGrant = struct {
         requested_ttl_secs: u64,
         session_expires_at: u64,
     ) Error!void {
-        if (!isValidIdent(runner_id, lease.MAX_RUNNER_ID_LEN)) return error.InvalidIdentifier;
+        const self_bytes = std.mem.asBytes(self);
+        if (slicesOverlap(self_bytes, session_id) or slicesOverlap(self_bytes, runner_id)) {
+            return error.OverlappingBuffers;
+        }
+        if (!lease.isValidIdent(runner_id, lease.MAX_RUNNER_ID_LEN)) return error.InvalidIdentifier;
         if (requested_ttl_secs == 0 or requested_ttl_secs > MAX_GRANT_TTL_SECS) return error.InvalidTtl;
         if (session_expires_at <= now_unix) return error.SessionExpired;
 
@@ -389,32 +369,33 @@ pub const LeaseGrant = struct {
 
     pub fn assertInvariants(self: *const LeaseGrant) void {
         std.debug.assert(self.entry_count <= MAX_GRANT_ENTRIES);
+        const count = @min(self.entry_count, MAX_GRANT_ENTRIES);
         if (self.runner_id_len == 0) {
             std.debug.assert(self.entry_count == 0);
             std.debug.assert(self.issued_at == 0 and self.expires_at == 0);
             std.debug.assert(isAllZero(&self.session_id));
             return;
         }
-        std.debug.assert(isValidIdent(self.runnerIdSlice(), lease.MAX_RUNNER_ID_LEN));
+        std.debug.assert(lease.isValidIdent(self.runnerIdSlice(), lease.MAX_RUNNER_ID_LEN));
         std.debug.assert(self.expires_at > self.issued_at);
         std.debug.assert(self.expires_at - self.issued_at <= MAX_GRANT_TTL_SECS);
 
-        for (self.entries[0..self.entry_count], 0..) |*e, i| {
+        for (self.entries[0..count], 0..) |*e, i| {
             std.debug.assert(e.kind != .external_local_only);
             std.debug.assert(e.expires_at > self.issued_at and e.expires_at <= self.expires_at);
             if (e.kind == .signing_handle) {
-                std.debug.assert(e.secret_len == 0);
+                std.debug.assert(e.secret.len == 0);
                 std.debug.assert(e.endpoint_len > 0);
             }
-            for (self.entries[i + 1 .. self.entry_count]) |*other| {
+            for (self.entries[i + 1 .. count]) |*other| {
                 std.debug.assert(!std.mem.eql(u8, &e.lease_id, &other.lease_id));
                 std.debug.assert(!std.mem.eql(u8, e.itemNameSlice(), other.itemNameSlice()));
             }
         }
-        for (self.entries[self.entry_count..]) |*unused| {
+        for (self.entries[count..]) |*unused| {
             std.debug.assert(unused.item_name_len == 0);
-            std.debug.assert(unused.secret_len == 0);
-            std.debug.assert(isAllZero(&unused.secret));
+            std.debug.assert(unused.secret.len == 0);
+            std.debug.assert(isAllZero(&unused.secret.storage.bytes));
         }
     }
 
@@ -449,7 +430,7 @@ pub const LeaseGrant = struct {
             std.mem.writeInt(u64, &buf8, e.endpoint_len, .little);
             h.update(&buf8);
             h.update(e.endpointSlice());
-            std.mem.writeInt(u64, &buf8, e.secret_len, .little);
+            std.mem.writeInt(u64, &buf8, @intCast(e.secret.len), .little);
             h.update(&buf8);
             h.update(e.secretSlice());
             std.mem.writeInt(u64, &buf8, e.expires_at, .little);
@@ -459,10 +440,11 @@ pub const LeaseGrant = struct {
     }
 
     /// Encodes a validated `LeaseGrant` into canonical binary `CSG1` wire format.
+    /// Wipes any partially written bytes in `out` if encoding fails.
     pub fn encode(self: *const LeaseGrant, out: []u8) Error![]u8 {
         if (slicesOverlap(std.mem.asBytes(self), out)) return error.OverlappingBuffers;
         if (self.runner_id_len == 0 or self.runner_id_len > lease.MAX_RUNNER_ID_LEN) return error.InvalidIdentifier;
-        if (!isValidIdent(self.runnerIdSlice(), lease.MAX_RUNNER_ID_LEN)) return error.InvalidIdentifier;
+        if (!lease.isValidIdent(self.runnerIdSlice(), lease.MAX_RUNNER_ID_LEN)) return error.InvalidIdentifier;
         if (self.expires_at <= self.issued_at or self.expires_at - self.issued_at > MAX_GRANT_TTL_SECS) {
             return error.InvalidTtl;
         }
@@ -487,6 +469,8 @@ pub const LeaseGrant = struct {
         }
 
         var pos: usize = 0;
+        errdefer wipe.slice(out[0..pos]);
+
         const putBytes = struct {
             fn run(dst: []u8, p: *usize, src: []const u8) Error!void {
                 if (src.len > dst.len - p.*) return error.OutputTooSmall;
@@ -535,7 +519,7 @@ pub const LeaseGrant = struct {
             try putU8(out, &pos, e.handle_name_len);
             try putU8(out, &pos, @intFromBool(e.has_placeholder));
             try putU16(out, &pos, e.endpoint_len);
-            try putU16(out, &pos, e.secret_len);
+            try putU16(out, &pos, @intCast(e.secret.len));
             try putU64(out, &pos, e.expires_at);
             try putBytes(out, &pos, e.itemNameSlice());
             try putBytes(out, &pos, e.envNameSlice());
@@ -585,7 +569,7 @@ pub const LeaseGrant = struct {
                 }
                 if (fixed_len + runner_len > buf.len) return error.InvalidFormat;
                 const runner_id = buf[fixed_len..][0..runner_len];
-                if (!isValidIdent(runner_id, lease.MAX_RUNNER_ID_LEN)) return error.InvalidIdentifier;
+                if (!lease.isValidIdent(runner_id, lease.MAX_RUNNER_ID_LEN)) return error.InvalidIdentifier;
                 return .{
                     .runner_id = runner_id,
                     .session_id = sid,
@@ -678,15 +662,15 @@ pub const LeaseGrant = struct {
             const secret = raw[pos..][0..secret_len];
             pos += secret_len;
 
-            if (!isValidIdent(item_name, lease.MAX_ITEM_NAME_LEN)) return error.InvalidIdentifier;
+            if (!lease.isValidIdent(item_name, lease.MAX_ITEM_NAME_LEN)) return error.InvalidIdentifier;
             switch (kind) {
                 .ephemeral_token => {
-                    if (!isValidEnvName(env_name)) return error.InvalidEnvName;
+                    if (!lease.isValidEnvName(env_name)) return error.InvalidEnvName;
                     if (origin_len != 0 or handle_len != 0 or has_ph or endpoint_len != 0) return error.InvalidFormat;
                     if (secret_len == 0) return error.InvalidSecret;
                 },
                 .brokered_origin => {
-                    if (!isValidEnvName(env_name)) return error.InvalidEnvName;
+                    if (!lease.isValidEnvName(env_name)) return error.InvalidEnvName;
                     var norm: [lease.MAX_ORIGIN_LEN]u8 = undefined;
                     const nlen = lease.normalizeOrigin(origin, &norm) catch return error.InvalidOrigin;
                     if (!std.mem.eql(u8, norm[0..nlen], origin)) return error.InvalidOrigin;
@@ -695,7 +679,7 @@ pub const LeaseGrant = struct {
                     if (secret_len == 0) return error.InvalidSecret;
                 },
                 .signing_handle => {
-                    if (!isValidIdent(handle_name, lease.MAX_HANDLE_NAME_LEN)) return error.InvalidIdentifier;
+                    if (!lease.isValidIdent(handle_name, lease.MAX_HANDLE_NAME_LEN)) return error.InvalidIdentifier;
                     if (!isValidEndpoint(endpoint)) return error.InvalidEndpoint;
                     if (env_len != 0 or origin_len != 0 or has_ph) return error.InvalidFormat;
                     if (secret_len != 0) return error.SigningKeyExportDisallowed;
@@ -732,7 +716,7 @@ pub const LeaseGrant = struct {
 
         if (pos != raw.len) return error.InvalidFormat;
 
-        // Pass 2: commit validated grant into `out`.
+        // Pass 2: commit validated grant directly into `out` without stack copies of secrets.
         out.deinit();
         out.session_id = hdr.session_id.*;
         @memcpy(out.runner_id[0..hdr.runner_id.len], hdr.runner_id);
@@ -742,31 +726,29 @@ pub const LeaseGrant = struct {
         out.entry_count = hdr.entry_count;
 
         for (views[0..hdr.entry_count], 0..) |v, idx| {
-            var e: GrantEntry = .{
-                .lease_id = v.lease_id.*,
-                .kind = v.kind,
-                .item_name_len = @intCast(v.item_name.len),
-                .env_name_len = @intCast(v.env_name.len),
-                .origin_len = @intCast(v.origin.len),
-                .handle_name_len = @intCast(v.handle_name.len),
-                .has_placeholder = v.placeholder != null,
-                .endpoint_len = @intCast(v.endpoint.len),
-                .secret_len = @intCast(v.secret.len),
-                .expires_at = v.expires_at,
-            };
-            @memcpy(e.item_name[0..v.item_name.len], v.item_name);
-            @memcpy(e.env_name[0..v.env_name.len], v.env_name);
-            @memcpy(e.origin[0..v.origin.len], v.origin);
-            @memcpy(e.handle_name[0..v.handle_name.len], v.handle_name);
-            if (v.placeholder) |p| e.placeholder = p.*;
-            @memcpy(e.endpoint[0..v.endpoint.len], v.endpoint);
-            @memcpy(e.secret[0..v.secret.len], v.secret);
-            out.entries[idx] = e;
+            const dst = &out.entries[idx];
+            dst.lease_id = v.lease_id.*;
+            dst.kind = v.kind;
+            dst.item_name_len = @intCast(v.item_name.len);
+            dst.env_name_len = @intCast(v.env_name.len);
+            dst.origin_len = @intCast(v.origin.len);
+            dst.handle_name_len = @intCast(v.handle_name.len);
+            dst.has_placeholder = v.placeholder != null;
+            dst.endpoint_len = @intCast(v.endpoint.len);
+            dst.expires_at = v.expires_at;
+            @memcpy(dst.item_name[0..v.item_name.len], v.item_name);
+            @memcpy(dst.env_name[0..v.env_name.len], v.env_name);
+            @memcpy(dst.origin[0..v.origin.len], v.origin);
+            @memcpy(dst.handle_name[0..v.handle_name.len], v.handle_name);
+            if (v.placeholder) |p| dst.placeholder = p.*;
+            @memcpy(dst.endpoint[0..v.endpoint.len], v.endpoint);
+            dst.secret.set(v.secret) catch unreachable;
         }
     }
 
     /// Seals this `LeaseGrant` to an ephemeral X-Wing caller recipient (`age1pq1...`).
-    /// Always wipes `plain_scratch` before returning.
+    /// Always wipes `plain_scratch` before returning (unless buffers overlap, in which
+    /// case `error.OverlappingBuffers` is returned without mutating any argument).
     pub fn sealDeterministic(
         self: *const LeaseGrant,
         caller_recipient: bundle.Recipient,
@@ -776,28 +758,49 @@ pub const LeaseGrant = struct {
         plain_scratch: []u8,
         out_buf: []u8,
     ) Error![]u8 {
-        if (caller_recipient != .mlkem768_x25519) return error.UnsupportedRecipient;
-        if (slicesOverlap(plain_scratch, out_buf)) return error.OverlappingBuffers;
+        const self_bytes = std.mem.asBytes(self);
+        const fk_bytes = file_key.asSlice();
+        const seed_bytes = encaps_seed.asSlice();
+        if (slicesOverlap(plain_scratch, self_bytes) or
+            slicesOverlap(plain_scratch, fk_bytes) or
+            slicesOverlap(plain_scratch, payload_nonce) or
+            slicesOverlap(plain_scratch, seed_bytes) or
+            slicesOverlap(plain_scratch, out_buf) or
+            slicesOverlap(out_buf, self_bytes) or
+            slicesOverlap(out_buf, fk_bytes) or
+            slicesOverlap(out_buf, payload_nonce) or
+            slicesOverlap(out_buf, seed_bytes))
+        {
+            return error.OverlappingBuffers;
+        }
         defer wipe.slice(plain_scratch);
+        if (caller_recipient != .mlkem768_x25519) return error.UnsupportedRecipient;
 
         const plain = try self.encode(plain_scratch);
         const recipients = [_]bundle.Recipient{caller_recipient};
-        const seeds = [_]wipe.Secret(bundle.ENCAPS_SEED_LEN){encaps_seed.*};
-        return bundle.sealDeterministic(&recipients, file_key, payload_nonce, &seeds, plain, out_buf) catch |err| switch (err) {
+        const seeds: *const [1]wipe.Secret(bundle.ENCAPS_SEED_LEN) = @ptrCast(encaps_seed);
+        return bundle.sealDeterministic(&recipients, file_key, payload_nonce, seeds, plain, out_buf) catch |err| switch (err) {
             error.OutputTooSmall => return error.OutputTooSmall,
             else => return error.SealFailed,
         };
     }
 
     /// Unseals a `LeaseGrant` sealed to `caller_sk` into `out_grant` atomically.
-    /// Always wipes `plain_scratch` before returning; leaves `out_grant` untouched on error.
+    /// Always wipes `plain_scratch` before returning (unless buffers overlap, in which
+    /// case `error.OverlappingBuffers` is returned without mutating any argument);
+    /// leaves `out_grant` untouched on error.
     pub fn unsealXWing(
         sealed_blob: []const u8,
         caller_sk: *const wipe.Secret(hpke.XWing.SECRET_KEY_LEN),
         plain_scratch: []u8,
         out_grant: *LeaseGrant,
     ) Error!void {
-        if (slicesOverlap(sealed_blob, plain_scratch) or slicesOverlap(plain_scratch, std.mem.asBytes(out_grant))) {
+        const out_bytes = std.mem.asBytes(out_grant);
+        if (slicesOverlap(sealed_blob, plain_scratch) or
+            slicesOverlap(plain_scratch, caller_sk.asSlice()) or
+            slicesOverlap(plain_scratch, out_bytes) or
+            slicesOverlap(sealed_blob, out_bytes))
+        {
             return error.OverlappingBuffers;
         }
         defer wipe.slice(plain_scratch);
@@ -821,7 +824,8 @@ test "LeaseGrant clamps TTL to session_expires_at and rejects expired sessions" 
     defer g.deinit();
 
     // Requested 600s, but session expires in 120s -> clamped to now + 120.
-    try g.init(&sid, "agent-1", 1000, 600, 1120);
+    // Colon in runner_id matches lease.isValidIdent rules.
+    try g.init(&sid, "agent:1", 1000, 600, 1120);
     g.assertInvariants();
     try std.testing.expectEqual(@as(u64, 1120), g.expires_at);
     try std.testing.expect(g.isActive(1000));
@@ -833,12 +837,18 @@ test "LeaseGrant clamps TTL to session_expires_at and rejects expired sessions" 
     try std.testing.expectError(error.SessionExpired, g.init(&sid, "agent-2", 2000, 60, 2000));
     try std.testing.expectEqual(before, g.stateHash64());
 
+    // Self-aliased init fails closed without mutating `g`.
+    try std.testing.expectError(error.OverlappingBuffers, g.init(&g.session_id, "agent-2", 1000, 60, 1120));
+    try std.testing.expectEqual(before, g.stateHash64());
+    try std.testing.expectError(error.OverlappingBuffers, g.init(&sid, g.runnerIdSlice(), 1000, 60, 1120));
+    try std.testing.expectEqual(before, g.stateHash64());
+
     // TTL above MAX_GRANT_TTL_SECS fails closed.
     try std.testing.expectError(error.InvalidTtl, g.init(&sid, "agent-2", 1000, MAX_GRANT_TTL_SECS + 1, 999999));
     try std.testing.expectEqual(before, g.stateHash64());
 }
 
-test "LeaseGrant enforces zero signing-key export, external_local_only ban, and X-Wing seal/unseal round-trip" {
+test "LeaseGrant enforces zero signing-key export, external_local_only ban, redaction, and X-Wing seal/unseal round-trip" {
     const gpa = std.testing.allocator;
     const sid: [session.SESSION_ID_LEN]u8 = @splat(0x21);
 
@@ -858,12 +868,25 @@ test "LeaseGrant enforces zero signing-key export, external_local_only ban, and 
     const ph_ent: [lease.PLACEHOLDER_ENTROPY_LEN]u8 = @splat(0xab);
     lease.formatPlaceholder(&ph_ent, &ph);
 
+    // Lowercase env_name is rejected identically to src/lease.zig.
+    try std.testing.expectError(
+        error.InvalidEnvName,
+        GrantEntry.initEphemeralToken(&lid1, "gh_token", "gh_token", "ghp_secret_1", 5150),
+    );
+
     var e1 = try GrantEntry.initEphemeralToken(&lid1, "gh_token", "GH_TOKEN", "ghp_secret_1", 5150);
     defer e1.deinit();
     var e2 = try GrantEntry.initBrokeredOrigin(&lid2, "openai_key", "OPENAI_KEY", "API.OpenAI.com:443", &ph, "sk_live_2", 5200);
     defer e2.deinit();
     var e3 = try GrantEntry.initSigningHandle(&lid3, "git_key", "git_commit", "/run/user/1000/caisson/ssh-a.sock", 5180);
     defer e3.deinit();
+
+    // Formatting secret or entry must never reveal raw secret bytes.
+    var fmt_buf: [512]u8 = undefined;
+    const fmt_secret = try std.fmt.bufPrint(&fmt_buf, "{f}", .{e1.secret});
+    try std.testing.expectEqualStrings("[REDACTED]", fmt_secret);
+    const fmt_any = try std.fmt.bufPrint(&fmt_buf, "{any}", .{e1.secret});
+    try std.testing.expect(std.mem.indexOf(u8, fmt_any, "ghp_secret_1") == null);
 
     try g.addEntry(&e1);
     try g.addEntry(&e2);
@@ -879,8 +902,7 @@ test "LeaseGrant enforces zero signing-key export, external_local_only ban, and 
     bad_sign.item_name_len = 8;
     @memcpy(bad_sign.handle_name[0..8], "bad_hndl");
     bad_sign.handle_name_len = 8;
-    bad_sign.secret[0] = 0x99;
-    bad_sign.secret_len = 1;
+    try bad_sign.secret.set("x");
     try std.testing.expectError(error.SigningKeyExportDisallowed, g.addEntry(&bad_sign));
     try std.testing.expectEqual(before, g.stateHash64());
 
@@ -894,6 +916,12 @@ test "LeaseGrant enforces zero signing-key export, external_local_only ban, and 
     bad_ext.item_name_len = 4;
     try std.testing.expectError(error.ExternalLocalOnlyDisallowed, g.addEntry(&bad_ext));
     try std.testing.expectEqual(before, g.stateHash64());
+
+    // Partial encode failure (OutputTooSmall) must wipe any bytes already written.
+    var tiny_out: [120]u8 = @splat(0xfe);
+    try std.testing.expectError(error.OutputTooSmall, g.encode(&tiny_out));
+    try std.testing.expect(std.mem.indexOf(u8, &tiny_out, "ghp_secret_1") == null);
+    try std.testing.expectEqual(@as(u8, 0), tiny_out[0]);
 
     // Seal to ephemeral caller X-Wing keypair and unseal.
     var caller_sk: wipe.Secret(hpke.XWing.SECRET_KEY_LEN) = .empty;
@@ -919,6 +947,21 @@ test "LeaseGrant enforces zero signing-key export, external_local_only ban, and 
     const sealed_buf = try gpa.alloc(u8, MAX_SEALED_GRANT_BYTES);
     defer gpa.free(sealed_buf);
 
+    // UnsupportedRecipient must still wipe plain_scratch.
+    @memset(plain_scratch[0..32], 0xaa);
+    try std.testing.expectError(
+        error.UnsupportedRecipient,
+        g.sealDeterministic(.{ .mlkem768_p256_tag = @splat(0x11) }, &fk, &nonce, &enc_seed, plain_scratch, sealed_buf),
+    );
+    try std.testing.expect(isAllZero(plain_scratch[0..32]));
+
+    // Overlapping plain_scratch with key material must return OverlappingBuffers without wiping the key.
+    try std.testing.expectError(
+        error.OverlappingBuffers,
+        g.sealDeterministic(.{ .mlkem768_x25519 = caller_pk }, &fk, &nonce, &enc_seed, fk.asMutSlice(), sealed_buf),
+    );
+    try std.testing.expectEqual(@as(u8, 0x55), fk.asSlice()[0]);
+
     const sealed = try g.sealDeterministic(
         .{ .mlkem768_x25519 = caller_pk },
         &fk,
@@ -938,6 +981,13 @@ test "LeaseGrant enforces zero signing-key export, external_local_only ban, and 
         gpa.destroy(opened);
     }
 
+    // Overlapping plain_scratch with caller_sk must fail without wiping caller_sk.
+    try std.testing.expectError(
+        error.OverlappingBuffers,
+        LeaseGrant.unsealXWing(sealed, &caller_sk, caller_sk.asMutSlice(), opened),
+    );
+    try std.testing.expectEqual(@as(u8, 0x33), caller_sk.asSlice()[0]);
+
     // Wrong caller key must fail closed with AuthenticationFailed and leave `opened` untouched.
     const empty_hash = opened.stateHash64();
     try std.testing.expectError(
@@ -953,7 +1003,7 @@ test "LeaseGrant enforces zero signing-key export, external_local_only ban, and 
     try std.testing.expectEqual(g.stateHash64(), opened.stateHash64());
     try std.testing.expectEqualStrings("api.openai.com:443", opened.entries[1].originSlice());
     try std.testing.expectEqualStrings("/run/user/1000/caisson/ssh-a.sock", opened.entries[2].endpointSlice());
-    try std.testing.expectEqual(@as(u16, 0), opened.entries[2].secret_len);
+    try std.testing.expectEqual(@as(usize, 0), opened.entries[2].secret.len);
 
     // Tampering with ciphertext fails closed without mutating `opened`.
     const opened_hash = opened.stateHash64();
@@ -1016,8 +1066,7 @@ test "LeaseGrant seeded adversarial DST: atomicity, codec fuzzing, and invariant
                 rng.bytes(&lid);
                 var e = GrantEntry.initSigningHandle(&lid, "sign_x", "h_x", "/tmp/x.sock", g.expires_at) catch unreachable;
                 defer e.deinit();
-                e.secret[0] = 0x42;
-                e.secret_len = 1;
+                try e.secret.set("B");
                 try std.testing.expectError(error.SigningKeyExportDisallowed, g.addEntry(&e));
                 try std.testing.expectEqual(before, g.stateHash64());
             },

@@ -83,7 +83,7 @@ fn slicesOverlap(a: []const u8, b: []const u8) bool {
         (b_start >= a_start and b_start - a_start < a.len);
 }
 
-fn isValidIdent(s: []const u8, max_len: usize) bool {
+pub fn isValidIdent(s: []const u8, max_len: usize) bool {
     if (s.len == 0 or s.len > max_len) return false;
     for (s) |c| {
         const ok = (c >= 'a' and c <= 'z') or
@@ -95,7 +95,7 @@ fn isValidIdent(s: []const u8, max_len: usize) bool {
     return true;
 }
 
-fn isValidEnvName(s: []const u8) bool {
+pub fn isValidEnvName(s: []const u8) bool {
     if (s.len == 0 or s.len > MAX_ENV_NAME_LEN) return false;
     const first = s[0];
     if (!((first >= 'A' and first <= 'Z') or first == '_')) return false;
