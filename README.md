@@ -13,7 +13,7 @@ Instead of leaving plaintext `.env` files on disk, shelling out to external encr
 
 ## Status & Requirements
 
-Release `v0.2.0` (post-quantum `age` v1.3 kernel, blind-blob vault, action capsules, sans-IO capability broker, and CLI with local Bitwarden/1Password adapters). Requires **Zig 0.17.1+**.
+Release `v0.2.1` (post-quantum `age` v1.3 kernel, blind-blob vault, action capsules, sans-IO capability broker, security hardening, and CLI with local Bitwarden/1Password adapters). Requires **Zig 0.17.1+**.
 
 ## Quick Start
 
