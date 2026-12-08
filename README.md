@@ -13,7 +13,7 @@ Instead of leaving plaintext `.env` files on disk, shelling out to external encr
 
 ## Status & Requirements
 
-Release `v0.2.1` (post-quantum `age` v1.3 kernel, blind-blob vault, action capsules, sans-IO capability broker, security hardening, and CLI with local Bitwarden/1Password adapters). Requires **Zig 0.17.1+**.
+Release `v0.3.0` (post-quantum `age` v1.3 kernel, blind-blob vault, action capsules, sans-IO capability broker, Unified Capability Lease Engine, Argon2id-wrapped ephemeral sessions with zero master-key residency, in-process OpenSSH agent & short-lived cert signer, single-binary `caisson exec` / `caisson git-credential`, and loopback `caisson serve` daemon). Requires **Zig 0.17.1+**.
 
 ## Quick Start
 
@@ -48,7 +48,7 @@ const opened = try caisson.bundle.unsealXWing(sealed, &secret_key, pt_buf);
 
 1. **v0.1.0:** Pure-Zig post-quantum `age` v1.3 sealing kernel (`age1pq1...` and `age1tagpq1...`), thin `caisson seal` / `caisson run` CLI, and full test-vector and oracle verification.
 2. **v0.2.0:** Content-addressed blind-blob vault, OTP, revocable action capsules, sans-IO capability broker, and single-shot `caisson proxy` CLI with local Bitwarden/1Password adapters.
-3. **v0.3.0:** Persistent local capability daemon, hardware-backed/passkey unlock, and optional local desktop vault UI over the same encrypted store.
+3. **v0.3.0:** Pure-Zig Argon2id identity wrapping & ephemeral session keypairs (zero master-key residency), sans-IO Unified Capability Lease Engine (`ephemeral_token`, `brokered_origin`, `signing_handle`, `external_local_only`), in-process OpenSSH agent & short-lived Ed25519 cert signer, single-binary `caisson exec` / `caisson git-credential` (POSIX + Windows Named Pipe/Job Object), and optional loopback `caisson serve` daemon.
 
 ## Vault Rekey & Key Rotation Guarantees
 
