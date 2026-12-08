@@ -502,6 +502,7 @@ pub const WindowsSshPipeServer = if (builtin.os.tag == .windows) struct {
     pub fn serveNextConnection(
         self: *const WindowsSshPipeServer,
         agent: *caisson.ssh_agent.AgentStore,
+        agent_mutex: *Io.Mutex,
         io: Io,
         nowUnixFn: *const fn (Io) u64,
         stop: *const std.atomic.Value(bool),
@@ -533,7 +534,12 @@ pub const WindowsSshPipeServer = if (builtin.os.tag == .windows) struct {
             if (!self.readExact(req_buf[4..][0..body_len])) break;
 
             // Sample fresh wall clock per request so expired leases stop signing immediately.
-            const resp = agent.handleFrame(req_buf[0 .. 4 + body_len], nowUnixFn(io), &resp_buf) catch break;
+            agent_mutex.lockUncancelable(io);
+            const resp = agent.handleFrame(req_buf[0 .. 4 + body_len], nowUnixFn(io), &resp_buf) catch {
+                agent_mutex.unlock(io);
+                break;
+            };
+            agent_mutex.unlock(io);
             if (!self.writeAll(resp)) break;
         }
         return !stop.load(.acquire);
@@ -566,10 +572,208 @@ pub const WindowsSshPipeServer = if (builtin.os.tag == .windows) struct {
     }
 };
 
-/// Windows Named Pipe server for the custody-only `caisson serve` control plane.
-/// Enforces `PIPE_REJECT_REMOTE_CLIENTS`, `FILE_FLAG_FIRST_PIPE_INSTANCE`, and an
-/// explicit owner-only protected DACL (`D:P(A;;GA;;;OW)`) so only the owning user
-/// can connect locally.
+/// Owned per-connection Windows Named Pipe instance for `caisson serve`.
+/// Supports bounded response draining before disconnect, independent per-tether
+/// cancellation, and multi-instance concurrency so live tethers never block
+/// grant or revoke requests.
+pub const WindowsControlPipeConn = if (builtin.os.tag == .windows) struct {
+    const win = std.os.windows;
+    const HANDLE = win.HANDLE;
+    const BOOL = win.BOOL;
+    const DWORD = win.DWORD;
+    const LPCWSTR = [*:0]const u16;
+    const WAIT_OBJECT_0: DWORD = 0x00000000;
+    const INFINITE: DWORD = 0xFFFFFFFF;
+
+    const OVERLAPPED = extern struct {
+        Internal: usize = 0,
+        InternalHigh: usize = 0,
+        Offset: DWORD = 0,
+        OffsetHigh: DWORD = 0,
+        hEvent: ?HANDLE = null,
+    };
+
+    extern "kernel32" fn CreateEventW(
+        lpEventAttributes: ?*anyopaque,
+        bManualReset: BOOL,
+        bInitialState: BOOL,
+        lpName: ?LPCWSTR,
+    ) callconv(.winapi) ?HANDLE;
+    extern "kernel32" fn SetEvent(hEvent: HANDLE) callconv(.winapi) BOOL;
+    extern "kernel32" fn ResetEvent(hEvent: HANDLE) callconv(.winapi) BOOL;
+    extern "kernel32" fn WaitForMultipleObjects(
+        nCount: DWORD,
+        lpHandles: [*]const HANDLE,
+        bWaitAll: BOOL,
+        dwMilliseconds: DWORD,
+    ) callconv(.winapi) DWORD;
+    extern "kernel32" fn GetOverlappedResult(
+        hFile: HANDLE,
+        lpOverlapped: *OVERLAPPED,
+        lpNumberOfBytesTransferred: *DWORD,
+        bWait: BOOL,
+    ) callconv(.winapi) BOOL;
+    extern "kernel32" fn DisconnectNamedPipe(hNamedPipe: HANDLE) callconv(.winapi) BOOL;
+    extern "kernel32" fn CancelIoEx(hFile: HANDLE, lpOverlapped: ?*OVERLAPPED) callconv(.winapi) BOOL;
+    extern "kernel32" fn ReadFile(
+        hFile: HANDLE,
+        lpBuffer: [*]u8,
+        nNumberOfBytesToRead: DWORD,
+        lpNumberOfBytesRead: ?*DWORD,
+        lpOverlapped: ?*OVERLAPPED,
+    ) callconv(.winapi) BOOL;
+    extern "kernel32" fn WriteFile(
+        hFile: HANDLE,
+        lpBuffer: [*]const u8,
+        nNumberOfBytesToWrite: DWORD,
+        lpNumberOfBytesWritten: ?*DWORD,
+        lpOverlapped: ?*OVERLAPPED,
+    ) callconv(.winapi) BOOL;
+
+    handle: HANDLE,
+    io_event: ?HANDLE,
+    conn_stop_event: ?HANDLE,
+    server_stop_event: ?HANDLE,
+
+    fn waitOverlapped(self: *const WindowsControlPipeConn, ov: *OVERLAPPED, bytes_out: ?*DWORD, timeout_ms: DWORD) bool {
+        const io_ev = self.io_event orelse return false;
+        const conn_stop = self.conn_stop_event orelse return false;
+        var handles: [3]HANDLE = .{ io_ev, conn_stop, undefined };
+        var count: DWORD = 2;
+        if (self.server_stop_event) |srv_stop| {
+            handles[2] = srv_stop;
+            count = 3;
+        }
+        const wait_rc = WaitForMultipleObjects(count, &handles, .FALSE, timeout_ms);
+        if (wait_rc != WAIT_OBJECT_0) {
+            _ = CancelIoEx(self.handle, ov);
+            var drained: DWORD = 0;
+            _ = GetOverlappedResult(self.handle, ov, &drained, .TRUE);
+            return false;
+        }
+        var transferred: DWORD = 0;
+        if (GetOverlappedResult(self.handle, ov, &transferred, .TRUE) == .FALSE) {
+            return false;
+        }
+        if (bytes_out) |out| out.* = transferred;
+        return true;
+    }
+
+    pub fn readSome(self: *const WindowsControlPipeConn, buf: []u8, timeout_ms: u64) usize {
+        const io_ev = self.io_event orelse return 0;
+        _ = ResetEvent(io_ev);
+        var ov: OVERLAPPED = .{ .hEvent = io_ev };
+        var got: DWORD = 0;
+        const want: DWORD = @intCast(@min(buf.len, 65536));
+        const wait_ms: DWORD = @intCast(@min(timeout_ms, INFINITE - 1));
+        if (ReadFile(self.handle, buf.ptr, want, &got, &ov) == .FALSE) {
+            if (win.GetLastError() != .IO_PENDING) return 0;
+            if (!self.waitOverlapped(&ov, &got, wait_ms)) return 0;
+        }
+        return got;
+    }
+
+    pub fn writeAll(self: *const WindowsControlPipeConn, buf: []const u8) bool {
+        const io_ev = self.io_event orelse return false;
+        var offset: usize = 0;
+        while (offset < buf.len) {
+            _ = ResetEvent(io_ev);
+            var ov: OVERLAPPED = .{ .hEvent = io_ev };
+            var put: DWORD = 0;
+            const want: DWORD = @intCast(@min(buf.len - offset, 65536));
+            if (WriteFile(self.handle, buf[offset..].ptr, want, &put, &ov) == .FALSE) {
+                if (win.GetLastError() != .IO_PENDING) return false;
+                if (!self.waitOverlapped(&ov, &put, 5000)) return false;
+            }
+            if (put == 0) return false;
+            offset += put;
+        }
+        return true;
+    }
+
+    /// Blocks until the client closes the pipe, this tether connection is cancelled,
+    /// or the daemon stops.
+    pub fn waitForClose(self: *const WindowsControlPipeConn, stop: *const std.atomic.Value(bool)) void {
+        var scratch: [32]u8 = undefined;
+        while (!stop.load(.acquire)) {
+            const io_ev = self.io_event orelse break;
+            _ = ResetEvent(io_ev);
+            var ov: OVERLAPPED = .{ .hEvent = io_ev };
+            var got: DWORD = 0;
+            if (ReadFile(self.handle, &scratch, scratch.len, &got, &ov) == .FALSE) {
+                if (win.GetLastError() != .IO_PENDING) break;
+                if (!self.waitOverlapped(&ov, &got, INFINITE)) break;
+            }
+            if (got == 0) break;
+        }
+    }
+
+    /// Gives the client a bounded, cancellation-aware window to read buffered
+    /// response bytes and close its handle before `DisconnectNamedPipe` tears
+    /// down the pipe instance (avoiding unread-buffer truncation on short responses
+    /// without ever blocking shutdown indefinitely).
+    pub fn drainAndClose(self: *WindowsControlPipeConn, max_wait_ms: u64) void {
+        if (self.handle != win.INVALID_HANDLE_VALUE and max_wait_ms > 0) {
+            var scratch: [16]u8 = undefined;
+            _ = self.readSome(&scratch, max_wait_ms);
+        }
+        self.close();
+    }
+
+    pub fn cancelIo(self: *const WindowsControlPipeConn) void {
+        if (self.conn_stop_event) |ev| _ = SetEvent(ev);
+        if (self.handle != win.INVALID_HANDLE_VALUE) {
+            _ = CancelIoEx(self.handle, null);
+        }
+    }
+
+    pub fn close(self: *WindowsControlPipeConn) void {
+        if (self.handle != win.INVALID_HANDLE_VALUE) {
+            _ = DisconnectNamedPipe(self.handle);
+            win.CloseHandle(self.handle);
+            self.handle = win.INVALID_HANDLE_VALUE;
+        }
+        if (self.io_event) |ev| {
+            win.CloseHandle(ev);
+            self.io_event = null;
+        }
+        if (self.conn_stop_event) |ev| {
+            win.CloseHandle(ev);
+            self.conn_stop_event = null;
+        }
+    }
+} else struct {
+    pub fn readSome(self: *const WindowsControlPipeConn, buf: []u8, timeout_ms: u64) usize {
+        _ = self;
+        _ = buf;
+        _ = timeout_ms;
+        return 0;
+    }
+    pub fn writeAll(self: *const WindowsControlPipeConn, buf: []const u8) bool {
+        _ = self;
+        _ = buf;
+        return false;
+    }
+    pub fn waitForClose(self: *const WindowsControlPipeConn, stop: *const std.atomic.Value(bool)) void {
+        _ = self;
+        _ = stop;
+    }
+    pub fn drainAndClose(self: *WindowsControlPipeConn, max_wait_ms: u64) void {
+        _ = self;
+        _ = max_wait_ms;
+    }
+    pub fn cancelIo(self: *const WindowsControlPipeConn) void {
+        _ = self;
+    }
+    pub fn close(self: *WindowsControlPipeConn) void {
+        _ = self;
+    }
+};
+
+/// Multi-instance Windows Named Pipe server for the custody-only `caisson serve`
+/// control plane. Enforces `PIPE_REJECT_REMOTE_CLIENTS`, `FILE_FLAG_FIRST_PIPE_INSTANCE`
+/// on initial creation, and an explicit owner-only protected DACL (`D:P(A;;GA;;;OW)`)
+/// so only the owning user can connect locally.
 pub const WindowsControlPipeServer = if (builtin.os.tag == .windows) struct {
     const win = std.os.windows;
     const HANDLE = win.HANDLE;
@@ -584,6 +788,7 @@ pub const WindowsControlPipeServer = if (builtin.os.tag == .windows) struct {
     const PIPE_READMODE_BYTE: DWORD = 0x00000000;
     const PIPE_WAIT: DWORD = 0x00000000;
     const PIPE_REJECT_REMOTE_CLIENTS: DWORD = 0x00000008;
+    const PIPE_UNLIMITED_INSTANCES: DWORD = 255;
     const PIPE_BUF_SIZE: DWORD = 65536;
     const SDDL_REVISION_1: DWORD = 1;
     const WAIT_OBJECT_0: DWORD = 0x00000000;
@@ -643,33 +848,13 @@ pub const WindowsControlPipeServer = if (builtin.os.tag == .windows) struct {
     extern "kernel32" fn ConnectNamedPipe(hNamedPipe: HANDLE, lpOverlapped: ?*OVERLAPPED) callconv(.winapi) BOOL;
     extern "kernel32" fn DisconnectNamedPipe(hNamedPipe: HANDLE) callconv(.winapi) BOOL;
     extern "kernel32" fn CancelIoEx(hFile: HANDLE, lpOverlapped: ?*OVERLAPPED) callconv(.winapi) BOOL;
-    extern "kernel32" fn ReadFile(
-        hFile: HANDLE,
-        lpBuffer: [*]u8,
-        nNumberOfBytesToRead: DWORD,
-        lpNumberOfBytesRead: ?*DWORD,
-        lpOverlapped: ?*OVERLAPPED,
-    ) callconv(.winapi) BOOL;
-    extern "kernel32" fn WriteFile(
-        hFile: HANDLE,
-        lpBuffer: [*]const u8,
-        nNumberOfBytesToWrite: DWORD,
-        lpNumberOfBytesWritten: ?*DWORD,
-        lpOverlapped: ?*OVERLAPPED,
-    ) callconv(.winapi) BOOL;
 
+    wide_name: [SERVE_PIPE_PREFIX.len + 65]u16,
     handle: HANDLE,
     stop_event: ?HANDLE,
     io_event: ?HANDLE,
 
-    pub fn create(pipe_name: []const u8) Error!WindowsControlPipeServer {
-        if (!isValidWindowsServePipeName(pipe_name)) return error.InvalidPipeName;
-        var wide_buf: [SERVE_PIPE_PREFIX.len + 65]u16 = undefined;
-        for (pipe_name, 0..) |c, i| {
-            wide_buf[i] = c;
-        }
-        wide_buf[pipe_name.len] = 0;
-
+    fn createInstance(wide_name: *const [SERVE_PIPE_PREFIX.len + 65]u16, first_instance: bool) Error!HANDLE {
         // Owner-only protected DACL: D:P(A;;GA;;;OW)
         const sddl = [_:0]u16{ 'D', ':', 'P', '(', 'A', ';', ';', 'G', 'A', ';', ';', ';', 'O', 'W', ')' };
         var sd: ?*anyopaque = null;
@@ -683,31 +868,46 @@ pub const WindowsControlPipeServer = if (builtin.os.tag == .windows) struct {
             .bInheritHandle = .FALSE,
         };
 
-        const stop_event = CreateEventW(null, .TRUE, .FALSE, null) orelse return error.NamedPipeFailed;
-        errdefer win.CloseHandle(stop_event);
-
-        const io_event = CreateEventW(null, .TRUE, .FALSE, null) orelse return error.NamedPipeFailed;
-        errdefer win.CloseHandle(io_event);
-
+        const open_mode: DWORD = PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED |
+            (if (first_instance) FILE_FLAG_FIRST_PIPE_INSTANCE else 0);
         const h = CreateNamedPipeW(
-            @ptrCast(&wide_buf),
-            PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE | FILE_FLAG_OVERLAPPED,
+            @ptrCast(wide_name),
+            open_mode,
             PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
-            1,
+            PIPE_UNLIMITED_INSTANCES,
             PIPE_BUF_SIZE,
             PIPE_BUF_SIZE,
             0,
             @ptrCast(&sa),
         );
         if (h == win.INVALID_HANDLE_VALUE) return error.NamedPipeFailed;
+        return h;
+    }
+
+    pub fn create(pipe_name: []const u8) Error!WindowsControlPipeServer {
+        if (!isValidWindowsServePipeName(pipe_name)) return error.InvalidPipeName;
+        var wide_buf: [SERVE_PIPE_PREFIX.len + 65]u16 = @splat(0);
+        for (pipe_name, 0..) |c, i| {
+            wide_buf[i] = c;
+        }
+        wide_buf[pipe_name.len] = 0;
+
+        const stop_event = CreateEventW(null, .TRUE, .FALSE, null) orelse return error.NamedPipeFailed;
+        errdefer win.CloseHandle(stop_event);
+
+        const io_event = CreateEventW(null, .TRUE, .FALSE, null) orelse return error.NamedPipeFailed;
+        errdefer win.CloseHandle(io_event);
+
+        const h = try createInstance(&wide_buf, true);
         return .{
+            .wide_name = wide_buf,
             .handle = h,
             .stop_event = stop_event,
             .io_event = io_event,
         };
     }
 
-    fn waitOverlapped(self: *const WindowsControlPipeServer, ov: *OVERLAPPED, bytes_out: ?*DWORD, timeout_ms: DWORD) bool {
+    fn waitOverlapped(self: *const WindowsControlPipeServer, ov: *OVERLAPPED, timeout_ms: DWORD) bool {
         const io_ev = self.io_event orelse return false;
         const stop_ev = self.stop_event orelse return false;
         const handles = [2]HANDLE{ io_ev, stop_ev };
@@ -719,63 +919,56 @@ pub const WindowsControlPipeServer = if (builtin.os.tag == .windows) struct {
             return false;
         }
         var transferred: DWORD = 0;
-        if (GetOverlappedResult(self.handle, ov, &transferred, .TRUE) == .FALSE) {
-            return false;
-        }
-        if (bytes_out) |out| out.* = transferred;
-        return true;
+        return GetOverlappedResult(self.handle, ov, &transferred, .TRUE) != .FALSE;
     }
 
-    pub fn acceptOne(self: *const WindowsControlPipeServer, stop: *const std.atomic.Value(bool)) bool {
-        if (stop.load(.acquire)) return false;
-        const io_ev = self.io_event orelse return false;
-        _ = ResetEvent(io_ev);
-        var ov: OVERLAPPED = .{ .hEvent = io_ev };
-        if (ConnectNamedPipe(self.handle, &ov) == .FALSE) {
-            const err = win.GetLastError();
-            if (err == .IO_PENDING) {
-                if (!self.waitOverlapped(&ov, null, INFINITE)) return false;
-            } else if (err != .PIPE_CONNECTED) {
-                return false;
+    /// Accepts one client connection, immediately rotates a fresh listening pipe
+    /// instance onto `self.handle`, and returns an independently owned
+    /// `WindowsControlPipeConn`. Treats `ERROR_NO_DATA` (client connected and
+    /// closed before `ConnectNamedPipe`) as recoverable.
+    pub fn acceptOne(self: *WindowsControlPipeServer, stop: *const std.atomic.Value(bool)) ?WindowsControlPipeConn {
+        while (!stop.load(.acquire)) {
+            if (self.handle == win.INVALID_HANDLE_VALUE) {
+                self.handle = createInstance(&self.wide_name, false) catch return null;
             }
-        }
-        return !stop.load(.acquire);
-    }
-
-    pub fn disconnect(self: *const WindowsControlPipeServer) void {
-        _ = DisconnectNamedPipe(self.handle);
-    }
-
-    pub fn readSome(self: *const WindowsControlPipeServer, buf: []u8, timeout_ms: u64) usize {
-        const io_ev = self.io_event orelse return 0;
-        _ = ResetEvent(io_ev);
-        var ov: OVERLAPPED = .{ .hEvent = io_ev };
-        var got: DWORD = 0;
-        const want: DWORD = @intCast(@min(buf.len, 65536));
-        const wait_ms: DWORD = @intCast(@min(timeout_ms, INFINITE - 1));
-        if (ReadFile(self.handle, buf.ptr, want, &got, &ov) == .FALSE) {
-            if (win.GetLastError() != .IO_PENDING) return 0;
-            if (!self.waitOverlapped(&ov, &got, wait_ms)) return 0;
-        }
-        return got;
-    }
-
-    pub fn writeAll(self: *const WindowsControlPipeServer, buf: []const u8) bool {
-        const io_ev = self.io_event orelse return false;
-        var offset: usize = 0;
-        while (offset < buf.len) {
+            const io_ev = self.io_event orelse return null;
             _ = ResetEvent(io_ev);
             var ov: OVERLAPPED = .{ .hEvent = io_ev };
-            var put: DWORD = 0;
-            const want: DWORD = @intCast(@min(buf.len - offset, 65536));
-            if (WriteFile(self.handle, buf[offset..].ptr, want, &put, &ov) == .FALSE) {
-                if (win.GetLastError() != .IO_PENDING) return false;
-                if (!self.waitOverlapped(&ov, &put, 5000)) return false;
+            if (ConnectNamedPipe(self.handle, &ov) == .FALSE) {
+                const err = win.GetLastError();
+                if (err == .IO_PENDING) {
+                    if (!self.waitOverlapped(&ov, INFINITE)) return null;
+                } else if (err == .NO_DATA) {
+                    _ = DisconnectNamedPipe(self.handle);
+                    continue;
+                } else if (err != .PIPE_CONNECTED) {
+                    return null;
+                }
             }
-            if (put == 0) return false;
-            offset += put;
+            if (stop.load(.acquire)) return null;
+
+            const conn_io_ev = CreateEventW(null, .TRUE, .FALSE, null) orelse {
+                _ = DisconnectNamedPipe(self.handle);
+                return null;
+            };
+            const conn_stop_ev = CreateEventW(null, .TRUE, .FALSE, null) orelse {
+                win.CloseHandle(conn_io_ev);
+                _ = DisconnectNamedPipe(self.handle);
+                return null;
+            };
+
+            const connected_handle = self.handle;
+            // Immediately allocate the next listening instance so concurrent requests
+            // and long-lived tethers never starve the pipe endpoint.
+            self.handle = createInstance(&self.wide_name, false) catch win.INVALID_HANDLE_VALUE;
+            return .{
+                .handle = connected_handle,
+                .io_event = conn_io_ev,
+                .conn_stop_event = conn_stop_ev,
+                .server_stop_event = self.stop_event,
+            };
         }
-        return true;
+        return null;
     }
 
     pub fn cancelIo(self: *const WindowsControlPipeServer) void {
@@ -804,24 +997,10 @@ pub const WindowsControlPipeServer = if (builtin.os.tag == .windows) struct {
         _ = pipe_name;
         return error.UnsupportedPlatform;
     }
-    pub fn acceptOne(self: *const WindowsControlPipeServer, stop: *const std.atomic.Value(bool)) bool {
+    pub fn acceptOne(self: *WindowsControlPipeServer, stop: *const std.atomic.Value(bool)) ?WindowsControlPipeConn {
         _ = self;
         _ = stop;
-        return false;
-    }
-    pub fn disconnect(self: *const WindowsControlPipeServer) void {
-        _ = self;
-    }
-    pub fn readSome(self: *const WindowsControlPipeServer, buf: []u8, timeout_ms: u64) usize {
-        _ = self;
-        _ = buf;
-        _ = timeout_ms;
-        return 0;
-    }
-    pub fn writeAll(self: *const WindowsControlPipeServer, buf: []const u8) bool {
-        _ = self;
-        _ = buf;
-        return false;
+        return null;
     }
     pub fn cancelIo(self: *const WindowsControlPipeServer) void {
         _ = self;

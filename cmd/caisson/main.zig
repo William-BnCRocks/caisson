@@ -800,7 +800,7 @@ fn printHelp(stdout: *Io.Writer) !void {
             "  caisson rekey --dir <vault-dir> -k <old-identity> -r <new-recipient> [-r ...]\n" ++
             "  caisson proxy --capsule <capsule.csn1> -k <broker-id> --url <https://...> --resolved-ip <ip> [--dry-run]\n" ++
             "  caisson exec --manifest <manifest.txt> --dir <vault-dir> [-k <id>] [--passphrase-env <ENV>] [--revocations <rev.bin>] -- <cmd> [args...]\n" ++
-            "  caisson serve --dir <vault-dir> --token-file <path> [-k <id>] [--passphrase-env <ENV>] [--revocations <rev.bin>] [--bind 127.0.0.1:0] [--ttl <secs>]\n" ++
+            "  caisson serve --dir <vault-dir> [--socket <path> | --pipe <name> | --bind 127.0.0.1:0 --token-file <path>] [--token-file <path>] [-k <id>] [--passphrase-env <ENV>] [--revocations <rev.bin>] [--ttl <secs>]\n" ++
             "  caisson git-credential <get|store|erase> --dir <vault-dir> [-k <id>] [--passphrase-env <ENV>]\n" ++
             "  caisson [--version | --help]\n",
         .{caisson.versionSlice()},
