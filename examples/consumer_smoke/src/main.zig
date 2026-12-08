@@ -234,6 +234,40 @@ fn runStage2Checks(
     if (ring.count != 1) @panic("expected 1 audit event");
 }
 
+fn runEnvelopeChecks(
+    secret: *const caisson.wipe.Secret(32),
+    pk: *const [caisson.hpke.XWing.PUBLIC_KEY_LEN]u8,
+    enc_seed: *const caisson.wipe.Secret(caisson.hpke.XWing.ENCAPS_SEED_LEN),
+) void {
+    var fk: caisson.wipe.Secret(caisson.stanza.FILE_KEY_LEN) = .empty;
+    defer fk.deinit();
+    @memset(fk.asMutSlice(), 0x77);
+    const nonce: [caisson.stream.NONCE_LEN]u8 = @splat(0x88);
+    const recs = [_]caisson.bundle.Recipient{.{ .mlkem768_x25519 = pk.* }};
+    var env_seed: caisson.wipe.Secret(caisson.bundle.ENCAPS_SEED_LEN) = .empty;
+    defer env_seed.deinit();
+    @memcpy(env_seed.asMutSlice()[0..enc_seed.asSlice().len], enc_seed.asSlice());
+    const seeds = [_]caisson.wipe.Secret(caisson.bundle.ENCAPS_SEED_LEN){env_seed};
+    const aad: caisson.BundleAad = .{ .app_id = "smoke-app", .bundle_version = 1 };
+
+    var scratch: [256]u8 = undefined;
+    var sealed_buf: [4096]u8 = undefined;
+    const sealed = caisson.sealForRecipients(&recs, aad, "SMOKE=ok", &fk, &nonce, &seeds, &scratch, &sealed_buf) catch
+        @panic("sealForRecipients failed");
+    if (!caisson.wipe.isAllZero(&scratch)) @panic("envelope scratch not wiped");
+
+    var out: [128]u8 = undefined;
+    const plain = caisson.unsealForRecipient(sealed, aad, secret, .{}, &scratch, &out) catch
+        @panic("unsealForRecipient failed");
+    if (!std.mem.eql(u8, plain, "SMOKE=ok")) @panic("envelope round-trip mismatch");
+
+    // Revoked bundle digest must fail closed.
+    const digest = caisson.bundleDigest(sealed);
+    if (caisson.unsealForRecipient(sealed, aad, secret, .{ .revoked_bundle_digests = &.{digest} }, &scratch, &out)) |_| {
+        @panic("expected revoked bundle rejection");
+    } else |_| {}
+}
+
 fn runUnderConsumerStack() void {
     var debug_alloc: std.heap.DebugAllocator(.{}) = .init;
     defer if (debug_alloc.deinit() != .ok) @panic("consumer_smoke leaked memory");
@@ -255,6 +289,7 @@ fn runUnderConsumerStack() void {
 
     runStage1Checks(&secret, &pk, &enc_seed);
     runStage2Checks(gpa, &secret, &pk, &enc_seed);
+    runEnvelopeChecks(&secret, &pk, &enc_seed);
 
     secret.deinit();
     if (!caisson.wipe.isAllZero(secret.asSlice())) @panic("secret not wiped");
