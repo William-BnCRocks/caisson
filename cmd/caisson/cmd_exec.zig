@@ -931,6 +931,7 @@ pub const SshAgentListener = struct {
     gpa: std.mem.Allocator,
     io: Io,
     agent: *caisson.ssh_agent.AgentStore,
+    agent_mutex: Io.Mutex = .init,
     stop: std.atomic.Value(bool) = .init(false),
     active_client_fd: ActiveSocketSlot = .{},
     thread: ?std.Thread = null,
@@ -947,6 +948,14 @@ pub const SshAgentListener = struct {
             return &self.win_pipe_name;
         }
         return self.sock_path.?;
+    }
+
+    /// Synchronized single-identity revocation for per-lease-ID revoke requests.
+    /// Leaves other identities on the same listener active.
+    pub fn revokeKey(self: *SshAgentListener, key_blob: []const u8) bool {
+        self.agent_mutex.lockUncancelable(self.io);
+        defer self.agent_mutex.unlock(self.io);
+        return self.agent.revokeKey(key_blob);
     }
 
     pub fn start(
@@ -1053,7 +1062,7 @@ pub const SshAgentListener = struct {
         if (builtin.os.tag != .windows) return;
         const pipe = &(self.win_pipe orelse return);
         while (!self.stop.load(.acquire)) {
-            if (!pipe.serveNextConnection(self.agent, self.io, &store.nowUnix, &self.stop)) break;
+            if (!pipe.serveNextConnection(self.agent, &self.agent_mutex, self.io, &store.nowUnix, &self.stop)) break;
         }
     }
 
@@ -1108,11 +1117,16 @@ pub const SshAgentListener = struct {
             if (body_len == 0 or body_len > caisson.ssh_agent.MAX_AGENT_MSG_LEN) break;
             if (!readExact(&r.interface, req_frame[4..][0..body_len])) break;
 
+            self.agent_mutex.lockUncancelable(self.io);
             const resp = self.agent.handleFrame(
                 req_frame[0 .. 4 + body_len],
                 store.nowUnix(self.io),
                 resp_frame,
-            ) catch break;
+            ) catch {
+                self.agent_mutex.unlock(self.io);
+                break;
+            };
+            self.agent_mutex.unlock(self.io);
             w.interface.writeAll(resp) catch break;
             w.interface.flush() catch break;
         }
