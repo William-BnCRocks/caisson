@@ -200,6 +200,7 @@ pub fn runProxy(
     var pop_sig_hex: ?[]const u8 = null;
     var pop_nonce_hex: ?[]const u8 = null;
     var pop_ts: ?u64 = null;
+    var pop_replay_path_flag: ?[]const u8 = null;
 
     var i: usize = 2;
     while (i < args.len) {
@@ -251,6 +252,10 @@ pub fn runProxy(
             if (i + 1 >= args.len) return error.MissingFlagValue;
             pop_ts = try std.fmt.parseInt(u64, args[i + 1], 10);
             i += 2;
+        } else if (std.mem.eql(u8, args[i], "--pop-replay")) {
+            if (i + 1 >= args.len) return error.MissingFlagValue;
+            pop_replay_path_flag = args[i + 1];
+            i += 2;
         } else if (std.mem.eql(u8, args[i], "--allow-loopback")) {
             policy.ssrf.allow_loopback = true;
             i += 1;
@@ -291,7 +296,6 @@ pub fn runProxy(
     const cap_bytes = try Io.Dir.cwd().readFileAlloc(io, cap_file, gpa, .limited(store.MAX_BLOB_FILE_BYTES));
     defer gpa.free(cap_bytes);
 
-    const now = store.nowUnix(io);
     const rev_store = try gpa.create(caisson.revocation.RevocationStore);
     rev_store.* = .{};
     defer gpa.destroy(rev_store);
@@ -299,7 +303,6 @@ pub fn runProxy(
         const rev_bytes = try Io.Dir.cwd().readFileAlloc(io, rp, gpa, .limited(store.MAX_REVOCATION_FILE_BYTES));
         defer gpa.free(rev_bytes);
         try caisson.revocation.RevocationStore.decode(rev_bytes, rev_store);
-        _ = rev_store.pruneExpired(now);
     }
 
     const access_cache = try gpa.create(caisson.oauth.AccessTokenCache);
@@ -324,31 +327,73 @@ pub fn runProxy(
         gpa.free(out_wire);
     }
 
+    const owned_replay_path: ?[]u8 = if (pop_proof != null and pop_replay_path_flag == null) blk: {
+        if (std.fs.path.dirname(cap_file)) |d| {
+            break :blk try std.fs.path.join(gpa, &.{ d, ".caisson-pop-replay.bin" });
+        }
+        break :blk try gpa.dupe(u8, ".caisson-pop-replay.bin");
+    } else null;
+    defer if (owned_replay_path) |p| gpa.free(p);
+    const active_replay_path: ?[]const u8 = if (pop_proof != null) (pop_replay_path_flag orelse owned_replay_path.?) else null;
+
     var audit_ev: caisson.audit_log.AuditEvent = .{};
     var plan: caisson.broker.RequestPlan = .{};
-    var final_err: ?anyerror = if (caisson.broker.prepareAuthorizedRequest(
-        cap_bytes,
-        rev_store,
-        access_cache,
-        lease_store,
-        pop_replay,
-        &sk,
-        policy,
-        now,
-        method,
-        url,
-        ips[0..ip_count],
-        headers[0..hdr_count],
-        pop_proof,
-        out_wire,
-        &audit_ev,
-        &plan,
-    )) |_| null else |err| err;
+    var final_err: ?anyerror = null;
 
-    if (final_err == null and plan.action == .needs_oauth_refresh) {
-        // Fail closed: single-shot CLI proxy does not execute OAuth refresh flows.
-        audit_ev.decision = .deny_invalid;
-        final_err = error.OAuthRefreshUnsupported;
+    {
+        var replay_lock: ?store.FileLock = null;
+        defer if (replay_lock) |*lk| lk.release();
+
+        if (active_replay_path) |rp| {
+            const lock_path = try std.fmt.allocPrint(gpa, "{s}.lock", .{rp});
+            defer gpa.free(lock_path);
+            replay_lock = try store.FileLock.acquire(io, lock_path);
+
+            if (Io.Dir.cwd().readFileAlloc(io, rp, gpa, .limited(caisson.broker.PopReplayCache.MAX_WIRE_LEN + 64))) |raw_replay| {
+                defer gpa.free(raw_replay);
+                try caisson.broker.PopReplayCache.decode(raw_replay, pop_replay);
+            } else |err| switch (err) {
+                error.FileNotFound => {},
+                else => return err,
+            }
+        }
+
+        const now = store.nowUnix(io);
+        _ = rev_store.pruneExpired(now);
+
+        final_err = if (caisson.broker.prepareAuthorizedRequest(
+            cap_bytes,
+            rev_store,
+            access_cache,
+            lease_store,
+            pop_replay,
+            &sk,
+            policy,
+            now,
+            method,
+            url,
+            ips[0..ip_count],
+            headers[0..hdr_count],
+            pop_proof,
+            out_wire,
+            &audit_ev,
+            &plan,
+        )) |_| null else |err| err;
+
+        if (final_err == null and plan.action == .needs_oauth_refresh) {
+            // Fail closed: single-shot CLI proxy does not execute OAuth refresh flows.
+            audit_ev.decision = .deny_invalid;
+            final_err = error.OAuthRefreshUnsupported;
+        }
+
+        if (final_err == null and !dry_run) {
+            if (active_replay_path) |rp| {
+                const replay_wire = try gpa.alloc(u8, caisson.broker.PopReplayCache.MAX_WIRE_LEN);
+                defer gpa.free(replay_wire);
+                const encoded = try pop_replay.encode(replay_wire);
+                try store.writeAtomicFile(gpa, io, rp, encoded, true);
+            }
+        }
     }
 
     if (final_err == null and !dry_run) {
@@ -529,4 +574,278 @@ test "proxy CLI parsers validate IPs and headers" {
     try std.testing.expectEqualStrings("Accept", hdr.name);
     try std.testing.expectEqualStrings("application/json", hdr.value);
     try std.testing.expectError(error.InvalidHeader, parseHeaderFlag("MalformedHeader"));
+}
+
+test "proxy persists PoP replay cache across invocations and enforces single-use under concurrency" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const tmp_len = try tmp.dir.realPath(io, &dir_buf);
+    const tmp_path = dir_buf[0..tmp_len];
+
+    var sk: caisson.wipe.Secret(caisson.bech32.PQ_IDENTITY_SEED_LEN) = .empty;
+    defer sk.deinit();
+    @memset(sk.asMutSlice(), 0x44);
+    var pk: [caisson.hpke.XWing.PUBLIC_KEY_LEN]u8 = undefined;
+    try caisson.hpke.XWing.derivePublicKey(&sk, &pk);
+
+    var id_buf: [256]u8 = undefined;
+    const id_str = try caisson.bech32.encodePqIdentity(&sk, &id_buf);
+    const id_path = try std.fs.path.join(gpa, &.{ tmp_path, "broker_id.txt" });
+    defer gpa.free(id_path);
+    try store.writeAtomicFile(gpa, io, id_path, id_str, true);
+
+    var rec_buf: [2048]u8 = undefined;
+    const rec_str = try caisson.bech32.encodePqRecipient(&pk, &rec_buf);
+
+    const sec_path = try std.fs.path.join(gpa, &.{ tmp_path, "token.txt" });
+    defer gpa.free(sec_path);
+    try store.writeAtomicFile(gpa, io, sec_path, "tok_pop_secret\n", true);
+
+    const pop_kp = std.crypto.sign.Ed25519.KeyPair.generateDeterministic(@splat(0x55)) catch unreachable;
+    const pop_pk_hex = std.fmt.bytesToHex(pop_kp.public_key.bytes, .lower);
+
+    const cap_path = try std.fs.path.join(gpa, &.{ tmp_path, "pop_cap.csn1" });
+    defer gpa.free(cap_path);
+    const replay_path = try std.fs.path.join(gpa, &.{ tmp_path, "pop_replay.bin" });
+    defer gpa.free(replay_path);
+
+    var env_map: std.process.Environ.Map = .init(gpa);
+    defer env_map.deinit();
+
+    var err_buf: [1024]u8 = undefined;
+    var err_writer = Io.Writer.fixed(&err_buf);
+    try cmd_capsule.runGrant(gpa, io, &env_map, &.{
+        "caisson",  "grant",
+        "-r",       rec_str,
+        "--runner", "r-pop",
+        "--host",   "127.0.0.1",
+        "--path",   "/v1/",
+        "--pop-pk", &pop_pk_hex,
+        "-i",       sec_path,
+        "-o",       cap_path,
+    }, &err_writer);
+
+    // Bind a loopback TCP server accepting exactly 2 live forwarded requests.
+    const listen_addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var server = try listen_addr.listen(io, .{});
+    defer server.deinit(io);
+    const port = server.socket.address.getPort();
+    const url = try std.fmt.allocPrint(gpa, "http://127.0.0.1:{d}/v1/items", .{port});
+    defer gpa.free(url);
+
+    const ServerCtx = struct {
+        srv: *Io.net.Server,
+        io: Io,
+        expected: usize,
+        handled: usize = 0,
+
+        fn run(ctx: *@This()) void {
+            while (ctx.handled < ctx.expected) {
+                const conn = ctx.srv.accept(ctx.io) catch return;
+                defer conn.close(ctx.io);
+                var rbuf: [2048]u8 = undefined;
+                var wbuf: [512]u8 = undefined;
+                var r = conn.reader(ctx.io, &rbuf);
+                var w = conn.writer(ctx.io, &wbuf);
+                while (true) {
+                    const line = r.interface.takeDelimiterInclusive('\n') catch break;
+                    if (std.mem.eql(u8, line, "\r\n") or std.mem.eql(u8, line, "\n")) break;
+                }
+                w.interface.writeAll("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok") catch {};
+                w.interface.flush() catch {};
+                ctx.handled += 1;
+            }
+        }
+    };
+    var sctx: ServerCtx = .{ .srv = &server, .io = io, .expected = 2 };
+    var srv_thread = try std.Thread.spawn(.{}, ServerCtx.run, .{&sctx});
+    defer srv_thread.join();
+
+    // Read capsule header to get capsule_id for signing broker PoP digests.
+    const cap_bytes = try Io.Dir.cwd().readFileAlloc(io, cap_path, gpa, .limited(store.MAX_BLOB_FILE_BYTES));
+    defer gpa.free(cap_bytes);
+    var hdr: caisson.capsule.CapsuleHeader = .{};
+    _ = try caisson.capsule.peekHeader(cap_bytes, &hdr);
+
+    const now = store.nowUnix(io);
+    var ts_buf: [32]u8 = undefined;
+    const ts_str = try std.fmt.bufPrint(&ts_buf, "{d}", .{now});
+
+    // Helper to sign a PoP proof for GET http://127.0.0.1:<port>/v1/items.
+    const signProof = struct {
+        fn call(
+            kp: std.crypto.sign.Ed25519.KeyPair,
+            capsule_id: *const caisson.revocation.CapsuleId,
+            p: u16,
+            ts: u64,
+            nonce: [caisson.capsule.POP_NONCE_LEN]u8,
+        ) [caisson.capsule.POP_SIG_LEN * 2]u8 {
+            var digest: [32]u8 = undefined;
+            caisson.broker.computeBrokerPopDigest(
+                capsule_id,
+                "GET",
+                false,
+                "127.0.0.1",
+                p,
+                "/v1/items",
+                "",
+                ts,
+                &nonce,
+                &digest,
+            );
+            const sig = kp.sign(&digest, null) catch unreachable;
+            return std.fmt.bytesToHex(sig.toBytes(), .lower);
+        }
+    }.call;
+
+    // 1. --dry-run does not consume proof #1; the subsequent live request succeeds,
+    //    and replaying proof #1 on a second live request fails closed with PopReplay.
+    const n1: [caisson.capsule.POP_NONCE_LEN]u8 = @splat(0x11);
+    const n1_hex = std.fmt.bytesToHex(n1, .lower);
+    const s1_hex = signProof(pop_kp, &hdr.capsule_id, port, now, n1);
+
+    var out_buf: [4096]u8 = undefined;
+    var out_writer = Io.Writer.fixed(&out_buf);
+    try runProxy(gpa, io, &env_map, &.{
+        "caisson",                   "proxy",
+        "--capsule",                 cap_path,
+        "-k",                        id_path,
+        "--url",                     url,
+        "--allow-loopback",          "--allow-http",
+        "--allow-non-default-ports", "--pop-ts",
+        ts_str,                      "--pop-nonce",
+        &n1_hex,                     "--pop-sig",
+        &s1_hex,                     "--pop-replay",
+        replay_path,                 "--dry-run",
+    }, &out_writer);
+
+    out_writer = Io.Writer.fixed(&out_buf);
+    try runProxy(gpa, io, &env_map, &.{
+        "caisson",                   "proxy",
+        "--capsule",                 cap_path,
+        "-k",                        id_path,
+        "--url",                     url,
+        "--allow-loopback",          "--allow-http",
+        "--allow-non-default-ports", "--pop-ts",
+        ts_str,                      "--pop-nonce",
+        &n1_hex,                     "--pop-sig",
+        &s1_hex,                     "--pop-replay",
+        replay_path,
+    }, &out_writer);
+    try std.testing.expect(std.mem.endsWith(u8, out_writer.buffered(), "ok"));
+
+    out_writer = Io.Writer.fixed(&out_buf);
+    try std.testing.expectError(
+        error.PopReplay,
+        runProxy(gpa, io, &env_map, &.{
+            "caisson",                   "proxy",
+            "--capsule",                 cap_path,
+            "-k",                        id_path,
+            "--url",                     url,
+            "--allow-loopback",          "--allow-http",
+            "--allow-non-default-ports", "--pop-ts",
+            ts_str,                      "--pop-nonce",
+            &n1_hex,                     "--pop-sig",
+            &s1_hex,                     "--pop-replay",
+            replay_path,
+        }, &out_writer),
+    );
+
+    // 2. Stale timestamp outside skew window fails closed with InvalidPop.
+    const stale_ts = if (now > 300) now - 300 else 0;
+    var stale_ts_buf: [32]u8 = undefined;
+    const stale_ts_str = try std.fmt.bufPrint(&stale_ts_buf, "{d}", .{stale_ts});
+    const n_stale: [caisson.capsule.POP_NONCE_LEN]u8 = @splat(0x12);
+    const n_stale_hex = std.fmt.bytesToHex(n_stale, .lower);
+    const s_stale_hex = signProof(pop_kp, &hdr.capsule_id, port, stale_ts, n_stale);
+    out_writer = Io.Writer.fixed(&out_buf);
+    try std.testing.expectError(
+        error.InvalidPop,
+        runProxy(gpa, io, &env_map, &.{
+            "caisson",                   "proxy",
+            "--capsule",                 cap_path,
+            "-k",                        id_path,
+            "--url",                     url,
+            "--allow-loopback",          "--allow-http",
+            "--allow-non-default-ports", "--pop-ts",
+            stale_ts_str,                "--pop-nonce",
+            &n_stale_hex,                "--pop-sig",
+            &s_stale_hex,                "--pop-replay",
+            replay_path,
+        }, &out_writer),
+    );
+
+    // 3. Concurrent live requests presenting the same fresh proof #2: exactly 1 succeeds, 1 fails with PopReplay.
+    const n2: [caisson.capsule.POP_NONCE_LEN]u8 = @splat(0x22);
+    const n2_hex = std.fmt.bytesToHex(n2, .lower);
+    const s2_hex = signProof(pop_kp, &hdr.capsule_id, port, now, n2);
+
+    const WorkerCtx = struct {
+        gpa: std.mem.Allocator,
+        io: Io,
+        env_map: *const std.process.Environ.Map,
+        args: []const []const u8,
+        result: ?anyerror = null,
+        succeeded: bool = false,
+
+        fn run(ctx: *@This()) void {
+            var wbuf: [4096]u8 = undefined;
+            var w = Io.Writer.fixed(&wbuf);
+            if (runProxy(ctx.gpa, ctx.io, ctx.env_map, ctx.args, &w)) |_| {
+                ctx.succeeded = true;
+            } else |err| {
+                ctx.result = err;
+            }
+        }
+    };
+    const race_args = [_][]const u8{
+        "caisson",                   "proxy",
+        "--capsule",                 cap_path,
+        "-k",                        id_path,
+        "--url",                     url,
+        "--allow-loopback",          "--allow-http",
+        "--allow-non-default-ports", "--pop-ts",
+        ts_str,                      "--pop-nonce",
+        &n2_hex,                     "--pop-sig",
+        &s2_hex,                     "--pop-replay",
+        replay_path,
+    };
+    var w1: WorkerCtx = .{ .gpa = gpa, .io = io, .env_map = &env_map, .args = &race_args };
+    var w2: WorkerCtx = .{ .gpa = gpa, .io = io, .env_map = &env_map, .args = &race_args };
+    var t1 = try std.Thread.spawn(.{}, WorkerCtx.run, .{&w1});
+    var t2 = try std.Thread.spawn(.{}, WorkerCtx.run, .{&w2});
+    t1.join();
+    t2.join();
+
+    const ok_count: usize = @as(usize, @intFromBool(w1.succeeded)) + @as(usize, @intFromBool(w2.succeeded));
+    try std.testing.expectEqual(@as(usize, 1), ok_count);
+    const loser_err = if (!w1.succeeded) w1.result else w2.result;
+    try std.testing.expectEqual(@as(?anyerror, error.PopReplay), loser_err);
+
+    // 4. Corrupted replay store fails closed with InvalidFormat.
+    try store.writeAtomicFile(gpa, io, replay_path, "corrupt-bytes", true);
+    const n3: [caisson.capsule.POP_NONCE_LEN]u8 = @splat(0x33);
+    const n3_hex = std.fmt.bytesToHex(n3, .lower);
+    const s3_hex = signProof(pop_kp, &hdr.capsule_id, port, now, n3);
+    out_writer = Io.Writer.fixed(&out_buf);
+    try std.testing.expectError(
+        error.InvalidFormat,
+        runProxy(gpa, io, &env_map, &.{
+            "caisson",                   "proxy",
+            "--capsule",                 cap_path,
+            "-k",                        id_path,
+            "--url",                     url,
+            "--allow-loopback",          "--allow-http",
+            "--allow-non-default-ports", "--pop-ts",
+            ts_str,                      "--pop-nonce",
+            &n3_hex,                     "--pop-sig",
+            &s3_hex,                     "--pop-replay",
+            replay_path,
+        }, &out_writer),
+    );
 }
