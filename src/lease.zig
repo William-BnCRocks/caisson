@@ -178,19 +178,19 @@ pub const ManifestEntry = struct {
     ttl_secs: u64 = 0,
 
     pub fn itemNameSlice(self: *const ManifestEntry) []const u8 {
-        return self.item_name[0..self.item_name_len];
+        return self.item_name[0..@min(self.item_name_len, MAX_ITEM_NAME_LEN)];
     }
 
     pub fn envNameSlice(self: *const ManifestEntry) []const u8 {
-        return self.env_name[0..self.env_name_len];
+        return self.env_name[0..@min(self.env_name_len, MAX_ENV_NAME_LEN)];
     }
 
     pub fn originSlice(self: *const ManifestEntry) []const u8 {
-        return self.origin[0..self.origin_len];
+        return self.origin[0..@min(self.origin_len, MAX_ORIGIN_LEN)];
     }
 
     pub fn handleNameSlice(self: *const ManifestEntry) []const u8 {
-        return self.handle_name[0..self.handle_name_len];
+        return self.handle_name[0..@min(self.handle_name_len, MAX_HANDLE_NAME_LEN)];
     }
 
     /// Structural guardrail: returns `error.ExternalLocalOnlyRefused` if this entry
@@ -242,11 +242,11 @@ pub const Manifest = struct {
     entry_count: usize = 0,
 
     pub fn runnerIdSlice(self: *const Manifest) []const u8 {
-        return self.runner_id[0..self.runner_id_len];
+        return self.runner_id[0..@min(self.runner_id_len, MAX_RUNNER_ID_LEN)];
     }
 
     pub fn entrySlice(self: *const Manifest) []const ManifestEntry {
-        return self.entries[0..self.entry_count];
+        return self.entries[0..@min(self.entry_count, MAX_MANIFEST_ENTRIES)];
     }
 
     /// Fails closed if any entry is `external_local_only` so callers cannot
@@ -442,23 +442,23 @@ pub const LeaseInfo = struct {
     expires_at: u64 = 0,
 
     pub fn runnerIdSlice(self: *const LeaseInfo) []const u8 {
-        return self.runner_id[0..self.runner_id_len];
+        return self.runner_id[0..@min(self.runner_id_len, MAX_RUNNER_ID_LEN)];
     }
 
     pub fn itemNameSlice(self: *const LeaseInfo) []const u8 {
-        return self.item_name[0..self.item_name_len];
+        return self.item_name[0..@min(self.item_name_len, MAX_ITEM_NAME_LEN)];
     }
 
     pub fn envNameSlice(self: *const LeaseInfo) []const u8 {
-        return self.env_name[0..self.env_name_len];
+        return self.env_name[0..@min(self.env_name_len, MAX_ENV_NAME_LEN)];
     }
 
     pub fn originSlice(self: *const LeaseInfo) []const u8 {
-        return self.origin[0..self.origin_len];
+        return self.origin[0..@min(self.origin_len, MAX_ORIGIN_LEN)];
     }
 
     pub fn handleNameSlice(self: *const LeaseInfo) []const u8 {
-        return self.handle_name[0..self.handle_name_len];
+        return self.handle_name[0..@min(self.handle_name_len, MAX_HANDLE_NAME_LEN)];
     }
 
     pub fn placeholderSlice(self: *const LeaseInfo) ?[]const u8 {
@@ -501,7 +501,7 @@ const RevokedRunnerSlot = struct {
     runner_id_len: u8 = 0,
 
     fn slice(self: *const RevokedRunnerSlot) []const u8 {
-        return self.runner_id[0..self.runner_id_len];
+        return self.runner_id[0..@min(self.runner_id_len, MAX_RUNNER_ID_LEN)];
     }
 
     fn clear(self: *RevokedRunnerSlot) void {
@@ -521,12 +521,16 @@ pub const LeaseTable = struct {
     active_count: usize = 0,
     revoked_runners: [MAX_REVOKED_RUNNERS]RevokedRunnerSlot = @splat(.{}),
     revoked_runner_count: usize = 0,
+    /// Sticky fail-closed latch set if a runner revocation overflows the tombstone table.
+    /// While set, `issueLease` refuses all new leases so unrecorded revoked runners cannot re-acquire access.
+    revocation_saturated: bool = false,
 
     pub fn deinit(self: *LeaseTable) void {
         for (&self.slots) |*s| s.clear();
         for (&self.revoked_runners) |*r| r.clear();
         self.active_count = 0;
         self.revoked_runner_count = 0;
+        self.revocation_saturated = false;
     }
 
     pub fn assertInvariants(self: *const LeaseTable) void {
@@ -544,6 +548,9 @@ pub const LeaseTable = struct {
             }
         }
         std.debug.assert(counted_revoked == self.revoked_runner_count);
+        if (self.revocation_saturated) {
+            std.debug.assert(self.revoked_runner_count == MAX_REVOKED_RUNNERS);
+        }
 
         var counted_active: usize = 0;
         for (&self.slots, 0..) |*s, i| {
@@ -586,6 +593,7 @@ pub const LeaseTable = struct {
         h.update(&buf8);
         std.mem.writeInt(u64, &buf8, @intCast(self.revoked_runner_count), .little);
         h.update(&buf8);
+        h.update(&.{@intFromBool(self.revocation_saturated)});
 
         for (&self.revoked_runners) |*r| {
             h.update(&.{@intFromBool(r.active)});
@@ -639,6 +647,7 @@ pub const LeaseTable = struct {
         now_unix: u64,
     ) Error!LeaseInfo {
         if (!isValidIdent(runner_id, MAX_RUNNER_ID_LEN)) return error.InvalidIdentifier;
+        if (self.revocation_saturated) return error.RevocationStoreFull;
         if (self.isRunnerRevoked(runner_id)) return error.RunnerRevoked;
         try entry.validate();
 
@@ -713,7 +722,8 @@ pub const LeaseTable = struct {
         const norm_len = try normalizeOrigin(request_origin, &norm_req);
 
         var matched_idx: ?usize = null;
-        const ph_arr: [PLACEHOLDER_LEN]u8 = placeholder[0..PLACEHOLDER_LEN].*;
+        var ph_arr: [PLACEHOLDER_LEN]u8 = placeholder[0..PLACEHOLDER_LEN].*;
+        defer wipe.array(PLACEHOLDER_LEN, &ph_arr);
         for (&self.slots, 0..) |*s, i| {
             const eq = std.crypto.timing_safe.eql([PLACEHOLDER_LEN]u8, s.info.placeholder, ph_arr);
             if (s.active and s.info.has_placeholder and eq) {
@@ -738,7 +748,8 @@ pub const LeaseTable = struct {
         handle_name: []const u8,
         now_unix: u64,
     ) Error!LeaseInfo {
-        const info = try self.verifyActiveLease(lease_id, now_unix);
+        var info = try self.verifyActiveLease(lease_id, now_unix);
+        errdefer info.deinit();
         if (info.kind != .signing_handle) return error.LeaseKindMismatch;
         if (!std.mem.eql(u8, info.handleNameSlice(), handle_name)) return error.HandleMismatch;
         return info;
@@ -782,7 +793,8 @@ pub const LeaseTable = struct {
 
     /// Permanently revokes `runner_id` in this table and immediately wipes all active
     /// leases belonging to that runner (including `external_local_only` bindings).
-    /// Active leases for `runner_id` are always wiped even if the tombstone store is full.
+    /// Active leases for `runner_id` are always wiped even if the tombstone store is full,
+    /// and a tombstone overflow latches `revocation_saturated` so future `issueLease` calls fail closed.
     /// Returns the number of active leases wiped.
     pub fn revokeRunner(self: *LeaseTable, runner_id: []const u8) Error!usize {
         if (!isValidIdent(runner_id, MAX_RUNNER_ID_LEN)) return error.InvalidIdentifier;
@@ -811,7 +823,10 @@ pub const LeaseTable = struct {
                     break;
                 }
             }
-            const ridx = free_slot orelse return error.RevocationStoreFull;
+            const ridx = free_slot orelse {
+                self.revocation_saturated = true;
+                return error.RevocationStoreFull;
+            };
             var slot: RevokedRunnerSlot = .{
                 .active = true,
                 .runner_id_len = @intCast(target.len),
@@ -1170,8 +1185,26 @@ test "LeaseTable wipes active leases at 64-tombstone boundary and pruneExpired r
         _ = try table.revokeRunner(rname);
     }
     try std.testing.expectError(error.RevocationStoreFull, table.revokeRunner("victim-runner"));
+    try std.testing.expect(table.revocation_saturated);
     try std.testing.expectError(error.LeaseNotFound, table.verifyActiveLease(&target_lid, 1_700_000_010));
+    const re_lid: [LEASE_ID_LEN]u8 = @splat(0xac);
+    try std.testing.expectError(error.RevocationStoreFull, table.issueLease("victim-runner", &entry, &re_lid, null, 1_700_000_010));
+    try std.testing.expectError(error.RevocationStoreFull, table.issueLease("fresh-runner", &entry, &re_lid, null, 1_700_000_010));
     table.assertInvariants();
+
+    // Clamped slice accessors never trap on oversized public length fields
+    const oversized_info: LeaseInfo = .{
+        .runner_id_len = 200,
+        .item_name_len = 200,
+        .env_name_len = 200,
+        .origin_len = 200,
+        .handle_name_len = 200,
+    };
+    try std.testing.expectEqual(@as(usize, MAX_RUNNER_ID_LEN), oversized_info.runnerIdSlice().len);
+    try std.testing.expectEqual(@as(usize, MAX_ITEM_NAME_LEN), oversized_info.itemNameSlice().len);
+    try std.testing.expectEqual(@as(usize, MAX_ENV_NAME_LEN), oversized_info.envNameSlice().len);
+    try std.testing.expectEqual(@as(usize, MAX_ORIGIN_LEN), oversized_info.originSlice().len);
+    try std.testing.expectEqual(@as(usize, MAX_HANDLE_NAME_LEN), oversized_info.handleNameSlice().len);
 
     // 5. Full lease table: pruneExpired removes nothing before expiry, removes 1 at expiry, and frees the slot
     var full_table: LeaseTable = .{};
