@@ -132,6 +132,39 @@ pub const AuditEvent = struct {
         return self.path_only[0..@min(@as(usize, self.path_only_len), capsule.MAX_PATH_LEN)];
     }
 
+    pub fn assertInvariants(self: *const AuditEvent) void {
+        std.debug.assert(self.runner_id_len <= revocation.MAX_RUNNER_ID_LEN);
+        std.debug.assert(self.method_len <= MAX_METHOD_LEN);
+        std.debug.assert(self.host_len <= capsule.MAX_HOST_LEN);
+        std.debug.assert(self.path_only_len <= capsule.MAX_PATH_LEN);
+        for (self.pathSlice()) |ch| {
+            std.debug.assert(ch != '?' and ch != '#');
+        }
+    }
+
+    pub fn stateHash64(self: *const AuditEvent) u64 {
+        var h = std.hash.Wyhash.init(0xca15_5005_0001_0001);
+        var buf8: [8]u8 = undefined;
+        var buf2: [2]u8 = undefined;
+        std.mem.writeInt(u64, &buf8, self.timestamp_unix, .little);
+        h.update(&buf8);
+        h.update(&.{@backingInt(self.decision)});
+        h.update(&self.capsule_id);
+        std.mem.writeInt(u64, &buf8, self.epoch, .little);
+        h.update(&buf8);
+        std.mem.writeInt(u16, &buf2, self.status_code, .little);
+        h.update(&buf2);
+        h.update(&.{self.runner_id_len});
+        h.update(self.runnerIdSlice());
+        h.update(&.{self.method_len});
+        h.update(self.methodSlice());
+        h.update(&.{self.host_len});
+        h.update(self.hostSlice());
+        h.update(&.{self.path_only_len});
+        h.update(self.pathSlice());
+        return h.final();
+    }
+
     /// Formats a single canonical NDJSON audit line ending with `\n`.
     pub fn formatNdjsonLine(self: *const AuditEvent, out: []u8) Error![]u8 {
         if (slicesOverlap(std.mem.asBytes(self), out)) return error.OverlappingBuffers;
@@ -169,6 +202,33 @@ pub const AuditRingBuffer = struct {
     head: usize = 0,
     count: usize = 0,
     total_recorded: u64 = 0,
+
+    pub fn assertInvariants(self: *const AuditRingBuffer) void {
+        std.debug.assert(self.head < MAX_RING_EVENTS);
+        std.debug.assert(self.count <= MAX_RING_EVENTS);
+        std.debug.assert(self.count <= self.total_recorded);
+        for (0..self.count) |i| {
+            const ev = self.getOldest(i).?;
+            ev.assertInvariants();
+        }
+    }
+
+    pub fn stateHash64(self: *const AuditRingBuffer) u64 {
+        var h = std.hash.Wyhash.init(0xca15_5005_0002_0002);
+        var buf8: [8]u8 = undefined;
+        std.mem.writeInt(u64, &buf8, self.head, .little);
+        h.update(&buf8);
+        std.mem.writeInt(u64, &buf8, self.count, .little);
+        h.update(&buf8);
+        std.mem.writeInt(u64, &buf8, self.total_recorded, .little);
+        h.update(&buf8);
+        for (0..self.count) |i| {
+            const ev = self.getOldest(i).?;
+            std.mem.writeInt(u64, &buf8, ev.stateHash64(), .little);
+            h.update(&buf8);
+        }
+        return h.final();
+    }
 
     pub fn push(self: *AuditRingBuffer, event: AuditEvent) void {
         self.events[self.head] = event;
@@ -275,4 +335,44 @@ test "AuditEvent strips query/fragment credentials and formats canonical NDJSON"
     ring.push(ev);
     try std.testing.expectEqual(@as(usize, 1), ring.count);
     try std.testing.expectEqual(@as(u16, 200), ring.getOldest(0).?.status_code);
+}
+
+test "AuditEvent and AuditRingBuffer seeded DST chaos driver preserves invariants and error-path atomicity" {
+    var prng = std.Random.DefaultPrng.init(0xca15_5005_beef_cafe);
+    const rng = prng.random();
+
+    var ring: AuditRingBuffer = .{};
+    ring.assertInvariants();
+    var line_buf: [MAX_NDJSON_LINE_LEN]u8 = undefined;
+
+    for (0..250) |step| {
+        var ev: AuditEvent = .{
+            .timestamp_unix = 1_700_000_000 + step,
+            .decision = if (rng.boolean()) .allow else .deny_pop,
+            .epoch = 1,
+        };
+        try ev.setRunnerId("runner-dst");
+        try ev.setMethod("GET");
+        try ev.setHost("api.example.com");
+        try ev.setPath("/v1/items?secret=LEAKME#frag");
+        ev.assertInvariants();
+
+        // Hostile field mutations must fail closed and leave event hash untouched.
+        const before = ev.stateHash64();
+        try std.testing.expectError(error.InvalidField, ev.setMethod("get"));
+        try std.testing.expectEqual(before, ev.stateHash64());
+        try std.testing.expectError(error.InvalidField, ev.setHost("user@evil.com"));
+        try std.testing.expectEqual(before, ev.stateHash64());
+        try std.testing.expectError(error.InvalidField, ev.setPath("no-leading-slash"));
+        try std.testing.expectEqual(before, ev.stateHash64());
+        ev.assertInvariants();
+
+        const ndjson = try ev.formatNdjsonLine(&line_buf);
+        try std.testing.expect(std.mem.indexOf(u8, ndjson, "LEAKME") == null);
+
+        ring.push(ev);
+        ring.assertInvariants();
+    }
+    try std.testing.expectEqual(@as(usize, MAX_RING_EVENTS), ring.count);
+    try std.testing.expectEqual(@as(u64, 250), ring.total_recorded);
 }

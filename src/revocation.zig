@@ -83,6 +83,67 @@ pub const RevocationStore = struct {
     tags: [MAX_REVOKED_TAGS]RevokedTag = @splat(.{}),
     tag_count: u16 = 0,
 
+    /// Verifies structural, identifier, and uniqueness invariants of the store.
+    pub fn assertInvariants(self: *const RevocationStore) void {
+        std.debug.assert(self.capsule_count <= MAX_REVOKED_CAPSULES);
+        std.debug.assert(self.runner_count <= MAX_REVOKED_RUNNERS);
+        std.debug.assert(self.tag_count <= MAX_REVOKED_TAGS);
+        const caps = self.capsulesSlice();
+        for (caps, 0..) |*c, i| {
+            for (caps[i + 1 ..]) |*other| {
+                std.debug.assert(!std.mem.eql(u8, &c.id, &other.id));
+            }
+        }
+        const runs = self.runnersSlice();
+        for (runs, 0..) |*r, i| {
+            std.debug.assert(isValidIdentifier(r.slice(), MAX_RUNNER_ID_LEN));
+            for (runs[i + 1 ..]) |*other| {
+                std.debug.assert(!std.mem.eql(u8, r.slice(), other.slice()));
+            }
+        }
+        const tgs = self.tagsSlice();
+        for (tgs, 0..) |*t, i| {
+            std.debug.assert(isValidIdentifier(t.slice(), MAX_TAG_LEN));
+            for (tgs[i + 1 ..]) |*other| {
+                std.debug.assert(!std.ascii.eqlIgnoreCase(t.slice(), other.slice()));
+            }
+        }
+    }
+
+    /// Computes a deterministic 64-bit hash over canonical semantic state
+    /// for error-path atomicity and DST checks.
+    pub fn stateHash64(self: *const RevocationStore) u64 {
+        var h = std.hash.Wyhash.init(0xca15_5002_0002_0002);
+        var buf8: [8]u8 = undefined;
+        var buf2: [2]u8 = undefined;
+        std.mem.writeInt(u64, &buf8, self.min_epoch, .little);
+        h.update(&buf8);
+        std.mem.writeInt(u16, &buf2, self.capsule_count, .little);
+        h.update(&buf2);
+        for (self.capsulesSlice()) |*c| {
+            h.update(&c.id);
+            std.mem.writeInt(u64, &buf8, c.expires_at, .little);
+            h.update(&buf8);
+        }
+        std.mem.writeInt(u16, &buf2, self.runner_count, .little);
+        h.update(&buf2);
+        for (self.runnersSlice()) |*r| {
+            h.update(&.{r.len});
+            h.update(r.slice());
+            std.mem.writeInt(u64, &buf8, r.expires_at, .little);
+            h.update(&buf8);
+        }
+        std.mem.writeInt(u16, &buf2, self.tag_count, .little);
+        h.update(&buf2);
+        for (self.tagsSlice()) |*t| {
+            h.update(&.{t.len});
+            h.update(t.slice());
+            std.mem.writeInt(u64, &buf8, t.expires_at, .little);
+            h.update(&buf8);
+        }
+        return h.final();
+    }
+
     pub fn capsulesSlice(self: *const RevocationStore) []const RevokedCapsule {
         return self.capsules[0..@min(@as(usize, self.capsule_count), MAX_REVOKED_CAPSULES)];
     }
@@ -400,4 +461,81 @@ test "RevocationStore supports capsule, runner, tag, global epoch, auto-pruning,
     try std.testing.expectEqual(@as(u64, 5), restored.min_epoch);
     try std.testing.expect(restored.isRevoked(5, &c2, "runner-b", &tags_gmail));
     try std.testing.expect(restored.isRevoked(5, &c2, "runner-a", &tags_infra));
+}
+
+test "RevocationStore seeded DST chaos driver preserves invariants and error-path atomicity" {
+    var prng = std.Random.DefaultPrng.init(0xca15_5002_beef_cafe);
+    const rng = prng.random();
+
+    var store: RevocationStore = .{};
+    store.assertInvariants();
+    var wire_buf: [16 * 1024]u8 = undefined;
+    const runners = [_][]const u8{ "runner-a", "runner-b", "runner-c", "runner-d" };
+    const tags = [_][]const u8{ "infra", "INFRA", "prod", "staging", "db" };
+
+    for (0..300) |_| {
+        const op = rng.uintLessThan(u8, 8);
+        const exp: u64 = if (rng.boolean()) 0 else 1_700_000_000 + rng.uintLessThan(u64, 500);
+        switch (op) {
+            0 => {
+                var cid: CapsuleId = @splat(0);
+                cid[0] = rng.uintLessThan(u8, 20);
+                const before = store.stateHash64();
+                if (store.revokeCapsule(cid, exp)) |_| {} else |_| {
+                    try std.testing.expectEqual(before, store.stateHash64());
+                }
+                store.assertInvariants();
+            },
+            1 => {
+                const r = runners[rng.uintLessThan(usize, runners.len)];
+                const before = store.stateHash64();
+                if (store.revokeRunner(r, exp)) |_| {} else |_| {
+                    try std.testing.expectEqual(before, store.stateHash64());
+                }
+                store.assertInvariants();
+            },
+            2 => {
+                const t = tags[rng.uintLessThan(usize, tags.len)];
+                const before = store.stateHash64();
+                if (store.revokeTag(t, exp)) |_| {} else |_| {
+                    try std.testing.expectEqual(before, store.stateHash64());
+                }
+                store.assertInvariants();
+            },
+            3 => {
+                store.revokeAll(rng.uintLessThan(u64, 16));
+                store.assertInvariants();
+            },
+            4 => {
+                _ = store.pruneExpired(1_700_000_000 + rng.uintLessThan(u64, 600));
+                store.assertInvariants();
+            },
+            5 => {
+                const encoded = try store.encode(&wire_buf);
+                var decoded: RevocationStore = .{};
+                try RevocationStore.decode(encoded, &decoded);
+                decoded.assertInvariants();
+                try std.testing.expectEqual(store.stateHash64(), decoded.stateHash64());
+            },
+            6 => {
+                // Hostile invalid identifiers must leave store hash untouched.
+                const before = store.stateHash64();
+                try std.testing.expectError(error.InvalidIdentifier, store.revokeRunner("bad runner!", 0));
+                try std.testing.expectEqual(before, store.stateHash64());
+                try std.testing.expectError(error.InvalidIdentifier, store.revokeTag("", 0));
+                try std.testing.expectEqual(before, store.stateHash64());
+                store.assertInvariants();
+            },
+            else => {
+                // Corrupt/truncated/overlapping decode must leave live store untouched.
+                const encoded = try store.encode(&wire_buf);
+                const before = store.stateHash64();
+                try std.testing.expectError(error.InvalidFormat, RevocationStore.decode(encoded[0 .. encoded.len - 1], &store));
+                try std.testing.expectEqual(before, store.stateHash64());
+                try std.testing.expectError(error.OverlappingBuffers, RevocationStore.decode(std.mem.asBytes(&store), &store));
+                try std.testing.expectEqual(before, store.stateHash64());
+                store.assertInvariants();
+            },
+        }
+    }
 }
