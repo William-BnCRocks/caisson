@@ -84,7 +84,9 @@ fn mapSourceTarget(full_path: []const u8, default_target: []const u8) []const u8
     {
         return "zig build test-oauth";
     }
-    if (std.mem.eql(u8, full_path, "src/broker.zig")) {
+    if (std.mem.eql(u8, full_path, "src/broker.zig") or
+        std.mem.eql(u8, full_path, "src/session.zig"))
+    {
         return "zig build test-broker";
     }
     if (std.mem.eql(u8, full_path, "src/wipe.zig") or
