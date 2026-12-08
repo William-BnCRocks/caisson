@@ -10,7 +10,9 @@ pub const MAX_SERVE_RESP_BYTES: usize = 256 * 1024;
 pub const BEARER_TOKEN_BYTES: usize = 32;
 pub const BEARER_TOKEN_HEX_LEN: usize = BEARER_TOKEN_BYTES * 2;
 pub const DEFAULT_SESSION_TTL_SECS: u64 = 3600;
+pub const DEFAULT_CONN_TIMEOUT_MS: u64 = 5000;
 const SOCKET_IO_TIMEOUT_SECS: i64 = 5;
+const WATCHDOG_TICK_MS: u64 = 100;
 
 pub const ServeArgs = struct {
     vault_dir: []const u8,
@@ -20,6 +22,7 @@ pub const ServeArgs = struct {
     revocations_path: ?[]const u8 = null,
     bind: cmd_exec.LoopbackTarget = .{ .ipv4 = .{ 127, 0, 0, 1 }, .port = 0 },
     ttl_secs: u64 = DEFAULT_SESSION_TTL_SECS,
+    conn_timeout_ms: u64 = DEFAULT_CONN_TIMEOUT_MS,
 };
 
 fn parseIpv4Literal(host: []const u8) ?[4]u8 {
@@ -152,15 +155,19 @@ const SessionRecord = struct {
 pub const SessionVault = struct {
     entries: std.ArrayList(SessionRecord) = .empty,
 
+    /// Idempotent cleanup: wipes all sealed record buffers and resets `entries` to `.empty`.
     pub fn deinit(self: *SessionVault, gpa: std.mem.Allocator) void {
         for (self.entries.items) |*e| e.deinit(gpa);
         self.entries.deinit(gpa);
+        self.entries = .empty;
     }
 
     pub fn count(self: *const SessionVault) usize {
         return self.entries.items.len;
     }
 
+    /// Populates `self` and initializes `session` in place, unconditionally wiping `master_sk`.
+    /// Caller owns `self.deinit(gpa)` and `session.deinit()` on error.
     pub fn loadAndWipeMaster(
         self: *SessionVault,
         gpa: std.mem.Allocator,
@@ -172,7 +179,6 @@ pub const SessionVault = struct {
         ttl_secs: u64,
     ) !void {
         defer master_sk.deinit();
-        errdefer self.deinit(gpa);
 
         var session_id: [caisson.session.SESSION_ID_LEN]u8 = undefined;
         defer caisson.wipe.array(session_id.len, &session_id);
@@ -255,7 +261,7 @@ pub const SessionVault = struct {
             try self.entries.append(gpa, sr);
         }
 
-        // Initialize the ephemeral session and unconditionally wipe `master_sk`.
+        // Initialize the ephemeral session in place and unconditionally wipe `master_sk`.
         try session.initFromMasterKey(master_sk, &session_id, &session_seed, now_unix, ttl_secs);
     }
 
@@ -286,6 +292,33 @@ pub fn verifyBearerHeader(header_value: []const u8, expected_hex: *const [BEARER
     defer caisson.wipe.array(candidate.len, &candidate);
     @memcpy(&candidate, header_value[prefix.len..]);
     return std.crypto.timing_safe.eql([BEARER_TOKEN_HEX_LEN]u8, candidate, expected_hex.*);
+}
+
+/// Returns true for transient `accept()` errors that should be retried while the daemon runs.
+pub fn isTransientAcceptError(err: Io.net.Server.AcceptError) bool {
+    return switch (err) {
+        error.ConnectionAborted,
+        error.WouldBlock,
+        error.ProcessFdQuotaExceeded,
+        error.SystemFdQuotaExceeded,
+        error.SystemResources,
+        error.BlockedByFirewall,
+        error.ProtocolFailure,
+        => true,
+        error.SocketNotListening,
+        error.NetworkDown,
+        error.Unexpected,
+        error.Canceled,
+        => false,
+    };
+}
+
+fn monotonicMs(io: Io) u64 {
+    if (builtin.os.tag == .windows) {
+        return WinWatchdogApi.GetTickCount64();
+    }
+    const ms = Io.Clock.awake.now(io).toMilliseconds();
+    return if (ms > 0) @intCast(ms) else 0;
 }
 
 fn setSocketTimeouts(stream: Io.net.Stream) void {
@@ -381,19 +414,23 @@ const ActiveSocketSlot = struct {
 pub const ServeDaemon = struct {
     gpa: std.mem.Allocator,
     io: Io,
-    server: Io.net.Server,
-    bind_ipv4: [4]u8,
-    port: u16,
+    server: ?Io.net.Server = null,
+    bind_ipv4: [4]u8 = .{ 127, 0, 0, 1 },
+    port: u16 = 0,
+    conn_timeout_ms: u64 = DEFAULT_CONN_TIMEOUT_MS,
     token_hex: [BEARER_TOKEN_HEX_LEN]u8 = @splat(0),
-    token_file_path: []u8,
+    token_file_path: ?[]u8 = null,
+    token_file_written: bool = false,
     revocations_path: ?[]u8 = null,
+    state_mutex: Io.Mutex = .init,
     session: caisson.session.EphemeralSession = .{},
     vault: SessionVault = .{},
     leases: caisson.lease.LeaseTable = .{},
+    fatal_err: ?Io.net.Server.AcceptError = null,
     isBlockedEnvKeyFn: *const fn ([]const u8) bool,
     stop: std.atomic.Value(bool) = .init(false),
     active_client_fd: ActiveSocketSlot = .{},
-    win_deadline_ms: std.atomic.Value(u64) = .init(0),
+    conn_deadline_ms: std.atomic.Value(u64) = .init(0),
     win_wake_event: if (builtin.os.tag == .windows) ?std.os.windows.HANDLE else void = if (builtin.os.tag == .windows) null else {},
     watchdog_thread: ?std.Thread = null,
     thread: ?std.Thread = null,
@@ -403,143 +440,53 @@ pub const ServeDaemon = struct {
         return store.nowUnix(self.io) +| self.test_clock_offset_secs.load(.acquire);
     }
 
-    fn armWindowsDeadline(self: *ServeDaemon) void {
-        if (builtin.os.tag != .windows) return;
-        const timeout_ms: u64 = @intCast(SOCKET_IO_TIMEOUT_SECS * 1000);
-        self.win_deadline_ms.store(WinWatchdogApi.GetTickCount64() +| timeout_ms, .release);
+    fn armConnectionDeadline(self: *ServeDaemon) void {
+        self.conn_deadline_ms.store(monotonicMs(self.io) +| self.conn_timeout_ms, .release);
     }
 
-    fn clearWindowsDeadline(self: *ServeDaemon) void {
-        if (builtin.os.tag != .windows) return;
-        self.win_deadline_ms.store(0, .release);
+    fn clearConnectionDeadline(self: *ServeDaemon) void {
+        self.conn_deadline_ms.store(0, .release);
     }
 
+    /// Background watchdog running on both POSIX and Windows:
+    /// 1. Enforces a fixed total connection deadline (immune to slow-trickle byte-by-byte stalls).
+    /// 2. Proactively expires and wipes `session_sk` past TTL even while `accept()` is idle.
     fn watchdogLoop(self: *ServeDaemon) void {
-        if (builtin.os.tag != .windows) return;
-        const wake_ev = self.win_wake_event orelse return;
         while (!self.stop.load(.acquire)) {
-            _ = WinWatchdogApi.WaitForSingleObject(wake_ev, 250);
+            if (builtin.os.tag == .windows) {
+                const wake_ev = self.win_wake_event orelse break;
+                _ = WinWatchdogApi.WaitForSingleObject(wake_ev, @intCast(WATCHDOG_TICK_MS));
+            } else {
+                self.io.sleep(.fromMilliseconds(@intCast(WATCHDOG_TICK_MS)), .awake) catch {};
+            }
             if (self.stop.load(.acquire)) break;
-            const deadline = self.win_deadline_ms.load(.acquire);
-            if (deadline != 0 and WinWatchdogApi.GetTickCount64() >= deadline) {
+
+            const deadline = self.conn_deadline_ms.load(.acquire);
+            if (deadline != 0 and monotonicMs(self.io) >= deadline) {
                 self.active_client_fd.shutdown(self.io);
-                self.win_deadline_ms.store(0, .release);
+                self.conn_deadline_ms.store(0, .release);
             }
+
+            const now = self.nowUnix();
+            self.state_mutex.lockUncancelable(self.io);
+            _ = self.session.expireIfNeeded(now);
+            _ = self.leases.pruneExpired(now);
+            self.state_mutex.unlock(self.io);
         }
     }
 
-    pub fn start(
-        gpa: std.mem.Allocator,
-        io: Io,
-        env_map: *const std.process.Environ.Map,
-        parsed: ServeArgs,
-        isBlockedEnvKeyFn: *const fn ([]const u8) bool,
-    ) !*ServeDaemon {
-        if (parsed.ttl_secs == 0 or parsed.ttl_secs > caisson.session.MAX_SESSION_TTL_SECS) {
-            return error.InvalidSessionTtl;
-        }
-
-        // Load master identity, re-seal vault records under ephemeral session key, and wipe master_sk.
-        var master_sk: caisson.wipe.Secret(caisson.bech32.PQ_IDENTITY_SEED_LEN) = .empty;
-        defer master_sk.deinit();
-        try cmd_exec.loadMasterIdentity(gpa, io, env_map, parsed.identity_path, parsed.passphrase_env, &master_sk);
-
-        var session: caisson.session.EphemeralSession = .{};
-        errdefer session.deinit();
-        var vault: SessionVault = .{};
-        errdefer vault.deinit(gpa);
-
-        const now_unix = store.nowUnix(io);
-        try vault.loadAndWipeMaster(gpa, io, parsed.vault_dir, &master_sk, &session, now_unix, parsed.ttl_secs);
-
-        // Mint 256-bit CSPRNG bearer token and persist atomically with owner-only permissions.
-        var raw_token: [BEARER_TOKEN_BYTES]u8 = undefined;
-        defer caisson.wipe.array(raw_token.len, &raw_token);
-        try io.randomSecure(&raw_token);
-        var token_hex = std.fmt.bytesToHex(raw_token, .lower);
-        defer caisson.wipe.array(token_hex.len, &token_hex);
-
-        var token_line: [BEARER_TOKEN_HEX_LEN + 1]u8 = undefined;
-        defer caisson.wipe.array(token_line.len, &token_line);
-        @memcpy(token_line[0..BEARER_TOKEN_HEX_LEN], &token_hex);
-        token_line[BEARER_TOKEN_HEX_LEN] = '\n';
-
-        const token_file_owned = try gpa.dupe(u8, parsed.token_file);
-        errdefer gpa.free(token_file_owned);
-        try store.writeAtomicFile(gpa, io, token_file_owned, &token_line, true);
-        errdefer Io.Dir.cwd().deleteFile(io, token_file_owned) catch {};
-
-        const rev_owned: ?[]u8 = if (parsed.revocations_path) |rp|
-            try gpa.dupe(u8, rp)
-        else
-            null;
-        errdefer if (rev_owned) |rp| gpa.free(rp);
-
-        const addr: Io.net.IpAddress = .{ .ip4 = .{ .bytes = parsed.bind.ipv4, .port = parsed.bind.port } };
-        var server = try addr.listen(io, .{ .reuse_address = true });
-        errdefer server.deinit(io);
-        const bound_port = server.socket.address.getPort();
-
-        const self = try gpa.create(ServeDaemon);
-        self.* = .{
-            .gpa = gpa,
-            .io = io,
-            .server = server,
-            .bind_ipv4 = parsed.bind.ipv4,
-            .port = bound_port,
-            .token_hex = token_hex,
-            .token_file_path = token_file_owned,
-            .revocations_path = rev_owned,
-            .session = session,
-            .vault = vault,
-            .isBlockedEnvKeyFn = isBlockedEnvKeyFn,
-        };
-        errdefer {
-            caisson.wipe.array(self.token_hex.len, &self.token_hex);
-            self.session.deinit();
-            self.vault.deinit(gpa);
-            self.leases.deinit();
-            gpa.destroy(self);
-        }
-
-        if (builtin.os.tag == .windows) {
-            self.win_wake_event = WinWatchdogApi.CreateEventW(null, .TRUE, .FALSE, null) orelse return error.WatchdogInitFailed;
-            errdefer if (self.win_wake_event) |ev| {
-                std.os.windows.CloseHandle(ev);
-                self.win_wake_event = null;
-            };
-            self.watchdog_thread = try std.Thread.spawn(.{}, watchdogLoop, .{self});
-            errdefer {
-                self.stop.store(true, .release);
-                if (self.win_wake_event) |ev| _ = WinWatchdogApi.SetEvent(ev);
-                if (self.watchdog_thread) |wt| {
-                    wt.join();
-                    self.watchdog_thread = null;
-                }
-            }
-        }
-
-        self.thread = try std.Thread.spawn(.{}, serveLoop, .{self});
-        return self;
-    }
-
-    pub fn wait(self: *ServeDaemon) void {
-        if (self.thread) |t| {
-            t.join();
-            self.thread = null;
-        }
-    }
-
-    pub fn stopAndDestroy(self: *ServeDaemon) void {
+    fn cleanupOwned(self: *ServeDaemon) void {
         self.stop.store(true, .release);
         if (builtin.os.tag == .windows) {
             if (self.win_wake_event) |ev| _ = WinWatchdogApi.SetEvent(ev);
         }
         self.active_client_fd.shutdown(self.io);
-        const wake_addr: Io.net.IpAddress = .{ .ip4 = .{ .bytes = self.bind_ipv4, .port = self.port } };
-        if (wake_addr.connect(self.io, .{ .mode = .stream })) |s| {
-            s.close(self.io);
-        } else |_| {}
+        if (self.thread != null and self.port != 0) {
+            const wake_addr: Io.net.IpAddress = .{ .ip4 = .{ .bytes = self.bind_ipv4, .port = self.port } };
+            if (wake_addr.connect(self.io, .{ .mode = .stream })) |s| {
+                s.close(self.io);
+            } else |_| {}
+        }
         if (self.thread) |t| {
             t.join();
             self.thread = null;
@@ -554,10 +501,22 @@ pub const ServeDaemon = struct {
                 self.win_wake_event = null;
             }
         }
-        self.server.deinit(self.io);
-        Io.Dir.cwd().deleteFile(self.io, self.token_file_path) catch {};
-        self.gpa.free(self.token_file_path);
-        if (self.revocations_path) |rp| self.gpa.free(rp);
+        if (self.server) |*srv| {
+            srv.deinit(self.io);
+            self.server = null;
+        }
+        if (self.token_file_path) |tfp| {
+            if (self.token_file_written) {
+                Io.Dir.cwd().deleteFile(self.io, tfp) catch {};
+                self.token_file_written = false;
+            }
+            self.gpa.free(tfp);
+            self.token_file_path = null;
+        }
+        if (self.revocations_path) |rp| {
+            self.gpa.free(rp);
+            self.revocations_path = null;
+        }
         caisson.wipe.array(self.token_hex.len, &self.token_hex);
         self.session.deinit();
         self.vault.deinit(self.gpa);
@@ -565,16 +524,106 @@ pub const ServeDaemon = struct {
         self.gpa.destroy(self);
     }
 
+    pub fn start(
+        gpa: std.mem.Allocator,
+        io: Io,
+        env_map: *const std.process.Environ.Map,
+        parsed: ServeArgs,
+        isBlockedEnvKeyFn: *const fn ([]const u8) bool,
+    ) !*ServeDaemon {
+        if (parsed.ttl_secs == 0 or parsed.ttl_secs > caisson.session.MAX_SESSION_TTL_SECS) {
+            return error.InvalidSessionTtl;
+        }
+        if (parsed.conn_timeout_ms == 0) return error.InvalidTimeout;
+
+        // Allocate daemon up front so `session` and `vault` are initialized in place
+        // under a single `errdefer self.cleanupOwned()` owner with zero stack copies
+        // of `session_sk` and zero double-free paths.
+        const self = try gpa.create(ServeDaemon);
+        self.* = .{
+            .gpa = gpa,
+            .io = io,
+            .bind_ipv4 = parsed.bind.ipv4,
+            .conn_timeout_ms = parsed.conn_timeout_ms,
+            .isBlockedEnvKeyFn = isBlockedEnvKeyFn,
+        };
+        errdefer self.cleanupOwned();
+
+        var master_sk: caisson.wipe.Secret(caisson.bech32.PQ_IDENTITY_SEED_LEN) = .empty;
+        defer master_sk.deinit();
+        try cmd_exec.loadMasterIdentity(gpa, io, env_map, parsed.identity_path, parsed.passphrase_env, &master_sk);
+
+        const now_unix = store.nowUnix(io);
+        try self.vault.loadAndWipeMaster(gpa, io, parsed.vault_dir, &master_sk, &self.session, now_unix, parsed.ttl_secs);
+
+        // Mint 256-bit CSPRNG bearer token directly into `self.token_hex` and persist with 0600 perms.
+        var raw_token: [BEARER_TOKEN_BYTES]u8 = undefined;
+        defer caisson.wipe.array(raw_token.len, &raw_token);
+        try io.randomSecure(&raw_token);
+        self.token_hex = std.fmt.bytesToHex(raw_token, .lower);
+
+        var token_line: [BEARER_TOKEN_HEX_LEN + 1]u8 = undefined;
+        defer caisson.wipe.array(token_line.len, &token_line);
+        @memcpy(token_line[0..BEARER_TOKEN_HEX_LEN], &self.token_hex);
+        token_line[BEARER_TOKEN_HEX_LEN] = '\n';
+
+        self.token_file_path = try gpa.dupe(u8, parsed.token_file);
+        try store.writeAtomicFile(gpa, io, self.token_file_path.?, &token_line, true);
+        self.token_file_written = true;
+
+        if (parsed.revocations_path) |rp| {
+            self.revocations_path = try gpa.dupe(u8, rp);
+        }
+
+        const addr: Io.net.IpAddress = .{ .ip4 = .{ .bytes = parsed.bind.ipv4, .port = parsed.bind.port } };
+        const server = try addr.listen(io, .{ .reuse_address = true });
+        self.server = server;
+        self.port = server.socket.address.getPort();
+
+        if (builtin.os.tag == .windows) {
+            self.win_wake_event = WinWatchdogApi.CreateEventW(null, .TRUE, .FALSE, null) orelse return error.WatchdogInitFailed;
+        }
+        self.watchdog_thread = try std.Thread.spawn(.{}, watchdogLoop, .{self});
+        self.thread = try std.Thread.spawn(.{}, serveLoop, .{self});
+        return self;
+    }
+
+    pub fn wait(self: *ServeDaemon) !void {
+        if (self.thread) |t| {
+            t.join();
+            self.thread = null;
+        }
+        self.state_mutex.lockUncancelable(self.io);
+        const err = self.fatal_err;
+        self.state_mutex.unlock(self.io);
+        if (err) |e| return e;
+    }
+
+    pub fn stopAndDestroy(self: *ServeDaemon) void {
+        self.cleanupOwned();
+    }
+
     fn serveLoop(self: *ServeDaemon) void {
         while (!self.stop.load(.acquire)) {
-            const stream = self.server.accept(self.io) catch break;
+            const stream = self.server.?.accept(self.io) catch |err| {
+                if (self.stop.load(.acquire)) break;
+                if (isTransientAcceptError(err)) {
+                    self.io.sleep(.fromMilliseconds(20), .awake) catch {};
+                    continue;
+                }
+                self.state_mutex.lockUncancelable(self.io);
+                self.fatal_err = err;
+                self.state_mutex.unlock(self.io);
+                self.stop.store(true, .release);
+                break;
+            };
             defer stream.close(self.io);
             if (self.stop.load(.acquire)) break;
             setSocketTimeouts(stream);
             self.active_client_fd.set(self.io, stream.socket.handle);
             defer self.active_client_fd.clear(self.io);
-            self.armWindowsDeadline();
-            defer self.clearWindowsDeadline();
+            self.armConnectionDeadline();
+            defer self.clearConnectionDeadline();
             if (self.stop.load(.acquire)) break;
             self.handleConnection(stream);
         }
@@ -749,17 +798,29 @@ pub const ServeDaemon = struct {
 
     fn handleHealthz(self: *ServeDaemon, stream: Io.net.Stream) void {
         const now = self.nowUnix();
-        _ = self.session.expireIfNeeded(now);
-        _ = self.leases.pruneExpired(now);
-        if (!self.session.isValid(now)) {
+        var buf: [256]u8 = undefined;
+        var is_valid = false;
+        var expires_at: u64 = 0;
+        var active_leases: usize = 0;
+        var cached_records: usize = 0;
+        {
+            self.state_mutex.lockUncancelable(self.io);
+            defer self.state_mutex.unlock(self.io);
+            _ = self.session.expireIfNeeded(now);
+            _ = self.leases.pruneExpired(now);
+            is_valid = self.session.isValid(now);
+            expires_at = self.session.expires_at;
+            active_leases = self.leases.active_count;
+            cached_records = self.vault.count();
+        }
+        if (!is_valid) {
             self.writeHttpResponse(stream, "503 Service Unavailable", null, "status=locked\n");
             return;
         }
-        var buf: [256]u8 = undefined;
         const msg = std.fmt.bufPrint(
             &buf,
             "status=ok\nsession_expires_at={d}\nactive_leases={d}\ncached_records={d}\n",
-            .{ self.session.expires_at, self.leases.active_count, self.vault.count() },
+            .{ expires_at, active_leases, cached_records },
         ) catch return;
         self.writeHttpResponse(stream, "200 OK", null, msg);
     }
@@ -781,12 +842,6 @@ pub const ServeDaemon = struct {
 
     fn handleLease(self: *ServeDaemon, stream: Io.net.Stream, body: []const u8) void {
         const now = self.nowUnix();
-        _ = self.session.expireIfNeeded(now);
-        _ = self.leases.pruneExpired(now);
-        if (!self.session.isValid(now)) {
-            self.writeHttpResponse(stream, "503 Service Unavailable", null, "session_locked\n");
-            return;
-        }
 
         const manifest = self.gpa.create(caisson.lease.Manifest) catch {
             self.writeHttpResponse(stream, "500 Internal Server Error", null, "out_of_memory\n");
@@ -805,23 +860,25 @@ pub const ServeDaemon = struct {
             return;
         };
 
+        // Fail closed on lease kinds that require dedicated broker/signing redemption
+        // endpoints (`caisson exec` serves `brokered_origin` and `signing_handle`).
         for (manifest.entrySlice()) |*entry| {
             switch (entry.kind) {
-                .ephemeral_token, .brokered_origin => {
+                .ephemeral_token => {
                     if (self.isBlockedEnvKeyFn(entry.envNameSlice())) {
                         self.writeHttpResponse(stream, "403 Forbidden", null, "blocked_env_key\n");
                         return;
                     }
                 },
-                .signing_handle, .external_local_only => {},
+                .brokered_origin, .signing_handle => {
+                    self.writeHttpResponse(stream, "501 Not Implemented", null, "unsupported_lease_kind\n");
+                    return;
+                },
+                .external_local_only => unreachable,
             }
         }
 
         const runner_id = manifest.runnerIdSlice();
-        if (self.leases.isRunnerRevoked(runner_id)) {
-            self.writeHttpResponse(stream, "403 Forbidden", null, "runner_revoked\n");
-            return;
-        }
         const ext_revoked = self.isRunnerExternallyRevoked(runner_id, now) catch {
             self.writeHttpResponse(stream, "500 Internal Server Error", null, "revocation_store_error\n");
             return;
@@ -829,61 +886,6 @@ pub const ServeDaemon = struct {
         if (ext_revoked) {
             self.writeHttpResponse(stream, "403 Forbidden", null, "runner_revoked\n");
             return;
-        }
-
-        // Pre-validate every requested record before issuing any leases so failures stay atomic.
-        for (manifest.entrySlice()) |*entry| {
-            const rec = self.gpa.create(caisson.vault.Record) catch {
-                self.writeHttpResponse(stream, "500 Internal Server Error", null, "out_of_memory\n");
-                return;
-            };
-            rec.* = .{};
-            defer {
-                rec.deinit();
-                self.gpa.destroy(rec);
-            }
-            self.vault.unsealByTitle(entry.itemNameSlice(), &self.session, now, rec) catch |err| switch (err) {
-                error.RecordNotFound => {
-                    self.writeHttpResponse(stream, "404 Not Found", null, "record_not_found\n");
-                    return;
-                },
-                error.SessionExpired, error.SessionLocked => {
-                    self.writeHttpResponse(stream, "503 Service Unavailable", null, "session_locked\n");
-                    return;
-                },
-                else => {
-                    self.writeHttpResponse(stream, "500 Internal Server Error", null, "unseal_failed\n");
-                    return;
-                },
-            };
-            switch (entry.kind) {
-                .ephemeral_token => {
-                    const sec = rec.secret.slice();
-                    if (sec.len == 0 or containsCtlOrLineBreak(sec)) {
-                        self.writeHttpResponse(stream, "400 Bad Request", null, "invalid_secret_value\n");
-                        return;
-                    }
-                },
-                .brokered_origin => {
-                    if (rec.secret.slice().len == 0) {
-                        self.writeHttpResponse(stream, "400 Bad Request", null, "invalid_secret_value\n");
-                        return;
-                    }
-                },
-                .signing_handle => {
-                    if (rec.kind != .ssh_key) {
-                        self.writeHttpResponse(stream, "400 Bad Request", null, "signing_handle_requires_ssh_key\n");
-                        return;
-                    }
-                    var seed: caisson.wipe.Secret(caisson.ssh_agent.ED25519_SEED_LEN) = .empty;
-                    defer seed.deinit();
-                    cmd_exec.parseSigningSeed(rec.secret.slice(), &seed) catch {
-                        self.writeHttpResponse(stream, "400 Bad Request", null, "invalid_signing_key\n");
-                        return;
-                    };
-                },
-                .external_local_only => unreachable,
-            }
         }
 
         const resp_buf = self.gpa.alloc(u8, MAX_SERVE_RESP_BYTES) catch {
@@ -896,146 +898,196 @@ pub const ServeDaemon = struct {
         }
 
         var fbs = Io.Writer.fixed(resp_buf);
-        var issued_ids: [caisson.lease.MAX_MANIFEST_ENTRIES][caisson.lease.LEASE_ID_LEN]u8 = @splat(@splat(0));
-        var issued_count: usize = 0;
-        var committed = false;
-        defer {
-            if (!committed) {
-                for (issued_ids[0..issued_count]) |*id| {
-                    _ = self.leases.revokeLease(id);
-                }
-            }
-            for (&issued_ids) |*id| caisson.wipe.array(id.len, id);
-        }
+        var err_status: ?[]const u8 = null;
+        var err_body: []const u8 = "";
 
-        for (manifest.entrySlice()) |*entry| {
-            var lease_id: [caisson.lease.LEASE_ID_LEN]u8 = undefined;
-            defer caisson.wipe.array(lease_id.len, &lease_id);
-            self.io.randomSecure(&lease_id) catch {
-                self.writeHttpResponse(stream, "500 Internal Server Error", null, "entropy_failed\n");
-                return;
-            };
+        {
+            self.state_mutex.lockUncancelable(self.io);
+            defer self.state_mutex.unlock(self.io);
 
-            var ph_entropy: [caisson.lease.PLACEHOLDER_ENTROPY_LEN]u8 = undefined;
-            defer caisson.wipe.array(ph_entropy.len, &ph_entropy);
-            const ph_ptr: ?*const [caisson.lease.PLACEHOLDER_ENTROPY_LEN]u8 = if (entry.kind == .brokered_origin) blk: {
-                self.io.randomSecure(&ph_entropy) catch {
-                    self.writeHttpResponse(stream, "500 Internal Server Error", null, "entropy_failed\n");
-                    return;
-                };
-                break :blk &ph_entropy;
-            } else null;
-
-            var info = self.leases.issueLease(runner_id, entry, &lease_id, ph_ptr, now) catch |err| {
-                const status = switch (err) {
-                    error.StoreFull => "503 Service Unavailable",
-                    error.RunnerRevoked, error.RevocationStoreFull => "403 Forbidden",
-                    else => "400 Bad Request",
-                };
-                self.writeHttpResponse(stream, status, null, "lease_issue_failed\n");
-                return;
-            };
-            defer info.deinit();
-
-            issued_ids[issued_count] = lease_id;
-            issued_count += 1;
-
-            const id_hex = std.fmt.bytesToHex(lease_id, .lower);
-            switch (entry.kind) {
-                .ephemeral_token => {
+            _ = self.session.expireIfNeeded(now);
+            _ = self.leases.pruneExpired(now);
+            if (!self.session.isValid(now)) {
+                err_status = "503 Service Unavailable";
+                err_body = "session_locked\n";
+            } else if (self.leases.isRunnerRevoked(runner_id)) {
+                err_status = "403 Forbidden";
+                err_body = "runner_revoked\n";
+            } else {
+                // Pre-validate every requested record before issuing any leases so failures stay atomic.
+                for (manifest.entrySlice()) |*entry| {
                     const rec = self.gpa.create(caisson.vault.Record) catch {
-                        self.writeHttpResponse(stream, "500 Internal Server Error", null, "out_of_memory\n");
-                        return;
+                        err_status = "500 Internal Server Error";
+                        err_body = "out_of_memory\n";
+                        break;
                     };
                     rec.* = .{};
                     defer {
                         rec.deinit();
                         self.gpa.destroy(rec);
                     }
-                    self.vault.unsealByTitle(entry.itemNameSlice(), &self.session, now, rec) catch {
-                        self.writeHttpResponse(stream, "503 Service Unavailable", null, "session_locked\n");
-                        return;
+                    self.vault.unsealByTitle(entry.itemNameSlice(), &self.session, now, rec) catch |err| {
+                        switch (err) {
+                            error.RecordNotFound => {
+                                err_status = "404 Not Found";
+                                err_body = "record_not_found\n";
+                            },
+                            error.SessionExpired, error.SessionLocked => {
+                                err_status = "503 Service Unavailable";
+                                err_body = "session_locked\n";
+                            },
+                            else => {
+                                err_status = "500 Internal Server Error";
+                                err_body = "unseal_failed\n";
+                            },
+                        }
+                        break;
                     };
-                    fbs.print(
-                        "lease kind=ephemeral_token id={s} item={s} env={s} expires_at={d} value={s}\n",
-                        .{ id_hex, info.itemNameSlice(), info.envNameSlice(), info.expires_at, rec.secret.slice() },
-                    ) catch {
-                        self.writeHttpResponse(stream, "500 Internal Server Error", null, "response_too_large\n");
-                        return;
-                    };
-                },
-                .brokered_origin => {
-                    fbs.print(
-                        "lease kind=brokered_origin id={s} item={s} env={s} origin={s} expires_at={d} placeholder={s}\n",
-                        .{
-                            id_hex,
-                            info.itemNameSlice(),
-                            info.envNameSlice(),
-                            info.originSlice(),
-                            info.expires_at,
-                            info.placeholderSlice().?,
-                        },
-                    ) catch {
-                        self.writeHttpResponse(stream, "500 Internal Server Error", null, "response_too_large\n");
-                        return;
-                    };
-                },
-                .signing_handle => {
-                    fbs.print(
-                        "lease kind=signing_handle id={s} item={s} handle={s} expires_at={d}\n",
-                        .{ id_hex, info.itemNameSlice(), info.handleNameSlice(), info.expires_at },
-                    ) catch {
-                        self.writeHttpResponse(stream, "500 Internal Server Error", null, "response_too_large\n");
-                        return;
-                    };
-                },
-                .external_local_only => unreachable,
+                    const sec = rec.secret.slice();
+                    if (sec.len == 0 or containsCtlOrLineBreak(sec)) {
+                        err_status = "400 Bad Request";
+                        err_body = "invalid_secret_value\n";
+                        break;
+                    }
+                }
+
+                if (err_status == null) {
+                    var issued_ids: [caisson.lease.MAX_MANIFEST_ENTRIES][caisson.lease.LEASE_ID_LEN]u8 = @splat(@splat(0));
+                    var issued_count: usize = 0;
+                    var committed = false;
+                    defer {
+                        if (!committed) {
+                            for (issued_ids[0..issued_count]) |*id| {
+                                _ = self.leases.revokeLease(id);
+                            }
+                        }
+                        for (&issued_ids) |*id| caisson.wipe.array(id.len, id);
+                    }
+
+                    for (manifest.entrySlice()) |*entry| {
+                        var lease_id: [caisson.lease.LEASE_ID_LEN]u8 = undefined;
+                        defer caisson.wipe.array(lease_id.len, &lease_id);
+                        self.io.randomSecure(&lease_id) catch {
+                            err_status = "500 Internal Server Error";
+                            err_body = "entropy_failed\n";
+                            break;
+                        };
+
+                        var info = self.leases.issueLease(runner_id, entry, &lease_id, null, now) catch |err| {
+                            err_status = switch (err) {
+                                error.StoreFull => "503 Service Unavailable",
+                                error.RunnerRevoked, error.RevocationStoreFull => "403 Forbidden",
+                                else => "400 Bad Request",
+                            };
+                            err_body = "lease_issue_failed\n";
+                            break;
+                        };
+                        defer info.deinit();
+
+                        issued_ids[issued_count] = lease_id;
+                        issued_count += 1;
+
+                        const rec = self.gpa.create(caisson.vault.Record) catch {
+                            err_status = "500 Internal Server Error";
+                            err_body = "out_of_memory\n";
+                            break;
+                        };
+                        rec.* = .{};
+                        defer {
+                            rec.deinit();
+                            self.gpa.destroy(rec);
+                        }
+                        self.vault.unsealByTitle(entry.itemNameSlice(), &self.session, now, rec) catch {
+                            err_status = "503 Service Unavailable";
+                            err_body = "session_locked\n";
+                            break;
+                        };
+
+                        const id_hex = std.fmt.bytesToHex(lease_id, .lower);
+                        fbs.print(
+                            "lease kind=ephemeral_token id={s} item={s} env={s} expires_at={d} value={s}\n",
+                            .{ id_hex, info.itemNameSlice(), info.envNameSlice(), info.expires_at, rec.secret.slice() },
+                        ) catch {
+                            err_status = "500 Internal Server Error";
+                            err_body = "response_too_large\n";
+                            break;
+                        };
+                    }
+
+                    if (err_status == null) {
+                        committed = true;
+                    }
+                }
             }
         }
 
-        committed = true;
+        if (err_status) |st| {
+            self.writeHttpResponse(stream, st, null, err_body);
+            return;
+        }
         self.writeHttpResponse(stream, "200 OK", null, resp_buf[0..fbs.end]);
     }
 
     fn handleRevoke(self: *ServeDaemon, stream: Io.net.Stream, body: []const u8) void {
         const now = self.nowUnix();
-        _ = self.session.expireIfNeeded(now);
-        if (!self.session.isValid(now)) {
-            self.writeHttpResponse(stream, "503 Service Unavailable", null, "session_locked\n");
-            return;
-        }
-
         const trimmed = std.mem.trim(u8, body, " \t\r\n");
         var resp_buf: [64]u8 = undefined;
-        if (std.mem.startsWith(u8, trimmed, "runner=")) {
-            const runner_id = trimmed["runner=".len..];
-            const count = self.leases.revokeRunner(runner_id) catch |err| switch (err) {
-                error.RevocationStoreFull => {
-                    self.writeHttpResponse(stream, "503 Service Unavailable", null, "revocation_store_full\n");
-                    return;
-                },
-                else => {
-                    self.writeHttpResponse(stream, "400 Bad Request", null, "invalid_runner\n");
-                    return;
-                },
-            };
-            const msg = std.fmt.bufPrint(&resp_buf, "revoked={d}\n", .{count}) catch return;
-            self.writeHttpResponse(stream, "200 OK", null, msg);
-            return;
-        }
-        if (std.mem.startsWith(u8, trimmed, "lease=")) {
-            const hex = trimmed["lease=".len..];
-            const lease_id = store.parseHexFixed(caisson.lease.LEASE_ID_LEN, hex) catch {
-                self.writeHttpResponse(stream, "400 Bad Request", null, "invalid_lease_id\n");
-                return;
-            };
-            const removed: usize = if (self.leases.revokeLease(&lease_id)) 1 else 0;
-            const msg = std.fmt.bufPrint(&resp_buf, "revoked={d}\n", .{removed}) catch return;
-            self.writeHttpResponse(stream, "200 OK", null, msg);
-            return;
+        var err_status: ?[]const u8 = null;
+        var err_body: []const u8 = "";
+        var ok_len: usize = 0;
+
+        {
+            self.state_mutex.lockUncancelable(self.io);
+            defer self.state_mutex.unlock(self.io);
+
+            _ = self.session.expireIfNeeded(now);
+            if (!self.session.isValid(now)) {
+                err_status = "503 Service Unavailable";
+                err_body = "session_locked\n";
+            } else if (std.mem.startsWith(u8, trimmed, "runner=")) {
+                const runner_id = trimmed["runner=".len..];
+                if (self.leases.revokeRunner(runner_id)) |count| {
+                    const msg = std.fmt.bufPrint(&resp_buf, "revoked={d}\n", .{count}) catch {
+                        err_status = "500 Internal Server Error";
+                        err_body = "format_error\n";
+                        return;
+                    };
+                    ok_len = msg.len;
+                } else |err| switch (err) {
+                    error.RevocationStoreFull => {
+                        err_status = "503 Service Unavailable";
+                        err_body = "revocation_store_full\n";
+                    },
+                    else => {
+                        err_status = "400 Bad Request";
+                        err_body = "invalid_runner\n";
+                    },
+                }
+            } else if (std.mem.startsWith(u8, trimmed, "lease=")) {
+                const hex = trimmed["lease=".len..];
+                if (store.parseHexFixed(caisson.lease.LEASE_ID_LEN, hex)) |lease_id| {
+                    const removed: usize = if (self.leases.revokeLease(&lease_id)) 1 else 0;
+                    const msg = std.fmt.bufPrint(&resp_buf, "revoked={d}\n", .{removed}) catch {
+                        err_status = "500 Internal Server Error";
+                        err_body = "format_error\n";
+                        return;
+                    };
+                    ok_len = msg.len;
+                } else |_| {
+                    err_status = "400 Bad Request";
+                    err_body = "invalid_lease_id\n";
+                }
+            } else {
+                err_status = "400 Bad Request";
+                err_body = "expected_runner_or_lease\n";
+            }
         }
 
-        self.writeHttpResponse(stream, "400 Bad Request", null, "expected_runner_or_lease\n");
+        if (err_status) |st| {
+            self.writeHttpResponse(stream, st, null, err_body);
+            return;
+        }
+        self.writeHttpResponse(stream, "200 OK", null, resp_buf[0..ok_len]);
     }
 };
 
@@ -1065,7 +1117,7 @@ pub fn runServeCommand(
         },
     );
     try stdout.flush();
-    daemon.wait();
+    try daemon.wait();
 }
 
 // ---------------------------------------------------------------------------
@@ -1163,7 +1215,106 @@ test "parseServeArgs validates required flags, loopback bind, and TTL bounds" {
     );
 }
 
-test "ServeDaemon end-to-end: Argon2id unlock, bearer auth, leasing, revocations, expiry, and shutdown" {
+test "isTransientAcceptError distinguishes retryable vs fatal accept failures" {
+    try std.testing.expect(isTransientAcceptError(error.ConnectionAborted));
+    try std.testing.expect(isTransientAcceptError(error.ProcessFdQuotaExceeded));
+    try std.testing.expect(isTransientAcceptError(error.SystemResources));
+    try std.testing.expect(!isTransientAcceptError(error.SocketNotListening));
+    try std.testing.expect(!isTransientAcceptError(error.NetworkDown));
+}
+
+test "ServeDaemon.start cleans up cleanly without double-free when a later vault blob is missing" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const tmp_len = try tmp.dir.realPath(io, &dir_buf);
+    const tmp_path = dir_buf[0..tmp_len];
+
+    const vault_dir = try std.fs.path.join(gpa, &.{ tmp_path, "vault" });
+    defer gpa.free(vault_dir);
+    try Io.Dir.cwd().createDir(io, vault_dir, .default_dir);
+    const blobs_dir = try std.fs.path.join(gpa, &.{ vault_dir, "blobs" });
+    defer gpa.free(blobs_dir);
+    try Io.Dir.cwd().createDir(io, blobs_dir, .default_dir);
+
+    var master_sk: caisson.wipe.Secret(caisson.bech32.PQ_IDENTITY_SEED_LEN) = .empty;
+    defer master_sk.deinit();
+    @memset(master_sk.asMutSlice(), 0x71);
+    var master_pk: [caisson.hpke.XWing.PUBLIC_KEY_LEN]u8 = undefined;
+    try caisson.hpke.XWing.derivePublicKey(&master_sk, &master_pk);
+    const recipients = [_]caisson.bundle.Recipient{.{ .mlkem768_x25519 = master_pk }};
+
+    var id_buf: [256]u8 = undefined;
+    const id_str = try caisson.bech32.encodePqIdentity(&master_sk, &id_buf);
+    const id_path = try std.fs.path.join(gpa, &.{ tmp_path, "id.txt" });
+    defer gpa.free(id_path);
+    try store.writeAtomicFile(gpa, io, id_path, id_str, true);
+
+    try store.saveVaultRecipients(gpa, io, vault_dir, &recipients);
+    const index = try gpa.create(caisson.vault_index.VaultIndex);
+    index.* = .{};
+    defer {
+        index.deinit();
+        gpa.destroy(index);
+    }
+    try store.saveVaultIndex(gpa, io, vault_dir, index, &recipients, true);
+
+    const rec1 = try gpa.create(caisson.vault.Record);
+    rec1.* = .{ .kind = .api_token };
+    defer {
+        rec1.deinit();
+        gpa.destroy(rec1);
+    }
+    try store.prepareRecordIdentity(index, "first_item", io, rec1);
+    try rec1.setTitle("first_item");
+    try rec1.secret.set("first-secret");
+    _ = try store.sealAndStoreRecord(gpa, io, vault_dir, rec1, &recipients, index);
+
+    const rec2 = try gpa.create(caisson.vault.Record);
+    rec2.* = .{ .kind = .api_token };
+    defer {
+        rec2.deinit();
+        gpa.destroy(rec2);
+    }
+    try store.prepareRecordIdentity(index, "missing_item", io, rec2);
+    try rec2.setTitle("missing_item");
+    try rec2.secret.set("second-secret");
+    const blob2_id = try store.sealAndStoreRecord(gpa, io, vault_dir, rec2, &recipients, index);
+
+    // Delete the second blob so startup fails after loading the first record into SessionVault.
+    var rel_buf: [caisson.vault.BLOB_PATH_LEN]u8 = undefined;
+    const rel_path = try caisson.vault.formatBlobPath(&blob2_id, &rel_buf);
+    const blob2_path = try std.fs.path.join(gpa, &.{ vault_dir, rel_path });
+    defer gpa.free(blob2_path);
+    try Io.Dir.cwd().deleteFile(io, blob2_path);
+
+    const token_path = try std.fs.path.join(gpa, &.{ tmp_path, "missing.token" });
+    defer gpa.free(token_path);
+
+    var env_map: std.process.Environ.Map = .init(gpa);
+    defer env_map.deinit();
+
+    try std.testing.expectError(
+        error.FileNotFound,
+        ServeDaemon.start(
+            gpa,
+            io,
+            &env_map,
+            .{
+                .vault_dir = vault_dir,
+                .token_file = token_path,
+                .identity_path = id_path,
+            },
+            &testIsBlockedEnvKey,
+        ),
+    );
+}
+
+test "ServeDaemon end-to-end: Argon2id unlock, bearer auth, leasing, revocations, idle TTL wipe, trickle deadline, and shutdown" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
 
@@ -1215,7 +1366,6 @@ test "ServeDaemon end-to-end: Argon2id unlock, bearer auth, leasing, revocations
     }
     try store.saveVaultIndex(gpa, io, vault_dir, index, &recipients, true);
 
-    // Store an api_token record and an ssh_key record.
     const api_rec = try gpa.create(caisson.vault.Record);
     api_rec.* = .{ .kind = .api_token };
     defer {
@@ -1226,17 +1376,6 @@ test "ServeDaemon end-to-end: Argon2id unlock, bearer auth, leasing, revocations
     try api_rec.setTitle("github_pat");
     try api_rec.secret.set("ghp_serve_secret_987");
     _ = try store.sealAndStoreRecord(gpa, io, vault_dir, api_rec, &recipients, index);
-
-    const broker_rec = try gpa.create(caisson.vault.Record);
-    broker_rec.* = .{ .kind = .api_token };
-    defer {
-        broker_rec.deinit();
-        gpa.destroy(broker_rec);
-    }
-    try store.prepareRecordIdentity(index, "github_broker_pat", io, broker_rec);
-    try broker_rec.setTitle("github_broker_pat");
-    try broker_rec.secret.set("ghp_broker_secret_456");
-    _ = try store.sealAndStoreRecord(gpa, io, vault_dir, broker_rec, &recipients, index);
 
     const ssh_rec = try gpa.create(caisson.vault.Record);
     ssh_rec.* = .{ .kind = .ssh_key };
@@ -1279,6 +1418,7 @@ test "ServeDaemon end-to-end: Argon2id unlock, bearer auth, leasing, revocations
             .revocations_path = rev_path,
             .bind = .{ .ipv4 = .{ 127, 0, 0, 1 }, .port = 0 },
             .ttl_secs = 300,
+            .conn_timeout_ms = 400,
         },
         &testIsBlockedEnvKey,
     );
@@ -1313,18 +1453,41 @@ test "ServeDaemon end-to-end: Argon2id unlock, bearer auth, leasing, revocations
     defer gpa.free(wrong_tok_resp);
     try std.testing.expect(std.mem.startsWith(u8, wrong_tok_resp, "HTTP/1.1 401 Unauthorized"));
 
-    // 4. Chunked Transfer-Encoding must be rejected with 400.
-    const chunked_req = try std.fmt.allocPrint(
-        gpa,
-        "POST /v1/lease HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {s}\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
-        .{token},
-    );
-    defer gpa.free(chunked_req);
-    const chunked_resp = try sendRawLoopbackHttp(gpa, io, daemon.port, chunked_req);
-    defer gpa.free(chunked_resp);
-    try std.testing.expect(std.mem.startsWith(u8, chunked_resp, "HTTP/1.1 400 Bad Request"));
+    // 4. Unauthenticated slow-trickle client is cut off by the fixed total connection deadline.
+    {
+        const trickle_addr: Io.net.IpAddress = .{ .ip4 = .loopback(daemon.port) };
+        const trickle = try trickle_addr.connect(io, .{ .mode = .stream });
+        defer trickle.close(io);
+        var twbuf: [64]u8 = undefined;
+        var tw = trickle.writer(io, &twbuf);
+        const partial = "GET /healthz HTTP/1.1\r\nX-Slow: ";
+        try tw.interface.writeAll(partial);
+        try tw.interface.flush();
+        // Trickle 1 byte every 50ms past the 400ms fixed deadline; server must sever it.
+        var disconnected = false;
+        var step: usize = 0;
+        while (step < 30) : (step += 1) {
+            io.sleep(.fromMilliseconds(50), .awake) catch {};
+            tw.interface.writeAll("a") catch {
+                disconnected = true;
+                break;
+            };
+            tw.interface.flush() catch {
+                disconnected = true;
+                break;
+            };
+        }
+        if (!disconnected) {
+            // Confirm server closed our read side even if kernel write buffer absorbed bytes.
+            var trbuf: [64]u8 = undefined;
+            var tr = trickle.reader(io, &trbuf);
+            var probe: [16]u8 = undefined;
+            const n = tr.interface.readSliceShort(&probe) catch 0;
+            try std.testing.expectEqual(@as(usize, 0), n);
+        }
+    }
 
-    // 5. Authenticated GET /healthz reports active session and cached records.
+    // 5. Authenticated GET /healthz succeeds immediately after the trickle client was cut off.
     const health_req = try std.fmt.allocPrint(
         gpa,
         "GET /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {s}\r\n\r\n",
@@ -1335,9 +1498,20 @@ test "ServeDaemon end-to-end: Argon2id unlock, bearer auth, leasing, revocations
     defer gpa.free(health_resp);
     try std.testing.expect(std.mem.startsWith(u8, health_resp, "HTTP/1.1 200 OK"));
     try std.testing.expect(std.mem.indexOf(u8, health_resp, "status=ok\n") != null);
-    try std.testing.expect(std.mem.indexOf(u8, health_resp, "cached_records=3\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, health_resp, "cached_records=2\n") != null);
 
-    // 6. POST /v1/lease rejects external_local_only vault sync guardrail with 403.
+    // 6. Chunked Transfer-Encoding must be rejected with 400.
+    const chunked_req = try std.fmt.allocPrint(
+        gpa,
+        "POST /v1/lease HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {s}\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+        .{token},
+    );
+    defer gpa.free(chunked_req);
+    const chunked_resp = try sendRawLoopbackHttp(gpa, io, daemon.port, chunked_req);
+    defer gpa.free(chunked_resp);
+    try std.testing.expect(std.mem.startsWith(u8, chunked_resp, "HTTP/1.1 400 Bad Request"));
+
+    // 7. POST /v1/lease rejects external_local_only (403) and unredeemable brokered/signing kinds (501).
     const ext_body = "runner = agent-1\nlease external_local_only claude_auth ttl=60\n";
     const ext_req = try std.fmt.allocPrint(
         gpa,
@@ -1349,7 +1523,30 @@ test "ServeDaemon end-to-end: Argon2id unlock, bearer auth, leasing, revocations
     defer gpa.free(ext_resp);
     try std.testing.expect(std.mem.startsWith(u8, ext_resp, "HTTP/1.1 403 Forbidden"));
 
-    // 7. POST /v1/lease rejects active revoked runner with 403, but permits expired runner revocation.
+    const broker_body = "runner = agent-1\nlease brokered_origin github_pat env=API_PH origin=api.github.com ttl=60\n";
+    const broker_req = try std.fmt.allocPrint(
+        gpa,
+        "POST /v1/lease HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {s}\r\nContent-Length: {d}\r\n\r\n{s}",
+        .{ token, broker_body.len, broker_body },
+    );
+    defer gpa.free(broker_req);
+    const broker_resp = try sendRawLoopbackHttp(gpa, io, daemon.port, broker_req);
+    defer gpa.free(broker_resp);
+    try std.testing.expect(std.mem.startsWith(u8, broker_resp, "HTTP/1.1 501 Not Implemented"));
+
+    const sign_body = "runner = agent-1\nlease signing_handle git_sign handle=git_commit ttl=60\n";
+    const sign_req = try std.fmt.allocPrint(
+        gpa,
+        "POST /v1/lease HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {s}\r\nContent-Length: {d}\r\n\r\n{s}",
+        .{ token, sign_body.len, sign_body },
+    );
+    defer gpa.free(sign_req);
+    const sign_resp = try sendRawLoopbackHttp(gpa, io, daemon.port, sign_req);
+    defer gpa.free(sign_resp);
+    try std.testing.expect(std.mem.startsWith(u8, sign_resp, "HTTP/1.1 501 Not Implemented"));
+    try std.testing.expectEqual(@as(usize, 0), daemon.leases.active_count);
+
+    // 8. POST /v1/lease rejects active revoked runner (403) and permits expired runner revocation.
     const rev_body = "runner = revoked-agent\nlease ephemeral_token github_pat env=GH_TOKEN ttl=60\n";
     const rev_req = try std.fmt.allocPrint(
         gpa,
@@ -1361,11 +1558,7 @@ test "ServeDaemon end-to-end: Argon2id unlock, bearer auth, leasing, revocations
     defer gpa.free(rev_resp);
     try std.testing.expect(std.mem.startsWith(u8, rev_resp, "HTTP/1.1 403 Forbidden"));
 
-    const ok_body =
-        "runner = expired-revoked-agent\n" ++
-        "lease ephemeral_token github_pat env=GH_TOKEN ttl=120\n" ++
-        "lease brokered_origin github_broker_pat env=API_PH origin=api.github.com ttl=120\n" ++
-        "lease signing_handle git_sign handle=git_commit ttl=120\n";
+    const ok_body = "runner = expired-revoked-agent\nlease ephemeral_token github_pat env=GH_TOKEN ttl=120\n";
     const ok_req = try std.fmt.allocPrint(
         gpa,
         "POST /v1/lease HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {s}\r\nContent-Length: {d}\r\n\r\n{s}",
@@ -1377,13 +1570,8 @@ test "ServeDaemon end-to-end: Argon2id unlock, bearer auth, leasing, revocations
     try std.testing.expect(std.mem.startsWith(u8, ok_resp, "HTTP/1.1 200 OK"));
     try std.testing.expect(std.mem.indexOf(u8, ok_resp, "kind=ephemeral_token") != null);
     try std.testing.expect(std.mem.indexOf(u8, ok_resp, "value=ghp_serve_secret_987") != null);
-    try std.testing.expect(std.mem.indexOf(u8, ok_resp, "kind=brokered_origin") != null);
-    try std.testing.expect(std.mem.indexOf(u8, ok_resp, "placeholder=caisson_ph_") != null);
-    try std.testing.expect(std.mem.indexOf(u8, ok_resp, "kind=signing_handle") != null);
-    // Signing key private seed must NEVER appear in the response.
-    try std.testing.expect(std.mem.indexOf(u8, ok_resp, "1111111111111111") == null);
 
-    // 8. POST /v1/revoke immediately revokes all 3 leases for that runner.
+    // 9. POST /v1/revoke immediately revokes active lease for that runner.
     const revoke_body = "runner=expired-revoked-agent\n";
     const revoke_req = try std.fmt.allocPrint(
         gpa,
@@ -1394,16 +1582,25 @@ test "ServeDaemon end-to-end: Argon2id unlock, bearer auth, leasing, revocations
     const revoke_resp = try sendRawLoopbackHttp(gpa, io, daemon.port, revoke_req);
     defer gpa.free(revoke_resp);
     try std.testing.expect(std.mem.startsWith(u8, revoke_resp, "HTTP/1.1 200 OK"));
-    try std.testing.expect(std.mem.indexOf(u8, revoke_resp, "revoked=3\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, revoke_resp, "revoked=1\n") != null);
 
-    // 9. Advance daemon clock past session TTL: daemon auto-locks and returns 503.
+    // 10. Idle session TTL expiry: advance clock WITHOUT sending any request and verify watchdog wipes session_sk.
     daemon.test_clock_offset_secs.store(301, .release);
+    io.sleep(.fromMilliseconds(300), .awake) catch {};
+    {
+        daemon.state_mutex.lockUncancelable(io);
+        defer daemon.state_mutex.unlock(io);
+        try std.testing.expect(!daemon.session.active);
+        for (daemon.session.session_sk.asSlice()) |b| {
+            try std.testing.expectEqual(@as(u8, 0), b);
+        }
+    }
     const expired_health = try sendRawLoopbackHttp(gpa, io, daemon.port, health_req);
     defer gpa.free(expired_health);
     try std.testing.expect(std.mem.startsWith(u8, expired_health, "HTTP/1.1 503 Service Unavailable"));
     try std.testing.expect(std.mem.indexOf(u8, expired_health, "status=locked\n") != null);
 
-    // 10. POST /v1/shutdown cleanly stops the daemon and stopAndDestroy deletes the token file.
+    // 11. POST /v1/shutdown cleanly stops the daemon, wait() succeeds, and token file is deleted.
     const shut_req = try std.fmt.allocPrint(
         gpa,
         "POST /v1/shutdown HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {s}\r\n\r\n",
@@ -1415,6 +1612,7 @@ test "ServeDaemon end-to-end: Argon2id unlock, bearer auth, leasing, revocations
     try std.testing.expect(std.mem.startsWith(u8, shut_resp, "HTTP/1.1 200 OK"));
     try std.testing.expect(std.mem.indexOf(u8, shut_resp, "status=shutting_down\n") != null);
 
+    try daemon.wait();
     daemon.stopAndDestroy();
     cleaned = true;
     try std.testing.expectError(error.FileNotFound, Io.Dir.cwd().openFile(io, token_path, .{}));
