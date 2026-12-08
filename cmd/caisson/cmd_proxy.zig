@@ -296,7 +296,6 @@ pub fn runProxy(
     const cap_bytes = try Io.Dir.cwd().readFileAlloc(io, cap_file, gpa, .limited(store.MAX_BLOB_FILE_BYTES));
     defer gpa.free(cap_bytes);
 
-    const now = store.nowUnix(io);
     const rev_store = try gpa.create(caisson.revocation.RevocationStore);
     rev_store.* = .{};
     defer gpa.destroy(rev_store);
@@ -304,7 +303,6 @@ pub fn runProxy(
         const rev_bytes = try Io.Dir.cwd().readFileAlloc(io, rp, gpa, .limited(store.MAX_REVOCATION_FILE_BYTES));
         defer gpa.free(rev_bytes);
         try caisson.revocation.RevocationStore.decode(rev_bytes, rev_store);
-        _ = rev_store.pruneExpired(now);
     }
 
     const access_cache = try gpa.create(caisson.oauth.AccessTokenCache);
@@ -360,6 +358,9 @@ pub fn runProxy(
             }
         }
 
+        const now = store.nowUnix(io);
+        _ = rev_store.pruneExpired(now);
+
         final_err = if (caisson.broker.prepareAuthorizedRequest(
             cap_bytes,
             rev_store,
@@ -385,7 +386,7 @@ pub fn runProxy(
             final_err = error.OAuthRefreshUnsupported;
         }
 
-        if (final_err == null) {
+        if (final_err == null and !dry_run) {
             if (active_replay_path) |rp| {
                 const replay_wire = try gpa.alloc(u8, caisson.broker.PopReplayCache.MAX_WIRE_LEN);
                 defer gpa.free(replay_wire);
@@ -622,12 +623,48 @@ test "proxy persists PoP replay cache across invocations and enforces single-use
         "caisson",  "grant",
         "-r",       rec_str,
         "--runner", "r-pop",
-        "--host",   "api.example.com",
+        "--host",   "127.0.0.1",
         "--path",   "/v1/",
         "--pop-pk", &pop_pk_hex,
         "-i",       sec_path,
         "-o",       cap_path,
     }, &err_writer);
+
+    // Bind a loopback TCP server accepting exactly 2 live forwarded requests.
+    const listen_addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var server = try listen_addr.listen(io, .{});
+    defer server.deinit(io);
+    const port = server.socket.address.getPort();
+    const url = try std.fmt.allocPrint(gpa, "http://127.0.0.1:{d}/v1/items", .{port});
+    defer gpa.free(url);
+
+    const ServerCtx = struct {
+        srv: *Io.net.Server,
+        io: Io,
+        expected: usize,
+        handled: usize = 0,
+
+        fn run(ctx: *@This()) void {
+            while (ctx.handled < ctx.expected) {
+                const conn = ctx.srv.accept(ctx.io) catch return;
+                defer conn.close(ctx.io);
+                var rbuf: [2048]u8 = undefined;
+                var wbuf: [512]u8 = undefined;
+                var r = conn.reader(ctx.io, &rbuf);
+                var w = conn.writer(ctx.io, &wbuf);
+                while (true) {
+                    const line = r.interface.takeDelimiterInclusive('\n') catch break;
+                    if (std.mem.eql(u8, line, "\r\n") or std.mem.eql(u8, line, "\n")) break;
+                }
+                w.interface.writeAll("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok") catch {};
+                w.interface.flush() catch {};
+                ctx.handled += 1;
+            }
+        }
+    };
+    var sctx: ServerCtx = .{ .srv = &server, .io = io, .expected = 2 };
+    var srv_thread = try std.Thread.spawn(.{}, ServerCtx.run, .{&sctx});
+    defer srv_thread.join();
 
     // Read capsule header to get capsule_id for signing broker PoP digests.
     const cap_bytes = try Io.Dir.cwd().readFileAlloc(io, cap_path, gpa, .limited(store.MAX_BLOB_FILE_BYTES));
@@ -639,11 +676,12 @@ test "proxy persists PoP replay cache across invocations and enforces single-use
     var ts_buf: [32]u8 = undefined;
     const ts_str = try std.fmt.bufPrint(&ts_buf, "{d}", .{now});
 
-    // Helper to sign a PoP proof for GET https://api.example.com/v1/items.
+    // Helper to sign a PoP proof for GET http://127.0.0.1:<port>/v1/items.
     const signProof = struct {
         fn call(
             kp: std.crypto.sign.Ed25519.KeyPair,
             capsule_id: *const caisson.revocation.CapsuleId,
+            p: u16,
             ts: u64,
             nonce: [caisson.capsule.POP_NONCE_LEN]u8,
         ) [caisson.capsule.POP_SIG_LEN * 2]u8 {
@@ -651,9 +689,9 @@ test "proxy persists PoP replay cache across invocations and enforces single-use
             caisson.broker.computeBrokerPopDigest(
                 capsule_id,
                 "GET",
-                true,
-                "api.example.com",
-                443,
+                false,
+                "127.0.0.1",
+                p,
                 "/v1/items",
                 "",
                 ts,
@@ -665,40 +703,56 @@ test "proxy persists PoP replay cache across invocations and enforces single-use
         }
     }.call;
 
-    // 1. First single-shot proxy call with proof #1 succeeds; replaying proof #1 fails with PopReplay.
+    // 1. --dry-run does not consume proof #1; the subsequent live request succeeds,
+    //    and replaying proof #1 on a second live request fails closed with PopReplay.
     const n1: [caisson.capsule.POP_NONCE_LEN]u8 = @splat(0x11);
     const n1_hex = std.fmt.bytesToHex(n1, .lower);
-    const s1_hex = signProof(pop_kp, &hdr.capsule_id, now, n1);
+    const s1_hex = signProof(pop_kp, &hdr.capsule_id, port, now, n1);
 
     var out_buf: [4096]u8 = undefined;
     var out_writer = Io.Writer.fixed(&out_buf);
     try runProxy(gpa, io, &env_map, &.{
-        "caisson",       "proxy",
-        "--capsule",     cap_path,
-        "-k",            id_path,
-        "--url",         "https://api.example.com/v1/items",
-        "--resolved-ip", "93.184.216.34",
-        "--pop-ts",      ts_str,
-        "--pop-nonce",   &n1_hex,
-        "--pop-sig",     &s1_hex,
-        "--pop-replay",  replay_path,
-        "--dry-run",
+        "caisson",                   "proxy",
+        "--capsule",                 cap_path,
+        "-k",                        id_path,
+        "--url",                     url,
+        "--allow-loopback",          "--allow-http",
+        "--allow-non-default-ports", "--pop-ts",
+        ts_str,                      "--pop-nonce",
+        &n1_hex,                     "--pop-sig",
+        &s1_hex,                     "--pop-replay",
+        replay_path,                 "--dry-run",
     }, &out_writer);
+
+    out_writer = Io.Writer.fixed(&out_buf);
+    try runProxy(gpa, io, &env_map, &.{
+        "caisson",                   "proxy",
+        "--capsule",                 cap_path,
+        "-k",                        id_path,
+        "--url",                     url,
+        "--allow-loopback",          "--allow-http",
+        "--allow-non-default-ports", "--pop-ts",
+        ts_str,                      "--pop-nonce",
+        &n1_hex,                     "--pop-sig",
+        &s1_hex,                     "--pop-replay",
+        replay_path,
+    }, &out_writer);
+    try std.testing.expect(std.mem.endsWith(u8, out_writer.buffered(), "ok"));
 
     out_writer = Io.Writer.fixed(&out_buf);
     try std.testing.expectError(
         error.PopReplay,
         runProxy(gpa, io, &env_map, &.{
-            "caisson",       "proxy",
-            "--capsule",     cap_path,
-            "-k",            id_path,
-            "--url",         "https://api.example.com/v1/items",
-            "--resolved-ip", "93.184.216.34",
-            "--pop-ts",      ts_str,
-            "--pop-nonce",   &n1_hex,
-            "--pop-sig",     &s1_hex,
-            "--pop-replay",  replay_path,
-            "--dry-run",
+            "caisson",                   "proxy",
+            "--capsule",                 cap_path,
+            "-k",                        id_path,
+            "--url",                     url,
+            "--allow-loopback",          "--allow-http",
+            "--allow-non-default-ports", "--pop-ts",
+            ts_str,                      "--pop-nonce",
+            &n1_hex,                     "--pop-sig",
+            &s1_hex,                     "--pop-replay",
+            replay_path,
         }, &out_writer),
     );
 
@@ -708,28 +762,28 @@ test "proxy persists PoP replay cache across invocations and enforces single-use
     const stale_ts_str = try std.fmt.bufPrint(&stale_ts_buf, "{d}", .{stale_ts});
     const n_stale: [caisson.capsule.POP_NONCE_LEN]u8 = @splat(0x12);
     const n_stale_hex = std.fmt.bytesToHex(n_stale, .lower);
-    const s_stale_hex = signProof(pop_kp, &hdr.capsule_id, stale_ts, n_stale);
+    const s_stale_hex = signProof(pop_kp, &hdr.capsule_id, port, stale_ts, n_stale);
     out_writer = Io.Writer.fixed(&out_buf);
     try std.testing.expectError(
         error.InvalidPop,
         runProxy(gpa, io, &env_map, &.{
-            "caisson",       "proxy",
-            "--capsule",     cap_path,
-            "-k",            id_path,
-            "--url",         "https://api.example.com/v1/items",
-            "--resolved-ip", "93.184.216.34",
-            "--pop-ts",      stale_ts_str,
-            "--pop-nonce",   &n_stale_hex,
-            "--pop-sig",     &s_stale_hex,
-            "--pop-replay",  replay_path,
-            "--dry-run",
+            "caisson",                   "proxy",
+            "--capsule",                 cap_path,
+            "-k",                        id_path,
+            "--url",                     url,
+            "--allow-loopback",          "--allow-http",
+            "--allow-non-default-ports", "--pop-ts",
+            stale_ts_str,                "--pop-nonce",
+            &n_stale_hex,                "--pop-sig",
+            &s_stale_hex,                "--pop-replay",
+            replay_path,
         }, &out_writer),
     );
 
-    // 3. Concurrent requests presenting the same fresh proof #2: exactly 1 succeeds, 1 fails with PopReplay.
+    // 3. Concurrent live requests presenting the same fresh proof #2: exactly 1 succeeds, 1 fails with PopReplay.
     const n2: [caisson.capsule.POP_NONCE_LEN]u8 = @splat(0x22);
     const n2_hex = std.fmt.bytesToHex(n2, .lower);
-    const s2_hex = signProof(pop_kp, &hdr.capsule_id, now, n2);
+    const s2_hex = signProof(pop_kp, &hdr.capsule_id, port, now, n2);
 
     const WorkerCtx = struct {
         gpa: std.mem.Allocator,
@@ -750,16 +804,16 @@ test "proxy persists PoP replay cache across invocations and enforces single-use
         }
     };
     const race_args = [_][]const u8{
-        "caisson",       "proxy",
-        "--capsule",     cap_path,
-        "-k",            id_path,
-        "--url",         "https://api.example.com/v1/items",
-        "--resolved-ip", "93.184.216.34",
-        "--pop-ts",      ts_str,
-        "--pop-nonce",   &n2_hex,
-        "--pop-sig",     &s2_hex,
-        "--pop-replay",  replay_path,
-        "--dry-run",
+        "caisson",                   "proxy",
+        "--capsule",                 cap_path,
+        "-k",                        id_path,
+        "--url",                     url,
+        "--allow-loopback",          "--allow-http",
+        "--allow-non-default-ports", "--pop-ts",
+        ts_str,                      "--pop-nonce",
+        &n2_hex,                     "--pop-sig",
+        &s2_hex,                     "--pop-replay",
+        replay_path,
     };
     var w1: WorkerCtx = .{ .gpa = gpa, .io = io, .env_map = &env_map, .args = &race_args };
     var w2: WorkerCtx = .{ .gpa = gpa, .io = io, .env_map = &env_map, .args = &race_args };
@@ -773,25 +827,25 @@ test "proxy persists PoP replay cache across invocations and enforces single-use
     const loser_err = if (!w1.succeeded) w1.result else w2.result;
     try std.testing.expectEqual(@as(?anyerror, error.PopReplay), loser_err);
 
-    // 4. Corrupted replay store fails closed with InvalidReplayStore.
+    // 4. Corrupted replay store fails closed with InvalidFormat.
     try store.writeAtomicFile(gpa, io, replay_path, "corrupt-bytes", true);
     const n3: [caisson.capsule.POP_NONCE_LEN]u8 = @splat(0x33);
     const n3_hex = std.fmt.bytesToHex(n3, .lower);
-    const s3_hex = signProof(pop_kp, &hdr.capsule_id, now, n3);
+    const s3_hex = signProof(pop_kp, &hdr.capsule_id, port, now, n3);
     out_writer = Io.Writer.fixed(&out_buf);
     try std.testing.expectError(
-        error.InvalidReplayStore,
+        error.InvalidFormat,
         runProxy(gpa, io, &env_map, &.{
-            "caisson",       "proxy",
-            "--capsule",     cap_path,
-            "-k",            id_path,
-            "--url",         "https://api.example.com/v1/items",
-            "--resolved-ip", "93.184.216.34",
-            "--pop-ts",      ts_str,
-            "--pop-nonce",   &n3_hex,
-            "--pop-sig",     &s3_hex,
-            "--pop-replay",  replay_path,
-            "--dry-run",
+            "caisson",                   "proxy",
+            "--capsule",                 cap_path,
+            "-k",                        id_path,
+            "--url",                     url,
+            "--allow-loopback",          "--allow-http",
+            "--allow-non-default-ports", "--pop-ts",
+            ts_str,                      "--pop-nonce",
+            &n3_hex,                     "--pop-sig",
+            &s3_hex,                     "--pop-replay",
+            replay_path,
         }, &out_writer),
     );
 }

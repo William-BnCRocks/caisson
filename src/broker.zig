@@ -24,7 +24,6 @@ pub const Error = capsule.Error || oauth.Error || audit_log.Error || otp.Error |
     RedirectDenied,
     PortDenied,
     PopReplay,
-    InvalidReplayStore,
 };
 
 pub const IpAddr = union(enum) {
@@ -157,15 +156,20 @@ pub const PopReplayCache = struct {
     pub const WIRE_VERSION: u8 = 1;
     pub const WIRE_HEADER_LEN: usize = 4 + 1 + 1 + 8 + 2;
     pub const WIRE_ENTRY_LEN: usize = 32 + capsule.POP_NONCE_LEN + 8 + 8;
-    pub const MAX_WIRE_LEN: usize = WIRE_HEADER_LEN + MAX_POP_REPLAY_ENTRIES * WIRE_ENTRY_LEN;
+    pub const WIRE_CHECKSUM_LEN: usize = 32;
+    pub const MAX_WIRE_LEN: usize = WIRE_HEADER_LEN + MAX_POP_REPLAY_ENTRIES * WIRE_ENTRY_LEN + WIRE_CHECKSUM_LEN;
 
-    /// Serializes active replay entries and the pruned high-water mark into `out`.
+    /// Serializes active replay entries and the pruned high-water mark into `out`,
+    /// followed by a BLAKE3-256 integrity checksum covering header and entries.
     pub fn encode(self: *const PopReplayCache, out: []u8) Error![]u8 {
+        if (slicesOverlap(std.mem.asBytes(self), out)) return error.OverlappingBuffers;
+
         var count: usize = 0;
         for (&self.entries) |*slot| {
             if (slot.active) count += 1;
         }
-        const total = WIRE_HEADER_LEN + count * WIRE_ENTRY_LEN;
+        const body_len = WIRE_HEADER_LEN + count * WIRE_ENTRY_LEN;
+        const total = body_len + WIRE_CHECKSUM_LEN;
         if (out.len < total) return error.OutputTooSmall;
 
         var pos: usize = 0;
@@ -191,28 +195,42 @@ pub const PopReplayCache = struct {
             std.mem.writeInt(u64, out[pos..][0..8], slot.valid_until_unix, .little);
             pos += 8;
         }
-        return out[0..pos];
+        std.debug.assert(pos == body_len);
+
+        var checksum: [WIRE_CHECKSUM_LEN]u8 = undefined;
+        std.crypto.hash.Blake3.hash(out[0..body_len], &checksum, .{});
+        @memcpy(out[body_len..][0..WIRE_CHECKSUM_LEN], &checksum);
+        return out[0..total];
     }
 
-    /// Decodes a persisted replay cache from `src` in place into `out`.
-    /// Fails closed on truncated, trailing, duplicate, or corrupted entries.
+    /// Decodes a persisted replay cache from `src` into `out` atomically.
+    /// Leaves `out.*` untouched on error and fails closed on truncated,
+    /// trailing, duplicate, or corrupted payloads.
     pub fn decode(src: []const u8, out: *PopReplayCache) Error!void {
-        out.* = .{};
-        errdefer out.* = .{};
+        if (slicesOverlap(src, std.mem.asBytes(out))) return error.OverlappingBuffers;
 
-        if (src.len < WIRE_HEADER_LEN) return error.InvalidReplayStore;
-        if (!std.mem.eql(u8, src[0..4], WIRE_MAGIC)) return error.InvalidReplayStore;
-        if (src[4] != WIRE_VERSION) return error.InvalidReplayStore;
-        if (src[5] > 1) return error.InvalidReplayStore;
+        if (src.len < WIRE_HEADER_LEN + WIRE_CHECKSUM_LEN) return error.InvalidFormat;
+        if (!std.mem.eql(u8, src[0..4], WIRE_MAGIC)) return error.InvalidFormat;
+        if (src[4] != WIRE_VERSION) return error.InvalidFormat;
+        if (src[5] > 1) return error.InvalidFormat;
 
         const has_pruned = src[5] == 1;
         const pruned_up_to_ts = std.mem.readInt(u64, src[6..14], .little);
         const count: usize = std.mem.readInt(u16, src[14..16], .little);
-        if (count > MAX_POP_REPLAY_ENTRIES) return error.InvalidReplayStore;
-        if (src.len != WIRE_HEADER_LEN + count * WIRE_ENTRY_LEN) return error.InvalidReplayStore;
+        if (count > MAX_POP_REPLAY_ENTRIES) return error.InvalidFormat;
+        const body_len = WIRE_HEADER_LEN + count * WIRE_ENTRY_LEN;
+        if (src.len != body_len + WIRE_CHECKSUM_LEN) return error.InvalidFormat;
 
-        out.has_pruned = has_pruned;
-        out.pruned_up_to_ts = pruned_up_to_ts;
+        var expected_checksum: [WIRE_CHECKSUM_LEN]u8 = undefined;
+        std.crypto.hash.Blake3.hash(src[0..body_len], &expected_checksum, .{});
+        if (!std.crypto.timing_safe.eql([WIRE_CHECKSUM_LEN]u8, expected_checksum, src[body_len..][0..WIRE_CHECKSUM_LEN].*)) {
+            return error.InvalidFormat;
+        }
+
+        var decoded: PopReplayCache = .{
+            .has_pruned = has_pruned,
+            .pruned_up_to_ts = pruned_up_to_ts,
+        };
 
         var pos: usize = WIRE_HEADER_LEN;
         for (0..count) |i| {
@@ -225,16 +243,18 @@ pub const PopReplayCache = struct {
             pos += 8;
             entry.valid_until_unix = std.mem.readInt(u64, src[pos..][0..8], .little);
             pos += 8;
-            if (entry.valid_until_unix < entry.proof_timestamp_unix) return error.InvalidReplayStore;
-            for (out.entries[0..i]) |*prev| {
+            if (entry.valid_until_unix < entry.proof_timestamp_unix) return error.InvalidFormat;
+            for (decoded.entries[0..i]) |*prev| {
                 if (std.crypto.timing_safe.eql([32]u8, prev.capsule_digest, entry.capsule_digest) and
                     std.crypto.timing_safe.eql([capsule.POP_NONCE_LEN]u8, prev.nonce, entry.nonce))
                 {
-                    return error.InvalidReplayStore;
+                    return error.InvalidFormat;
                 }
             }
-            out.entries[i] = entry;
+            decoded.entries[i] = entry;
         }
+
+        out.* = decoded;
     }
 };
 
@@ -1433,10 +1453,25 @@ test "PopReplayCache binary encode/decode preserves entries, pruned watermark, a
     try std.testing.expectError(error.PopReplay, restored.check(&cap_a, &n2, 1_700_000_105, 1_700_000_105));
     try std.testing.expectError(error.PopReplay, restored.check(&cap_a, &@as([capsule.POP_NONCE_LEN]u8, @splat(0x33)), 1_700_000_000, 1_700_000_105));
 
-    // Corrupted magic / truncated buffer fails closed.
-    var bad_buf: [PopReplayCache.WIRE_HEADER_LEN + PopReplayCache.WIRE_ENTRY_LEN]u8 = undefined;
+    // Corrupted magic, single-bit payload flip, and truncated buffer all fail closed
+    // while leaving existing live state in `restored` intact.
+    var bad_buf: [PopReplayCache.WIRE_HEADER_LEN + PopReplayCache.WIRE_ENTRY_LEN + PopReplayCache.WIRE_CHECKSUM_LEN]u8 = undefined;
     @memcpy(bad_buf[0..encoded.len], encoded);
     bad_buf[0] ^= 0xff;
-    try std.testing.expectError(error.InvalidReplayStore, PopReplayCache.decode(bad_buf[0..encoded.len], &restored));
-    try std.testing.expectError(error.InvalidReplayStore, PopReplayCache.decode(encoded[0 .. encoded.len - 1], &restored));
+    try std.testing.expectError(error.InvalidFormat, PopReplayCache.decode(bad_buf[0..encoded.len], &restored));
+    try std.testing.expectError(error.PopReplay, restored.check(&cap_a, &n2, 1_700_000_105, 1_700_000_105));
+
+    // Flipping a single nonce byte inside the payload must be caught by the integrity checksum.
+    @memcpy(bad_buf[0..encoded.len], encoded);
+    bad_buf[PopReplayCache.WIRE_HEADER_LEN + 32] ^= 0x01;
+    try std.testing.expectError(error.InvalidFormat, PopReplayCache.decode(bad_buf[0..encoded.len], &restored));
+    try std.testing.expectError(error.PopReplay, restored.check(&cap_a, &n2, 1_700_000_105, 1_700_000_105));
+
+    try std.testing.expectError(error.InvalidFormat, PopReplayCache.decode(encoded[0 .. encoded.len - 1], &restored));
+    try std.testing.expectError(error.PopReplay, restored.check(&cap_a, &n2, 1_700_000_105, 1_700_000_105));
+
+    // Aliased buffers are rejected with OverlappingBuffers without mutating state.
+    try std.testing.expectError(error.OverlappingBuffers, cache.encode(std.mem.asBytes(&cache)));
+    try std.testing.expectError(error.OverlappingBuffers, PopReplayCache.decode(std.mem.asBytes(&restored), &restored));
+    try std.testing.expectError(error.PopReplay, restored.check(&cap_a, &n2, 1_700_000_105, 1_700_000_105));
 }

@@ -121,6 +121,13 @@ pub fn writeAtomicFile(
 
     try Io.Dir.cwd().rename(tmp_path, Io.Dir.cwd(), path, io);
     cleanup_tmp = false;
+
+    if (builtin.os.tag != .windows) {
+        var parent_dir = try Io.Dir.cwd().openDir(io, dir_name orelse ".", .{ .iterate = true });
+        defer parent_dir.close(io);
+        const dir_file: Io.File = .{ .handle = parent_dir.handle, .flags = .{ .nonblocking = false } };
+        try dir_file.sync(io);
+    }
 }
 
 /// Appends a complete NDJSON audit record to `path` under an exclusive file lock
