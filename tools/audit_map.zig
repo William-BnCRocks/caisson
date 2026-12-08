@@ -218,5 +218,6 @@ test "mapSourceTarget maps each subsystem to its per-package test target" {
     try std.testing.expectEqualStrings("zig build test-capsule", mapSourceTarget("src/capsule.zig", "zig build test-core"));
     try std.testing.expectEqualStrings("zig build test-oauth", mapSourceTarget("src/oauth.zig", "zig build test-core"));
     try std.testing.expectEqualStrings("zig build test-broker", mapSourceTarget("src/broker.zig", "zig build test-core"));
+    try std.testing.expectEqualStrings("zig build test-core", mapSourceTarget("src/session.zig", "zig build test-core"));
     try std.testing.expectEqualStrings("zig build test-core", mapSourceTarget("src/root.zig", "zig build test-core"));
 }
