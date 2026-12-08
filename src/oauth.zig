@@ -86,8 +86,9 @@ pub const AccessTokenCache = struct {
         }
     }
 
-    pub fn stateHash64(self: *const AccessTokenCache) u64 {
+    fn stateHash64(self: *const AccessTokenCache) u64 {
         var h = std.hash.Wyhash.init(0xca15_5004_0001_0001);
+        defer wipe.slice(std.mem.asBytes(&h));
         var buf8: [8]u8 = undefined;
         std.mem.writeInt(u64, &buf8, self.activeCount(), .little);
         h.update(&buf8);
@@ -313,8 +314,9 @@ pub const RefreshLeaseStore = struct {
         }
     }
 
-    pub fn stateHash64(self: *const RefreshLeaseStore) u64 {
+    fn stateHash64(self: *const RefreshLeaseStore) u64 {
         var h = std.hash.Wyhash.init(0xca15_5004_0002_0002);
+        defer wipe.slice(std.mem.asBytes(&h));
         var buf8: [8]u8 = undefined;
         std.mem.writeInt(u64, &buf8, self.activeCount(), .little);
         h.update(&buf8);

@@ -183,7 +183,7 @@ pub const CapsuleHeader = struct {
             std.debug.assert(revocation.isValidIdentifier(self.runnerIdSlice(), revocation.MAX_RUNNER_ID_LEN));
         }
         std.debug.assert(self.tag_count <= revocation.MAX_CLASS_TAGS);
-        const cur: usize = self.tag_count;
+        const cur = @min(@as(usize, self.tag_count), revocation.MAX_CLASS_TAGS);
         for (self.tags[0..cur], 0..) |*t, i| {
             std.debug.assert(revocation.isValidIdentifier(t.slice(), revocation.MAX_TAG_LEN));
             for (self.tags[i + 1 .. cur]) |*other| {
@@ -291,17 +291,20 @@ pub const ActionPayload = struct {
         std.debug.assert(self.path_count <= MAX_ALLOWED_PATHS);
         std.debug.assert(self.secret.len <= vault.MAX_SECRET_LEN);
         std.debug.assert(self.extra_secret.len <= MAX_EXTRA_SECRET_LEN);
-        for (self.allowed_hosts[0..self.host_count]) |*slot| {
+        const h_n = @min(@as(usize, self.host_count), MAX_ALLOWED_HOSTS);
+        for (self.allowed_hosts[0..h_n]) |*slot| {
             std.debug.assert(slot.len > 0 and slot.len <= MAX_HOST_LEN);
         }
-        for (self.allowed_paths[0..self.path_count]) |*slot| {
+        const p_n = @min(@as(usize, self.path_count), MAX_ALLOWED_PATHS);
+        for (self.allowed_paths[0..p_n]) |*slot| {
             std.debug.assert(slot.len > 0 and slot.len <= MAX_PATH_LEN);
             std.debug.assert(slot.buf[0] == '/');
         }
     }
 
-    pub fn stateHash64(self: *const ActionPayload) u64 {
+    fn stateHash64(self: *const ActionPayload) u64 {
         var h = std.hash.Wyhash.init(0xca15_5003_0002_0002);
+        defer wipe.slice(std.mem.asBytes(&h));
         var buf8: [8]u8 = undefined;
         h.update(&self.header_hash);
         std.mem.writeInt(u64, &buf8, self.issued_at, .little);
@@ -327,7 +330,11 @@ pub const ActionPayload = struct {
             h.update(&.{slot.len});
             h.update(slot.slice());
         }
+        std.mem.writeInt(u64, &buf8, self.secret.len, .little);
+        h.update(&buf8);
         h.update(self.secret.slice());
+        std.mem.writeInt(u64, &buf8, self.extra_secret.len, .little);
+        h.update(&buf8);
         h.update(self.extra_secret.slice());
         return h.final();
     }

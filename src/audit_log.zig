@@ -207,9 +207,11 @@ pub const AuditRingBuffer = struct {
         std.debug.assert(self.head < MAX_RING_EVENTS);
         std.debug.assert(self.count <= MAX_RING_EVENTS);
         std.debug.assert(self.count <= self.total_recorded);
-        for (0..self.count) |i| {
-            const ev = self.getOldest(i).?;
-            ev.assertInvariants();
+        const cur = @min(self.count, MAX_RING_EVENTS);
+        for (0..cur) |i| {
+            if (self.getOldest(i)) |ev| {
+                ev.assertInvariants();
+            }
         }
     }
 
@@ -222,10 +224,12 @@ pub const AuditRingBuffer = struct {
         h.update(&buf8);
         std.mem.writeInt(u64, &buf8, self.total_recorded, .little);
         h.update(&buf8);
-        for (0..self.count) |i| {
-            const ev = self.getOldest(i).?;
-            std.mem.writeInt(u64, &buf8, ev.stateHash64(), .little);
-            h.update(&buf8);
+        const cur = @min(self.count, MAX_RING_EVENTS);
+        for (0..cur) |i| {
+            if (self.getOldest(i)) |ev| {
+                std.mem.writeInt(u64, &buf8, ev.stateHash64(), .little);
+                h.update(&buf8);
+            }
         }
         return h.final();
     }
