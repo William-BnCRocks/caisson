@@ -474,6 +474,7 @@ const WinWatchdogApi = if (builtin.os.tag == .windows) struct {
     const BOOL = win.BOOL;
     const DWORD = win.DWORD;
     const LPCWSTR = ?[*:0]const u16;
+    const INFINITE: DWORD = 0xFFFFFFFF;
 
     extern "kernel32" fn CreateEventW(
         lpEventAttributes: ?*anyopaque,
@@ -484,7 +485,34 @@ const WinWatchdogApi = if (builtin.os.tag == .windows) struct {
     extern "kernel32" fn SetEvent(hEvent: HANDLE) callconv(.winapi) BOOL;
     extern "kernel32" fn WaitForSingleObject(hHandle: HANDLE, dwMilliseconds: DWORD) callconv(.winapi) DWORD;
     extern "kernel32" fn GetTickCount64() callconv(.winapi) u64;
-    extern "kernel32" fn CancelIoEx(hFile: HANDLE, lpOverlapped: ?*anyopaque) callconv(.winapi) BOOL;
+
+    /// Performs an abortive AFD disconnect (`IOCTL.AFD.PARTIAL_DISCONNECT` with `.ABORTIVE = true`)
+    /// so stalled Windows reads and writes unblock with a normal disconnect status instead of
+    /// `STATUS_CANCELLED` (which Zig's `std.Io.Threaded` treats as `unreachable`).
+    fn abortAfdSocket(handle: HANDLE) void {
+        const ev = CreateEventW(null, .TRUE, .FALSE, null) orelse return;
+        defer win.CloseHandle(ev);
+        var info: win.AFD.PARTIAL_DISCONNECT_INFO = .{
+            .DisconnectMode = .{ .SEND = true, .RECEIVE = true, .ABORTIVE = true },
+            .Timeout = -1,
+        };
+        var iosb: win.IO_STATUS_BLOCK = undefined;
+        const status = win.ntdll.NtDeviceIoControlFile(
+            handle,
+            ev,
+            null,
+            null,
+            &iosb,
+            win.IOCTL.AFD.PARTIAL_DISCONNECT,
+            @ptrCast(&info),
+            @sizeOf(win.AFD.PARTIAL_DISCONNECT_INFO),
+            null,
+            0,
+        );
+        if (status == .PENDING) {
+            _ = WaitForSingleObject(ev, INFINITE);
+        }
+    }
 } else struct {};
 
 const ActiveSocketSlot = struct {
@@ -517,6 +545,10 @@ const ActiveSocketSlot = struct {
             @ptrFromInt(self.raw)
         else
             @intCast(self.raw);
+        if (builtin.os.tag == .windows) {
+            WinWatchdogApi.abortAfdSocket(handle);
+            return;
+        }
         const s: Io.net.Stream = .{
             .socket = .{
                 .handle = handle,
@@ -524,9 +556,6 @@ const ActiveSocketSlot = struct {
             },
         };
         s.shutdown(io, .both) catch {};
-        if (builtin.os.tag == .windows) {
-            _ = WinWatchdogApi.CancelIoEx(handle, null);
-        }
     }
 };
 
