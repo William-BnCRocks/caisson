@@ -4,8 +4,10 @@ const Io = std.Io;
 const caisson = @import("caisson");
 
 pub const PIPE_PREFIX = "\\\\.\\pipe\\caisson-ssh-";
+pub const SERVE_PIPE_PREFIX = "\\\\.\\pipe\\caisson-serve-";
 pub const PIPE_RAND_LEN: usize = 16;
 pub const PIPE_NAME_LEN: usize = PIPE_PREFIX.len + PIPE_RAND_LEN * 2;
+pub const SERVE_PIPE_NAME_LEN: usize = SERVE_PIPE_PREFIX.len + PIPE_RAND_LEN * 2;
 pub const MAX_GIT_SSH_CMD_LEN: usize = 256;
 
 pub const Error = error{
@@ -38,6 +40,34 @@ pub fn isValidWindowsSshPipeName(pipe_name: []const u8) bool {
     for (pipe_name[PIPE_PREFIX.len..]) |c| {
         const is_hex = (c >= '0' and c <= '9') or (c >= 'a' and c <= 'f');
         if (!is_hex) return false;
+    }
+    return true;
+}
+
+/// Formats a per-daemon Windows Named Pipe path:
+/// `\\.\pipe\caisson-serve-<32 lowercase hex>`.
+pub fn formatWindowsServePipeName(rand_bytes: *const [PIPE_RAND_LEN]u8, out: []u8) Error![]const u8 {
+    if (out.len < SERVE_PIPE_NAME_LEN) return error.OutputTooSmall;
+    const hex_chars = "0123456789abcdef";
+    @memcpy(out[0..SERVE_PIPE_PREFIX.len], SERVE_PIPE_PREFIX);
+    for (rand_bytes.*, 0..) |b, i| {
+        out[SERVE_PIPE_PREFIX.len + i * 2] = hex_chars[b >> 4];
+        out[SERVE_PIPE_PREFIX.len + i * 2 + 1] = hex_chars[b & 0x0f];
+    }
+    return out[0..SERVE_PIPE_NAME_LEN];
+}
+
+/// Validates that `pipe_name` strictly matches `\\.\pipe\caisson-serve-<1..64 safe ident chars>`.
+pub fn isValidWindowsServePipeName(pipe_name: []const u8) bool {
+    if (!std.mem.startsWith(u8, pipe_name, SERVE_PIPE_PREFIX)) return false;
+    const suffix = pipe_name[SERVE_PIPE_PREFIX.len..];
+    if (suffix.len == 0 or suffix.len > 64) return false;
+    for (suffix) |c| {
+        const ok = (c >= 'a' and c <= 'z') or
+            (c >= 'A' and c <= 'Z') or
+            (c >= '0' and c <= '9') or
+            c == '-' or c == '_';
+        if (!ok) return false;
     }
     return true;
 }
@@ -536,6 +566,271 @@ pub const WindowsSshPipeServer = if (builtin.os.tag == .windows) struct {
     }
 };
 
+/// Windows Named Pipe server for the custody-only `caisson serve` control plane.
+/// Enforces `PIPE_REJECT_REMOTE_CLIENTS`, `FILE_FLAG_FIRST_PIPE_INSTANCE`, and an
+/// explicit owner-only protected DACL (`D:P(A;;GA;;;OW)`) so only the owning user
+/// can connect locally.
+pub const WindowsControlPipeServer = if (builtin.os.tag == .windows) struct {
+    const win = std.os.windows;
+    const HANDLE = win.HANDLE;
+    const BOOL = win.BOOL;
+    const DWORD = win.DWORD;
+    const LPCWSTR = [*:0]const u16;
+
+    const PIPE_ACCESS_DUPLEX: DWORD = 0x00000003;
+    const FILE_FLAG_FIRST_PIPE_INSTANCE: DWORD = 0x00080000;
+    const FILE_FLAG_OVERLAPPED: DWORD = 0x40000000;
+    const PIPE_TYPE_BYTE: DWORD = 0x00000000;
+    const PIPE_READMODE_BYTE: DWORD = 0x00000000;
+    const PIPE_WAIT: DWORD = 0x00000000;
+    const PIPE_REJECT_REMOTE_CLIENTS: DWORD = 0x00000008;
+    const PIPE_BUF_SIZE: DWORD = 65536;
+    const SDDL_REVISION_1: DWORD = 1;
+    const WAIT_OBJECT_0: DWORD = 0x00000000;
+    const INFINITE: DWORD = 0xFFFFFFFF;
+
+    const SECURITY_ATTRIBUTES = extern struct {
+        nLength: DWORD = @sizeOf(SECURITY_ATTRIBUTES),
+        lpSecurityDescriptor: ?*anyopaque = null,
+        bInheritHandle: BOOL = .FALSE,
+    };
+
+    const OVERLAPPED = extern struct {
+        Internal: usize = 0,
+        InternalHigh: usize = 0,
+        Offset: DWORD = 0,
+        OffsetHigh: DWORD = 0,
+        hEvent: ?HANDLE = null,
+    };
+
+    extern "advapi32" fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
+        StringSecurityDescriptor: LPCWSTR,
+        StringSDRevision: DWORD,
+        SecurityDescriptor: *?*anyopaque,
+        SecurityDescriptorSize: ?*DWORD,
+    ) callconv(.winapi) BOOL;
+    extern "kernel32" fn LocalFree(hMem: ?*anyopaque) callconv(.winapi) ?*anyopaque;
+    extern "kernel32" fn CreateNamedPipeW(
+        lpName: LPCWSTR,
+        dwOpenMode: DWORD,
+        dwPipeMode: DWORD,
+        nMaxInstances: DWORD,
+        nOutBufferSize: DWORD,
+        nInBufferSize: DWORD,
+        nDefaultTimeOut: DWORD,
+        lpSecurityAttributes: ?*anyopaque,
+    ) callconv(.winapi) HANDLE;
+    extern "kernel32" fn CreateEventW(
+        lpEventAttributes: ?*anyopaque,
+        bManualReset: BOOL,
+        bInitialState: BOOL,
+        lpName: ?LPCWSTR,
+    ) callconv(.winapi) ?HANDLE;
+    extern "kernel32" fn SetEvent(hEvent: HANDLE) callconv(.winapi) BOOL;
+    extern "kernel32" fn ResetEvent(hEvent: HANDLE) callconv(.winapi) BOOL;
+    extern "kernel32" fn WaitForMultipleObjects(
+        nCount: DWORD,
+        lpHandles: [*]const HANDLE,
+        bWaitAll: BOOL,
+        dwMilliseconds: DWORD,
+    ) callconv(.winapi) DWORD;
+    extern "kernel32" fn GetOverlappedResult(
+        hFile: HANDLE,
+        lpOverlapped: *OVERLAPPED,
+        lpNumberOfBytesTransferred: *DWORD,
+        bWait: BOOL,
+    ) callconv(.winapi) BOOL;
+    extern "kernel32" fn ConnectNamedPipe(hNamedPipe: HANDLE, lpOverlapped: ?*OVERLAPPED) callconv(.winapi) BOOL;
+    extern "kernel32" fn DisconnectNamedPipe(hNamedPipe: HANDLE) callconv(.winapi) BOOL;
+    extern "kernel32" fn CancelIoEx(hFile: HANDLE, lpOverlapped: ?*OVERLAPPED) callconv(.winapi) BOOL;
+    extern "kernel32" fn ReadFile(
+        hFile: HANDLE,
+        lpBuffer: [*]u8,
+        nNumberOfBytesToRead: DWORD,
+        lpNumberOfBytesRead: ?*DWORD,
+        lpOverlapped: ?*OVERLAPPED,
+    ) callconv(.winapi) BOOL;
+    extern "kernel32" fn WriteFile(
+        hFile: HANDLE,
+        lpBuffer: [*]const u8,
+        nNumberOfBytesToWrite: DWORD,
+        lpNumberOfBytesWritten: ?*DWORD,
+        lpOverlapped: ?*OVERLAPPED,
+    ) callconv(.winapi) BOOL;
+
+    handle: HANDLE,
+    stop_event: ?HANDLE,
+    io_event: ?HANDLE,
+
+    pub fn create(pipe_name: []const u8) Error!WindowsControlPipeServer {
+        if (!isValidWindowsServePipeName(pipe_name)) return error.InvalidPipeName;
+        var wide_buf: [SERVE_PIPE_PREFIX.len + 65]u16 = undefined;
+        for (pipe_name, 0..) |c, i| {
+            wide_buf[i] = c;
+        }
+        wide_buf[pipe_name.len] = 0;
+
+        // Owner-only protected DACL: D:P(A;;GA;;;OW)
+        const sddl = [_:0]u16{ 'D', ':', 'P', '(', 'A', ';', ';', 'G', 'A', ';', ';', ';', 'O', 'W', ')' };
+        var sd: ?*anyopaque = null;
+        if (ConvertStringSecurityDescriptorToSecurityDescriptorW(&sddl, SDDL_REVISION_1, &sd, null) == .FALSE) {
+            return error.NamedPipeFailed;
+        }
+        defer _ = LocalFree(sd);
+
+        var sa: SECURITY_ATTRIBUTES = .{
+            .lpSecurityDescriptor = sd,
+            .bInheritHandle = .FALSE,
+        };
+
+        const stop_event = CreateEventW(null, .TRUE, .FALSE, null) orelse return error.NamedPipeFailed;
+        errdefer win.CloseHandle(stop_event);
+
+        const io_event = CreateEventW(null, .TRUE, .FALSE, null) orelse return error.NamedPipeFailed;
+        errdefer win.CloseHandle(io_event);
+
+        const h = CreateNamedPipeW(
+            @ptrCast(&wide_buf),
+            PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE | FILE_FLAG_OVERLAPPED,
+            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+            1,
+            PIPE_BUF_SIZE,
+            PIPE_BUF_SIZE,
+            0,
+            @ptrCast(&sa),
+        );
+        if (h == win.INVALID_HANDLE_VALUE) return error.NamedPipeFailed;
+        return .{
+            .handle = h,
+            .stop_event = stop_event,
+            .io_event = io_event,
+        };
+    }
+
+    fn waitOverlapped(self: *const WindowsControlPipeServer, ov: *OVERLAPPED, bytes_out: ?*DWORD, timeout_ms: DWORD) bool {
+        const io_ev = self.io_event orelse return false;
+        const stop_ev = self.stop_event orelse return false;
+        const handles = [2]HANDLE{ io_ev, stop_ev };
+        const wait_rc = WaitForMultipleObjects(2, &handles, .FALSE, timeout_ms);
+        if (wait_rc != WAIT_OBJECT_0) {
+            _ = CancelIoEx(self.handle, ov);
+            var drained: DWORD = 0;
+            _ = GetOverlappedResult(self.handle, ov, &drained, .TRUE);
+            return false;
+        }
+        var transferred: DWORD = 0;
+        if (GetOverlappedResult(self.handle, ov, &transferred, .TRUE) == .FALSE) {
+            return false;
+        }
+        if (bytes_out) |out| out.* = transferred;
+        return true;
+    }
+
+    pub fn acceptOne(self: *const WindowsControlPipeServer, stop: *const std.atomic.Value(bool)) bool {
+        if (stop.load(.acquire)) return false;
+        const io_ev = self.io_event orelse return false;
+        _ = ResetEvent(io_ev);
+        var ov: OVERLAPPED = .{ .hEvent = io_ev };
+        if (ConnectNamedPipe(self.handle, &ov) == .FALSE) {
+            const err = win.GetLastError();
+            if (err == .IO_PENDING) {
+                if (!self.waitOverlapped(&ov, null, INFINITE)) return false;
+            } else if (err != .PIPE_CONNECTED) {
+                return false;
+            }
+        }
+        return !stop.load(.acquire);
+    }
+
+    pub fn disconnect(self: *const WindowsControlPipeServer) void {
+        _ = DisconnectNamedPipe(self.handle);
+    }
+
+    pub fn readSome(self: *const WindowsControlPipeServer, buf: []u8, timeout_ms: u64) usize {
+        const io_ev = self.io_event orelse return 0;
+        _ = ResetEvent(io_ev);
+        var ov: OVERLAPPED = .{ .hEvent = io_ev };
+        var got: DWORD = 0;
+        const want: DWORD = @intCast(@min(buf.len, 65536));
+        const wait_ms: DWORD = @intCast(@min(timeout_ms, INFINITE - 1));
+        if (ReadFile(self.handle, buf.ptr, want, &got, &ov) == .FALSE) {
+            if (win.GetLastError() != .IO_PENDING) return 0;
+            if (!self.waitOverlapped(&ov, &got, wait_ms)) return 0;
+        }
+        return got;
+    }
+
+    pub fn writeAll(self: *const WindowsControlPipeServer, buf: []const u8) bool {
+        const io_ev = self.io_event orelse return false;
+        var offset: usize = 0;
+        while (offset < buf.len) {
+            _ = ResetEvent(io_ev);
+            var ov: OVERLAPPED = .{ .hEvent = io_ev };
+            var put: DWORD = 0;
+            const want: DWORD = @intCast(@min(buf.len - offset, 65536));
+            if (WriteFile(self.handle, buf[offset..].ptr, want, &put, &ov) == .FALSE) {
+                if (win.GetLastError() != .IO_PENDING) return false;
+                if (!self.waitOverlapped(&ov, &put, 5000)) return false;
+            }
+            if (put == 0) return false;
+            offset += put;
+        }
+        return true;
+    }
+
+    pub fn cancelIo(self: *const WindowsControlPipeServer) void {
+        if (self.stop_event) |ev| _ = SetEvent(ev);
+        if (self.handle != win.INVALID_HANDLE_VALUE) {
+            _ = CancelIoEx(self.handle, null);
+        }
+    }
+
+    pub fn close(self: *WindowsControlPipeServer) void {
+        if (self.handle != win.INVALID_HANDLE_VALUE) {
+            win.CloseHandle(self.handle);
+            self.handle = win.INVALID_HANDLE_VALUE;
+        }
+        if (self.io_event) |ev| {
+            win.CloseHandle(ev);
+            self.io_event = null;
+        }
+        if (self.stop_event) |ev| {
+            win.CloseHandle(ev);
+            self.stop_event = null;
+        }
+    }
+} else struct {
+    pub fn create(pipe_name: []const u8) Error!WindowsControlPipeServer {
+        _ = pipe_name;
+        return error.UnsupportedPlatform;
+    }
+    pub fn acceptOne(self: *const WindowsControlPipeServer, stop: *const std.atomic.Value(bool)) bool {
+        _ = self;
+        _ = stop;
+        return false;
+    }
+    pub fn disconnect(self: *const WindowsControlPipeServer) void {
+        _ = self;
+    }
+    pub fn readSome(self: *const WindowsControlPipeServer, buf: []u8, timeout_ms: u64) usize {
+        _ = self;
+        _ = buf;
+        _ = timeout_ms;
+        return 0;
+    }
+    pub fn writeAll(self: *const WindowsControlPipeServer, buf: []const u8) bool {
+        _ = self;
+        _ = buf;
+        return false;
+    }
+    pub fn cancelIo(self: *const WindowsControlPipeServer) void {
+        _ = self;
+    }
+    pub fn close(self: *WindowsControlPipeServer) void {
+        _ = self;
+    }
+};
+
 test "formatWindowsSshPipeName and formatWindowsGitSshCommand enforce strict pipe format" {
     const rand: [PIPE_RAND_LEN]u8 = .{
         0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef,
@@ -554,6 +849,14 @@ test "formatWindowsSshPipeName and formatWindowsGitSshCommand enforce strict pip
     try std.testing.expectError(error.InvalidPipeName, formatWindowsGitSshCommand("\\\\.\\pipe\\caisson-ssh-0123;calc", &cmd_buf));
     try std.testing.expectError(error.InvalidPipeName, formatWindowsGitSshCommand("/tmp/agent.sock", &cmd_buf));
     try std.testing.expectError(error.OutputTooSmall, formatWindowsSshPipeName(&rand, pipe_buf[0 .. PIPE_NAME_LEN - 1]));
+
+    var serve_pipe_buf: [SERVE_PIPE_NAME_LEN]u8 = undefined;
+    const serve_pipe = try formatWindowsServePipeName(&rand, &serve_pipe_buf);
+    try std.testing.expectEqualStrings("\\\\.\\pipe\\caisson-serve-0123456789abcdeffedcba9876543210", serve_pipe);
+    try std.testing.expect(isValidWindowsServePipeName(serve_pipe));
+    try std.testing.expect(isValidWindowsServePipeName("\\\\.\\pipe\\caisson-serve-default"));
+    try std.testing.expect(!isValidWindowsServePipeName("\\\\.\\pipe\\caisson-serve-../evil"));
+    try std.testing.expect(!isValidWindowsServePipeName("\\\\.\\pipe\\other-pipe"));
 
     var guard = try ChildJobGuard.init();
     defer guard.deinit();
