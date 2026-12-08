@@ -17,6 +17,7 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
             .imports = &.{
                 .{ .name = "caisson", .module = caisson_dep.module("caisson") },
+                .{ .name = "caisson_client", .module = caisson_dep.module("caisson_client") },
             },
         }),
     });
