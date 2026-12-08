@@ -16,7 +16,7 @@ pub const session = @import("session.zig");
 pub const lease = @import("lease.zig");
 pub const ssh_agent = @import("ssh_agent.zig");
 
-pub const version = "0.2.1";
+pub const version = "0.3.0";
 
 /// Returns the semantic version string of the Caisson kernel.
 pub fn versionSlice() []const u8 {
@@ -25,7 +25,7 @@ pub fn versionSlice() []const u8 {
 
 test "caisson root compiles and exposes version" {
     const std = @import("std");
-    try std.testing.expectEqualStrings("0.2.1", versionSlice());
+    try std.testing.expectEqualStrings("0.3.0", versionSlice());
     _ = wipe;
     _ = bech32;
     _ = hpke;
