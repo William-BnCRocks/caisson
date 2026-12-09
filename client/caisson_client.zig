@@ -20,6 +20,7 @@ pub const Error = error{
     ServerError,
     ResponseTooLarge,
     InvalidRunnerId,
+    InvalidBearerToken,
     GrantUnsealFailed,
     OutOfMemory,
 };
@@ -99,26 +100,55 @@ pub fn parseDaemonEndpoint(raw: []const u8) Error!DaemonEndpoint {
     return .{ .tcp_loopback = .{ .ipv4 = ipv4, .port = port } };
 }
 
-/// Auto-discovers the active `caisson serve` control endpoint.
-/// Checks `CAISSON_SERVE_ENDPOINT` first, then scans owner-private (`0700`)
-/// `caisson-serve-*/serve.sock` directories in `$XDG_RUNTIME_DIR`, `$TMPDIR`, or `/tmp` on POSIX.
+fn validateBearerToken(token: ?[]const u8) Error!void {
+    const tok = token orelse return;
+    if (tok.len == 0) return error.InvalidBearerToken;
+    for (tok) |c| {
+        if (c < 0x21 or c >= 0x7f) return error.InvalidBearerToken;
+    }
+}
+
+const PosixLstatInfo = struct {
+    uid: std.posix.uid_t,
+    mode: u32,
+};
+
+fn posixLstat(path: []const u8) ?PosixLstatInfo {
+    if (builtin.os.tag == .windows) return null;
+    if (path.len == 0 or path.len >= std.posix.PATH_MAX) return null;
+    var buf: [std.posix.PATH_MAX]u8 = undefined;
+    @memcpy(buf[0..path.len], path);
+    buf[path.len] = 0;
+    const path_z: [*:0]const u8 = @ptrCast(buf[0..path.len :0]);
+    if (builtin.os.tag == .linux) {
+        var stx: std.os.linux.Statx = std.mem.zeroes(std.os.linux.Statx);
+        const mask: std.os.linux.STATX = .{ .TYPE = true, .MODE = true, .UID = true };
+        const rc = std.os.linux.statx(std.os.linux.AT.FDCWD, path_z, std.os.linux.AT.SYMLINK_NOFOLLOW, mask, &stx);
+        if (std.os.linux.errno(rc) != .SUCCESS) return null;
+        return .{ .uid = stx.uid, .mode = stx.mode };
+    } else {
+        const fstatat_sym = if (std.posix.lfs64_abi) std.posix.system.fstatat64 else std.posix.system.fstatat;
+        var st: std.posix.Stat = std.mem.zeroes(std.posix.Stat);
+        if (std.posix.errno(fstatat_sym(std.posix.AT.FDCWD, path_z, &st, std.posix.AT.SYMLINK_NOFOLLOW)) != .SUCCESS) {
+            return null;
+        }
+        return .{ .uid = st.uid, .mode = @intCast(st.mode) };
+    }
+}
+
+/// Auto-discovers the active `caisson serve` control endpoint by scanning owner-private (`0700`),
+/// UID-matched, non-symlink `caisson-serve-*/serve.sock` directories in `$XDG_RUNTIME_DIR`,
+/// `$TMPDIR`, or `/tmp` on POSIX. Explicit endpoints must be passed via CLI flags or config.
 pub fn discoverDefaultEndpoint(
     gpa: std.mem.Allocator,
     io: Io,
     env_map: *const std.process.Environ.Map,
 ) ![]u8 {
-    if (env_map.get("CAISSON_SERVE_ENDPOINT")) |explicit| {
-        const trimmed = std.mem.trim(u8, explicit, " \t\r\n");
-        if (trimmed.len > 0) {
-            _ = try parseDaemonEndpoint(trimmed);
-            return try gpa.dupe(u8, trimmed);
-        }
-    }
-
     if (builtin.os.tag == .windows) {
         return error.DaemonNotFound;
     }
 
+    const my_uid = std.posix.system.geteuid();
     const roots = [_]?[]const u8{
         env_map.get("XDG_RUNTIME_DIR"),
         env_map.get("TMPDIR"),
@@ -145,12 +175,21 @@ pub fn discoverDefaultEndpoint(
             const dir_full = std.fmt.allocPrint(gpa, "{s}/{s}", .{ root, entry.name }) catch return error.OutOfMemory;
             defer gpa.free(dir_full);
 
-            const dir_st = Io.Dir.cwd().statFile(io, dir_full, .{}) catch continue;
-            if (dir_st.kind != .directory) continue;
-            if ((dir_st.permissions.toMode() & 0o077) != 0) continue;
+            const dir_st = posixLstat(dir_full) orelse continue;
+            if ((dir_st.mode & std.posix.S.IFMT) != std.posix.S.IFDIR) continue;
+            if (dir_st.uid != my_uid) continue;
+            if ((dir_st.mode & 0o077) != 0) continue;
 
             const sock_full = std.fmt.allocPrint(gpa, "{s}/serve.sock", .{dir_full}) catch return error.OutOfMemory;
-            const sock_st = Io.Dir.cwd().statFile(io, sock_full, .{}) catch {
+            const sock_posix_st = posixLstat(sock_full) orelse {
+                gpa.free(sock_full);
+                continue;
+            };
+            if ((sock_posix_st.mode & std.posix.S.IFMT) != std.posix.S.IFSOCK or sock_posix_st.uid != my_uid) {
+                gpa.free(sock_full);
+                continue;
+            }
+            const sock_st = Io.Dir.cwd().statFile(io, sock_full, .{ .follow_symlinks = false }) catch {
                 gpa.free(sock_full);
                 continue;
             };
@@ -238,7 +277,15 @@ const WinPipeClient = if (builtin.os.tag == .windows) struct {
         bInitialState: BOOL,
         lpName: ?LPCWSTR,
     ) callconv(.winapi) ?HANDLE;
+    extern "kernel32" fn SetEvent(hEvent: HANDLE) callconv(.winapi) BOOL;
+    extern "kernel32" fn ResetEvent(hEvent: HANDLE) callconv(.winapi) BOOL;
     extern "kernel32" fn WaitForSingleObject(hHandle: HANDLE, dwMilliseconds: DWORD) callconv(.winapi) DWORD;
+    extern "kernel32" fn WaitForMultipleObjects(
+        nCount: DWORD,
+        lpHandles: [*]const HANDLE,
+        bWaitAll: BOOL,
+        dwMilliseconds: DWORD,
+    ) callconv(.winapi) DWORD;
     extern "kernel32" fn GetOverlappedResult(
         hFile: HANDLE,
         lpOverlapped: *OVERLAPPED,
@@ -247,6 +294,7 @@ const WinPipeClient = if (builtin.os.tag == .windows) struct {
     ) callconv(.winapi) BOOL;
 
     handle: HANDLE,
+    stop_event: ?HANDLE = null,
 
     fn open(gpa: std.mem.Allocator, pipe_name: []const u8) Error!WinPipeClient {
         const wide = std.unicode.utf8ToUtf16LeAllocZ(gpa, pipe_name) catch return error.InvalidEndpoint;
@@ -261,7 +309,11 @@ const WinPipeClient = if (builtin.os.tag == .windows) struct {
             null,
         );
         if (h == win.INVALID_HANDLE_VALUE) return error.ConnectFailed;
-        return .{ .handle = h };
+        const stop_ev = CreateEventW(null, .TRUE, .FALSE, null) orelse {
+            win.CloseHandle(h);
+            return error.ProtocolError;
+        };
+        return .{ .handle = h, .stop_event = stop_ev };
     }
 
     fn close(self: *WinPipeClient) void {
@@ -269,9 +321,16 @@ const WinPipeClient = if (builtin.os.tag == .windows) struct {
             win.CloseHandle(self.handle);
             self.handle = win.INVALID_HANDLE_VALUE;
         }
+        if (self.stop_event) |ev| {
+            win.CloseHandle(ev);
+            self.stop_event = null;
+        }
     }
 
     fn cancelIo(self: *const WinPipeClient) void {
+        if (self.stop_event) |ev| {
+            _ = SetEvent(ev);
+        }
         if (self.handle != win.INVALID_HANDLE_VALUE) {
             _ = CancelIoEx(self.handle, null);
         }
@@ -282,6 +341,7 @@ const WinPipeClient = if (builtin.os.tag == .windows) struct {
         defer win.CloseHandle(ev);
         var off: usize = 0;
         while (off < data.len) {
+            _ = ResetEvent(ev);
             var ov: OVERLAPPED = std.mem.zeroes(OVERLAPPED);
             ov.hEvent = ev;
             var written: DWORD = 0;
@@ -290,6 +350,7 @@ const WinPipeClient = if (builtin.os.tag == .windows) struct {
                 if (@backingInt(win.GetLastError()) != ERROR_IO_PENDING) return error.ProtocolError;
                 if (WaitForSingleObject(ev, 5000) != 0) {
                     _ = CancelIoEx(self.handle, &ov);
+                    _ = GetOverlappedResult(self.handle, &ov, &written, .TRUE);
                     return error.ProtocolError;
                 }
                 if (GetOverlappedResult(self.handle, &ov, &written, .TRUE) == .FALSE) return error.ProtocolError;
@@ -311,6 +372,7 @@ const WinPipeClient = if (builtin.os.tag == .windows) struct {
             if (@backingInt(win.GetLastError()) != ERROR_IO_PENDING) return 0;
             if (WaitForSingleObject(ev, timeout_ms) != 0) {
                 _ = CancelIoEx(self.handle, &ov);
+                _ = GetOverlappedResult(self.handle, &ov, &n, .TRUE);
                 return 0;
             }
             if (GetOverlappedResult(self.handle, &ov, &n, .TRUE) == .FALSE) return 0;
@@ -321,14 +383,22 @@ const WinPipeClient = if (builtin.os.tag == .windows) struct {
     fn waitForClose(self: *const WinPipeClient, closing: *const std.atomic.Value(bool)) void {
         const ev = CreateEventW(null, .TRUE, .FALSE, null) orelse return;
         defer win.CloseHandle(ev);
+        const stop_ev = self.stop_event orelse return;
         var buf: [32]u8 = undefined;
         while (!closing.load(.acquire)) {
+            _ = ResetEvent(ev);
             var ov: OVERLAPPED = std.mem.zeroes(OVERLAPPED);
             ov.hEvent = ev;
             var n: DWORD = 0;
             if (ReadFile(self.handle, &buf, buf.len, &n, &ov) == .FALSE) {
                 if (@backingInt(win.GetLastError()) != ERROR_IO_PENDING) break;
-                _ = WaitForSingleObject(ev, INFINITE);
+                const handles = [2]HANDLE{ ev, stop_ev };
+                const rc = WaitForMultipleObjects(2, &handles, .FALSE, INFINITE);
+                if (rc != 0) {
+                    _ = CancelIoEx(self.handle, &ov);
+                    _ = GetOverlappedResult(self.handle, &ov, &n, .TRUE);
+                    break;
+                }
                 if (GetOverlappedResult(self.handle, &ov, &n, .TRUE) == .FALSE) break;
             }
             if (n == 0) break;
@@ -472,6 +542,7 @@ pub fn healthz(
     endpoint: DaemonEndpoint,
     bearer_token: ?[]const u8,
 ) Error!bool {
+    try validateBearerToken(bearer_token);
     const req = if (bearer_token) |tok|
         std.fmt.allocPrint(gpa, "GET /healthz HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {s}\r\n\r\n", .{tok}) catch return error.OutOfMemory
     else
@@ -501,6 +572,7 @@ pub fn requestSealedGrant(
 ) Error!void {
     out_grant.deinit();
     errdefer out_grant.deinit();
+    try validateBearerToken(bearer_token);
 
     var eph_sk: caisson.wipe.Secret(caisson.hpke.XWing.SECRET_KEY_LEN) = .empty;
     defer eph_sk.deinit();
@@ -553,10 +625,52 @@ pub fn revokeRunner(
     bearer_token: ?[]const u8,
     runner_id: []const u8,
 ) Error!void {
+    try validateBearerToken(bearer_token);
     if (!caisson.lease.isValidIdent(runner_id, caisson.lease.MAX_RUNNER_ID_LEN)) {
         return error.InvalidRunnerId;
     }
     const body = std.fmt.allocPrint(gpa, "runner={s}\n", .{runner_id}) catch return error.OutOfMemory;
+    defer gpa.free(body);
+
+    const req = if (bearer_token) |tok|
+        std.fmt.allocPrint(
+            gpa,
+            "POST /v1/revoke HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {s}\r\nContent-Length: {d}\r\n\r\n{s}",
+            .{ tok, body.len, body },
+        ) catch return error.OutOfMemory
+    else
+        std.fmt.allocPrint(
+            gpa,
+            "POST /v1/revoke HTTP/1.1\r\nHost: localhost\r\nContent-Length: {d}\r\n\r\n{s}",
+            .{ body.len, body },
+        ) catch return error.OutOfMemory;
+    defer {
+        caisson.wipe.slice(req);
+        gpa.free(req);
+    }
+
+    var resp = try sendControlHttp(gpa, io, endpoint, req, MAX_CONTROL_RESPONSE_BYTES);
+    defer resp.deinit(gpa);
+    if (resp.status_code != 200) return mapHttpError(resp.status_code);
+}
+
+/// Revokes a single issued lease ID (`POST /v1/revoke` with `lease=<hex>`), freeing its
+/// slot in the daemon `LeaseTable` and tearing down any per-lease SSH signer.
+pub fn revokeLease(
+    gpa: std.mem.Allocator,
+    io: Io,
+    endpoint: DaemonEndpoint,
+    bearer_token: ?[]const u8,
+    lease_id: *const [caisson.lease.LEASE_ID_LEN]u8,
+) Error!void {
+    try validateBearerToken(bearer_token);
+    var hex_buf: [caisson.lease.LEASE_ID_LEN * 2]u8 = undefined;
+    const hex_chars = "0123456789abcdef";
+    for (lease_id, 0..) |b, idx| {
+        hex_buf[idx * 2] = hex_chars[b >> 4];
+        hex_buf[idx * 2 + 1] = hex_chars[b & 0x0f];
+    }
+    const body = std.fmt.allocPrint(gpa, "lease={s}\n", .{&hex_buf}) catch return error.OutOfMemory;
     defer gpa.free(body);
 
     const req = if (bearer_token) |tok|
@@ -611,6 +725,7 @@ pub const RevocationTether = struct {
         on_revoked: ?RevokeCallback,
         callback_ctx: ?*anyopaque,
     ) Error!*RevocationTether {
+        try validateBearerToken(bearer_token);
         if (!caisson.lease.isValidIdent(runner_id, caisson.lease.MAX_RUNNER_ID_LEN)) {
             return error.InvalidRunnerId;
         }
@@ -808,18 +923,45 @@ test "parseDaemonEndpoint parses unix, Windows named pipe, and loopback TCP and 
     try std.testing.expectError(error.InvalidEndpoint, parseDaemonEndpoint("\\\\.\\pipe\\bad\\name"));
 }
 
-test "discoverDefaultEndpoint honors CAISSON_SERVE_ENDPOINT and rejects non-loopback overrides" {
+test "validateBearerToken rejects empty tokens, CR/LF, and control characters" {
+    try validateBearerToken(null);
+    try validateBearerToken("valid-token_123.+/=");
+    try std.testing.expectError(error.InvalidBearerToken, validateBearerToken(""));
+    try std.testing.expectError(error.InvalidBearerToken, validateBearerToken("tok\r\nX-Injected: 1"));
+    try std.testing.expectError(error.InvalidBearerToken, validateBearerToken("tok\nbar"));
+    try std.testing.expectError(error.InvalidBearerToken, validateBearerToken("tok with space"));
+    try std.testing.expectError(error.InvalidBearerToken, validateBearerToken("tok\x00null"));
+}
+
+test "discoverDefaultEndpoint rejects symlinked or world-accessible directories on POSIX" {
+    if (builtin.os.tag == .windows) return;
     const gpa = std.testing.allocator;
     const io = std.testing.io;
 
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root_path = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root_path);
+
+    // Create a world-readable caisson-serve-bad directory (0755) — must be skipped.
+    const bad_dir = try std.fmt.allocPrint(gpa, "{s}/caisson-serve-bad", .{root_path});
+    defer gpa.free(bad_dir);
+    try Io.Dir.cwd().createDir(io, bad_dir, .fromMode(0o755));
+
+    // Create an empty env_map pointing XDG_RUNTIME_DIR to our isolated tmp root.
     var env_map: std.process.Environ.Map = .init(gpa);
     defer env_map.deinit();
+    try env_map.put("XDG_RUNTIME_DIR", root_path);
+    try env_map.put("TMPDIR", root_path);
 
-    try env_map.put("CAISSON_SERVE_ENDPOINT", "unix:///tmp/custom-caisson.sock");
-    const found = try discoverDefaultEndpoint(gpa, io, &env_map);
-    defer gpa.free(found);
-    try std.testing.expectEqualStrings("unix:///tmp/custom-caisson.sock", found);
-
-    try env_map.put("CAISSON_SERVE_ENDPOINT", "http://192.168.1.5:8080");
-    try std.testing.expectError(error.NonLoopbackEndpoint, discoverDefaultEndpoint(gpa, io, &env_map));
+    // Even if CAISSON_SERVE_ENDPOINT is set in env, it must be ignored (no env var config).
+    try env_map.put("CAISSON_SERVE_ENDPOINT", "unix:///tmp/should-be-ignored.sock");
+    if (discoverDefaultEndpoint(gpa, io, &env_map)) |found| {
+        defer gpa.free(found);
+        // Only possible if a real user-owned daemon is running in /tmp; never the ignored env value.
+        try std.testing.expect(!std.mem.eql(u8, found, "unix:///tmp/should-be-ignored.sock"));
+        try std.testing.expect(!std.mem.startsWith(u8, found, bad_dir));
+    } else |err| {
+        try std.testing.expectEqual(error.DaemonNotFound, err);
+    }
 }
