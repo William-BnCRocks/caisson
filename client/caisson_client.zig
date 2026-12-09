@@ -9,7 +9,7 @@ const sluice_core_io = if (build_options.enable_https) @import("sluice_core_io")
 
 pub fn httpsEnabled() bool {
     if (!build_options.enable_https) return false;
-    return @typeInfo(sluice_client.TlsClientConnection).@"struct".fields.len > 0;
+    return @typeInfo(sluice_client.TlsClientConnection).@"struct".field_names.len > 0;
 }
 
 pub const MAX_GRANT_RESPONSE_BYTES: usize = caisson.grant.MAX_SEALED_GRANT_BYTES + 4096;
@@ -1392,4 +1392,8 @@ test "healthz returns ConnectFailed without double-free on unavailable unix sock
         error.ConnectFailed,
         healthz(std.testing.allocator, std.testing.io, ep, "test-token"),
     );
+}
+
+test "httpsEnabled reflects build_options and Sluice TLS capability" {
+    try std.testing.expectEqual(build_options.enable_https, httpsEnabled());
 }
