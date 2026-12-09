@@ -280,6 +280,50 @@ fn runClientChecks() void {
     } else |_| {}
 }
 
+fn runGitHubAppChecks(gpa: std.mem.Allocator) void {
+    const req = gpa.create(caisson.github_app.InstallationTokenRequest) catch @panic("alloc InstallationTokenRequest");
+    defer gpa.destroy(req);
+    req.* = .{ .installation_id = 4242 };
+
+    var json_buf: [256]u8 = undefined;
+    if (caisson.github_app.formatInstallationTokenRequestJson(req, &json_buf)) |_| {
+        @panic("expected EmptyRepositoryScope failure");
+    } else |_| {}
+
+    req.addRepo("caisson") catch @panic("addRepo failed");
+    const body = caisson.github_app.formatInstallationTokenRequestJson(req, &json_buf) catch
+        @panic("formatInstallationTokenRequestJson failed");
+    if (std.mem.indexOf(u8, body, "\"repositories\":[\"caisson\"]") == null) {
+        @panic("unexpected installation token request body");
+    }
+
+    var path_buf: [64]u8 = undefined;
+    const path = caisson.github_app.formatInstallationTokenPath(4242, &path_buf) catch
+        @panic("formatInstallationTokenPath failed");
+    if (!std.mem.eql(u8, path, "/app/installations/4242/access_tokens")) {
+        @panic("unexpected installation token path");
+    }
+
+    var resp: caisson.github_app.InstallationTokenResponse = .{};
+    defer resp.deinit();
+    caisson.github_app.parseInstallationTokenResponseJson(
+        "{\"token\":\"ghs_smoke_token_value\",\"expires_at\":\"2026-12-09T02:00:00Z\"}",
+        &resp,
+    ) catch @panic("parseInstallationTokenResponseJson failed");
+    if (!std.mem.eql(u8, resp.token.slice(), "ghs_smoke_token_value")) {
+        @panic("installation token mismatch");
+    }
+    if (resp.expires_at_unix != 1796781600) {
+        @panic("installation token expiry mismatch");
+    }
+
+    var bad_key: caisson.github_app.RsaPrivateKey = .{};
+    defer bad_key.deinit();
+    if (caisson.github_app.parsePem("-----BEGIN PRIVATE KEY-----\nnot-valid-base64\n-----END PRIVATE KEY-----", &bad_key)) |_| {
+        @panic("expected InvalidPem rejection");
+    } else |_| {}
+}
+
 fn runUnderConsumerStack() void {
     var debug_alloc: std.heap.DebugAllocator(.{}) = .init;
     defer if (debug_alloc.deinit() != .ok) @panic("consumer_smoke leaked memory");
@@ -303,6 +347,7 @@ fn runUnderConsumerStack() void {
     runStage2Checks(gpa, &secret, &pk, &enc_seed);
     runEnvelopeChecks(&secret, &pk, &enc_seed);
     runClientChecks();
+    runGitHubAppChecks(gpa);
 
     secret.deinit();
     if (!caisson.wipe.isAllZero(secret.asSlice())) @panic("secret not wiped");

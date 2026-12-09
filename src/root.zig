@@ -17,6 +17,7 @@ pub const lease = @import("lease.zig");
 pub const ssh_agent = @import("ssh_agent.zig");
 pub const grant = @import("grant.zig");
 pub const envelope = @import("envelope.zig");
+pub const github_app = @import("github_app.zig");
 
 pub const BundleAad = envelope.BundleAad;
 pub const RevocationPolicy = envelope.RevocationPolicy;
@@ -57,4 +58,5 @@ test "caisson root compiles and exposes version" {
     _ = ssh_agent;
     _ = grant;
     _ = envelope;
+    _ = github_app;
 }
