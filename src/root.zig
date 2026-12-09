@@ -29,7 +29,7 @@ pub const rekeyForRecipientsIo = envelope.rekeyForRecipientsIo;
 pub const bundleDigest = envelope.bundleDigest;
 pub const recipientFingerprint = envelope.recipientFingerprint;
 
-pub const version = "0.4.0";
+pub const version = "0.4.1";
 
 /// Returns the semantic version string of the Caisson kernel.
 pub fn versionSlice() []const u8 {
@@ -38,7 +38,7 @@ pub fn versionSlice() []const u8 {
 
 test "caisson root compiles and exposes version" {
     const std = @import("std");
-    try std.testing.expectEqualStrings("0.4.0", versionSlice());
+    try std.testing.expectEqualStrings("0.4.1", versionSlice());
     _ = wipe;
     _ = bech32;
     _ = hpke;
