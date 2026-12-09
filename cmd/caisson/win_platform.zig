@@ -131,6 +131,7 @@ pub const ChildJobGuard = if (builtin.os.tag == .windows) struct {
     };
 
     extern "kernel32" fn CreateJobObjectW(lpJobAttributes: ?*anyopaque, lpName: LPCWSTR) callconv(.winapi) ?HANDLE;
+    extern "kernel32" fn TerminateJobObject(hJob: HANDLE, uExitCode: win.UINT) callconv(.winapi) BOOL;
     extern "kernel32" fn SetInformationJobObject(
         hJob: HANDLE,
         JobObjectInformationClass: c_int,
@@ -284,6 +285,12 @@ pub const ChildJobGuard = if (builtin.os.tag == .windows) struct {
         return @truncate(exit_code);
     }
 
+    pub fn terminate(self: *const ChildJobGuard, exit_code: u32) void {
+        if (self.handle) |h| {
+            _ = TerminateJobObject(h, exit_code);
+        }
+    }
+
     pub fn deinit(self: *ChildJobGuard) void {
         if (self.handle) |h| {
             win.CloseHandle(h);
@@ -311,6 +318,11 @@ pub const ChildJobGuard = if (builtin.os.tag == .windows) struct {
         _ = argv;
         _ = env_map;
         return error.UnsupportedPlatform;
+    }
+
+    pub fn terminate(self: *const ChildJobGuard, exit_code: u32) void {
+        _ = self;
+        _ = exit_code;
     }
 
     pub fn deinit(self: *ChildJobGuard) void {

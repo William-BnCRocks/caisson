@@ -37,6 +37,15 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
 
+    const caisson_client_mod = b.addModule("caisson_client", .{
+        .root_source_file = b.path("client/caisson_client.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "caisson", .module = caisson_mod },
+        },
+    });
+
     const cli_exe = b.addExecutable(.{
         .name = "caisson",
         .root_module = b.createModule(.{
@@ -45,6 +54,7 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
             .imports = &.{
                 .{ .name = "caisson", .module = caisson_mod },
+                .{ .name = "caisson_client", .module = caisson_client_mod },
             },
         }),
     });
@@ -97,6 +107,13 @@ pub fn build(b: *std.Build) void {
     const run_cli_tests = b.addRunArtifact(cli_tests);
     const test_cli_step = b.step("test-cli", "Run CLI unit tests");
     test_cli_step.dependOn(&run_cli_tests.step);
+
+    const client_tests = b.addTest(.{
+        .root_module = caisson_client_mod,
+    });
+    const run_client_tests = b.addRunArtifact(client_tests);
+    const test_client_step = b.step("test-client", "Run caisson_client unit tests");
+    test_client_step.dependOn(&run_client_tests.step);
 
     // Offline C2SP/CCTV official test vectors
     const vector_tests = b.addTest(.{
@@ -184,6 +201,7 @@ pub fn build(b: *std.Build) void {
     const test_step = b.step("test", "Run all unit tests");
     test_step.dependOn(&run_core_tests.step);
     test_step.dependOn(&run_cli_tests.step);
+    test_step.dependOn(&run_client_tests.step);
     test_step.dependOn(&run_vector_tests.step);
     test_step.dependOn(&run_audit_boundaries_tests.step);
     test_step.dependOn(&run_audit_map_tests.step);
@@ -211,6 +229,7 @@ pub fn build(b: *std.Build) void {
             b.path("build.zig.zon"),
             b.path("src"),
             b.path("cmd"),
+            b.path("client"),
             b.path("tests"),
             b.path("tools"),
             b.path("examples"),
@@ -262,6 +281,14 @@ pub fn build(b: *std.Build) void {
         .target = windows_target,
         .optimize = .ReleaseSafe,
     });
+    const windows_caisson_client_mod = b.createModule(.{
+        .root_source_file = b.path("client/caisson_client.zig"),
+        .target = windows_target,
+        .optimize = .ReleaseSafe,
+        .imports = &.{
+            .{ .name = "caisson", .module = windows_caisson_mod },
+        },
+    });
     const windows_cli_exe = b.addExecutable(.{
         .name = "caisson",
         .root_module = b.createModule(.{
@@ -270,6 +297,7 @@ pub fn build(b: *std.Build) void {
             .optimize = .ReleaseSafe,
             .imports = &.{
                 .{ .name = "caisson", .module = windows_caisson_mod },
+                .{ .name = "caisson_client", .module = windows_caisson_client_mod },
             },
         }),
     });
@@ -283,6 +311,7 @@ pub fn build(b: *std.Build) void {
     audit_step.dependOn(&run_audit_map_tests.step);
     audit_step.dependOn(&run_core_tests.step);
     audit_step.dependOn(&run_cli_tests.step);
+    audit_step.dependOn(&run_client_tests.step);
     audit_step.dependOn(&run_vector_tests.step);
     audit_step.dependOn(&run_core_tests_safe.step);
     audit_step.dependOn(&freestanding_obj.step);

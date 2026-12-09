@@ -1,5 +1,6 @@
 const std = @import("std");
 const caisson = @import("caisson");
+const caisson_client = @import("caisson_client");
 
 const CONSUMER_STACK_BYTES = 1024 * 1024;
 
@@ -267,6 +268,18 @@ fn runEnvelopeChecks(
     } else |_| {}
 }
 
+fn runClientChecks() void {
+    const ep = caisson_client.parseDaemonEndpoint("unix:///tmp/caisson-smoke.sock") catch @panic("parseDaemonEndpoint unix failed");
+    if (!std.mem.eql(u8, ep.unix_socket, "/tmp/caisson-smoke.sock")) @panic("unix endpoint mismatch");
+
+    const pipe_ep = caisson_client.parseDaemonEndpoint("\\\\.\\pipe\\caisson-serve-smoke") catch @panic("parseDaemonEndpoint pipe failed");
+    if (!std.mem.eql(u8, pipe_ep.named_pipe, "\\\\.\\pipe\\caisson-serve-smoke")) @panic("pipe endpoint mismatch");
+
+    if (caisson_client.parseDaemonEndpoint("http://10.0.0.1:9443")) |_| {
+        @panic("expected non-loopback endpoint rejection");
+    } else |_| {}
+}
+
 fn runUnderConsumerStack() void {
     var debug_alloc: std.heap.DebugAllocator(.{}) = .init;
     defer if (debug_alloc.deinit() != .ok) @panic("consumer_smoke leaked memory");
@@ -289,6 +302,7 @@ fn runUnderConsumerStack() void {
     runStage1Checks(&secret, &pk, &enc_seed);
     runStage2Checks(gpa, &secret, &pk, &enc_seed);
     runEnvelopeChecks(&secret, &pk, &enc_seed);
+    runClientChecks();
 
     secret.deinit();
     if (!caisson.wipe.isAllZero(secret.asSlice())) @panic("secret not wiped");

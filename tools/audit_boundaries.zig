@@ -42,6 +42,7 @@ pub fn main(init: std.process.Init) !void {
     var violations: usize = 0;
     violations += try scanDir(gpa, io, "src", true, stderr);
     violations += try scanDir(gpa, io, "cmd", false, stderr);
+    violations += try scanDir(gpa, io, "client", false, stderr);
     violations += try scanDir(gpa, io, "tools", false, stderr);
     violations += try scanDir(gpa, io, "examples", false, stderr);
 

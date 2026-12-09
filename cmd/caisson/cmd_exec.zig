@@ -2,6 +2,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const Io = std.Io;
 const caisson = @import("caisson");
+const caisson_client = @import("caisson_client");
 const store = @import("vault_store.zig");
 const win_platform = @import("win_platform.zig");
 
@@ -14,7 +15,10 @@ const SOCKET_IO_TIMEOUT_SECS: i64 = 5;
 
 pub const ExecArgs = struct {
     manifest_path: []const u8,
-    vault_dir: []const u8,
+    vault_dir: ?[]const u8 = null,
+    daemon_mode: bool = false,
+    daemon_endpoint: ?[]const u8 = null,
+    token_file: ?[]const u8 = null,
     identity_path: ?[]const u8 = null,
     passphrase_env: ?[]const u8 = null,
     revocations_path: ?[]const u8 = null,
@@ -62,6 +66,9 @@ pub fn parseLoopbackUpstream(raw: []const u8) !LoopbackTarget {
 pub fn parseExecArgs(args: []const []const u8) !ExecArgs {
     var manifest_path: ?[]const u8 = null;
     var vault_dir: ?[]const u8 = null;
+    var daemon_mode = false;
+    var daemon_endpoint: ?[]const u8 = null;
+    var token_file: ?[]const u8 = null;
     var identity_path: ?[]const u8 = null;
     var passphrase_env: ?[]const u8 = null;
     var revocations_path: ?[]const u8 = null;
@@ -77,6 +84,19 @@ pub fn parseExecArgs(args: []const []const u8) !ExecArgs {
         } else if (std.mem.eql(u8, arg, "--dir")) {
             if (i + 1 >= args.len) return error.MissingFlagValue;
             vault_dir = args[i + 1];
+            i += 2;
+        } else if (std.mem.eql(u8, arg, "--daemon")) {
+            daemon_mode = true;
+            if (i + 1 < args.len and !std.mem.startsWith(u8, args[i + 1], "-")) {
+                _ = try caisson_client.parseDaemonEndpoint(args[i + 1]);
+                daemon_endpoint = args[i + 1];
+                i += 2;
+            } else {
+                i += 1;
+            }
+        } else if (std.mem.eql(u8, arg, "--token-file")) {
+            if (i + 1 >= args.len) return error.MissingFlagValue;
+            token_file = args[i + 1];
             i += 2;
         } else if (std.mem.eql(u8, arg, "-k") or std.mem.eql(u8, arg, "--identity")) {
             if (i + 1 >= args.len) return error.MissingFlagValue;
@@ -109,10 +129,16 @@ pub fn parseExecArgs(args: []const []const u8) !ExecArgs {
 
     if (i >= args.len) return error.MissingCommand;
     if (args[i].len == 0 or std.mem.indexOfScalar(u8, args[i], 0) != null) return error.InvalidCommand;
+    if (daemon_mode and vault_dir != null) return error.ConflictingVaultAndDaemon;
+    if (!daemon_mode and vault_dir == null) return error.MissingVaultDir;
+    if (!daemon_mode and token_file != null) return error.UnexpectedTokenFile;
 
     return .{
         .manifest_path = manifest_path orelse return error.MissingManifest,
-        .vault_dir = vault_dir orelse return error.MissingVaultDir,
+        .vault_dir = vault_dir,
+        .daemon_mode = daemon_mode,
+        .daemon_endpoint = daemon_endpoint,
+        .token_file = token_file,
         .identity_path = identity_path,
         .passphrase_env = passphrase_env,
         .revocations_path = revocations_path,
@@ -564,8 +590,9 @@ const LoopbackBroker = struct {
     io: Io,
     server: Io.net.Server,
     port: u16,
-    leases: *const caisson.lease.LeaseTable,
-    secrets: *const BrokerSecretMap,
+    state_mutex: Io.Mutex = .init,
+    leases: *caisson.lease.LeaseTable,
+    secrets: *BrokerSecretMap,
     upstream_override: ?LoopbackTarget,
     stop: std.atomic.Value(bool) = .init(false),
     active_client_fd: ActiveSocketSlot = .{},
@@ -604,8 +631,8 @@ const LoopbackBroker = struct {
     fn start(
         gpa: std.mem.Allocator,
         io: Io,
-        leases: *const caisson.lease.LeaseTable,
-        secrets: *const BrokerSecretMap,
+        leases: *caisson.lease.LeaseTable,
+        secrets: *BrokerSecretMap,
         upstream_override_raw: ?[]const u8,
     ) !*LoopbackBroker {
         const parsed_override: ?LoopbackTarget = if (upstream_override_raw) |raw|
@@ -649,6 +676,16 @@ const LoopbackBroker = struct {
 
         self.thread = try std.Thread.spawn(.{}, serveLoop, .{self});
         return self;
+    }
+
+    pub fn revokeAll(self: *LoopbackBroker) void {
+        self.state_mutex.lockUncancelable(self.io);
+        self.secrets.deinit();
+        self.leases.deinit();
+        self.state_mutex.unlock(self.io);
+        self.stop.store(true, .release);
+        self.active_upstream_fd.shutdown(self.io);
+        self.active_client_fd.shutdown(self.io);
     }
 
     fn stopAndDestroy(self: *LoopbackBroker) void {
@@ -783,13 +820,17 @@ const LoopbackBroker = struct {
             self.gpa.free(wire_buf);
         }
 
-        const rewritten = rewriteBrokeredHttpRequest(
-            req_buf[0..total],
-            self.leases,
-            self.secrets,
-            store.nowUnix(self.io),
-            wire_buf,
-        ) catch {
+        const rewritten = blk: {
+            self.state_mutex.lockUncancelable(self.io);
+            defer self.state_mutex.unlock(self.io);
+            break :blk rewriteBrokeredHttpRequest(
+                req_buf[0..total],
+                self.leases,
+                self.secrets,
+                store.nowUnix(self.io),
+                wire_buf,
+            ) catch null;
+        } orelse {
             self.writeHttpError(stream, "403 Forbidden");
             return;
         };
@@ -1163,6 +1204,44 @@ pub fn validateExecManifest(
 /// Executes `caisson exec` with declarative `LeaseTable` hydration, loopback HTTP
 /// origin brokering, in-process OpenSSH agent serving, and zero master-key residency
 /// during child execution.
+fn validateDaemonGrant(
+    grant: *const caisson.grant.LeaseGrant,
+    manifest: *const caisson.lease.Manifest,
+    now_unix: u64,
+) !void {
+    if (!grant.isActive(now_unix)) return error.GrantExpired;
+    if (!std.mem.eql(u8, grant.runnerIdSlice(), manifest.runnerIdSlice())) {
+        return error.GrantMismatch;
+    }
+    const m_entries = manifest.entrySlice();
+    const g_entries = grant.entrySlice();
+    if (g_entries.len != m_entries.len) return error.GrantMismatch;
+
+    var matched: [caisson.lease.MAX_MANIFEST_ENTRIES]bool = @splat(false);
+    for (g_entries) |*ge| {
+        if (ge.expires_at <= now_unix) return error.GrantExpired;
+        var found = false;
+        for (m_entries, 0..) |*me, idx| {
+            if (matched[idx]) continue;
+            if (me.kind != ge.kind) continue;
+            if (!std.mem.eql(u8, me.itemNameSlice(), ge.itemNameSlice())) continue;
+            const kind_match = switch (me.kind) {
+                .ephemeral_token => std.mem.eql(u8, me.envNameSlice(), ge.envNameSlice()),
+                .brokered_origin => std.mem.eql(u8, me.envNameSlice(), ge.envNameSlice()) and
+                    std.mem.eql(u8, me.originSlice(), ge.originSlice()),
+                .signing_handle => std.mem.eql(u8, me.handleNameSlice(), ge.handleNameSlice()),
+                .external_local_only => false,
+            };
+            if (kind_match) {
+                matched[idx] = true;
+                found = true;
+                break;
+            }
+        }
+        if (!found) return error.GrantMismatch;
+    }
+}
+
 pub fn runExecCommand(
     gpa: std.mem.Allocator,
     io: Io,
@@ -1242,8 +1321,211 @@ pub fn runExecCommand(
     var need_broker = false;
     var need_ssh_agent = false;
 
-    // Hydrate leases and SSH agent keys, then wipe master key immediately BEFORE child spawn.
-    {
+    const DaemonExecRevokeCtx = struct {
+        io: Io,
+        mu: Io.Mutex = .init,
+        leases: *caisson.lease.LeaseTable,
+        broker_secrets: *BrokerSecretMap,
+        broker: ?*LoopbackBroker = null,
+        ready: bool = false,
+        revoked: bool = false,
+        child_exited: bool = false,
+        posix_pid: if (builtin.os.tag != .windows) ?std.posix.pid_t else void = if (builtin.os.tag != .windows) null else {},
+        win_job: if (builtin.os.tag == .windows) ?*const win_platform.ChildJobGuard else void = if (builtin.os.tag == .windows) null else {},
+
+        fn onRevoked(raw: ?*anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(raw orelse return));
+            self.mu.lockUncancelable(self.io);
+            defer self.mu.unlock(self.io);
+            self.revoked = true;
+            if (!self.ready) return;
+            if (self.broker) |b| {
+                b.revokeAll();
+            } else {
+                self.broker_secrets.deinit();
+                self.leases.deinit();
+            }
+            if (!self.child_exited) {
+                if (builtin.os.tag == .windows) {
+                    if (self.win_job) |job| job.terminate(1);
+                } else {
+                    if (self.posix_pid) |pid| {
+                        std.posix.kill(-pid, std.posix.SIG.TERM) catch {};
+                    }
+                }
+            }
+        }
+    };
+
+    var broker: ?*LoopbackBroker = null;
+    defer if (broker) |b| b.stopAndDestroy();
+
+    var ssh_listener: ?*SshAgentListener = null;
+    defer if (ssh_listener) |s| s.stopAndDestroy();
+
+    var revoke_ctx: DaemonExecRevokeCtx = .{
+        .io = io,
+        .leases = leases,
+        .broker_secrets = broker_secrets,
+    };
+
+    var discovered_ep: ?[]u8 = null;
+    defer if (discovered_ep) |p| gpa.free(p);
+
+    var bearer_owned: ?[]u8 = null;
+    defer if (bearer_owned) |b| {
+        caisson.wipe.slice(b);
+        gpa.free(b);
+    };
+    var bearer_slice: ?[]const u8 = null;
+
+    var tether: ?*caisson_client.RevocationTether = null;
+    defer if (tether) |t| t.closeAndDestroy();
+
+    var daemon_endpoint_saved: ?caisson_client.DaemonEndpoint = null;
+    var daemon_lease_ids: [caisson.lease.MAX_MANIFEST_ENTRIES][caisson.lease.LEASE_ID_LEN]u8 = undefined;
+    var daemon_lease_count: usize = 0;
+    defer if (daemon_endpoint_saved) |ep| {
+        for (daemon_lease_ids[0..daemon_lease_count]) |*lid| {
+            caisson_client.revokeLease(gpa, io, ep, bearer_slice, lid) catch {};
+        }
+    };
+
+    if (parsed.daemon_mode) {
+        try manifest.assertVaultSyncAllowed();
+
+        // Strip manifest-declared env keys and inherited SSH agent env before grant hydration
+        // so omitted or failed entries can never leave inherited values in child_env.
+        for (manifest.entrySlice()) |*me| {
+            switch (me.kind) {
+                .ephemeral_token, .brokered_origin => {
+                    const key = me.envNameSlice();
+                    if (child_env.get(key)) |old_val| {
+                        caisson.wipe.slice(@constCast(old_val));
+                    }
+                    _ = child_env.swapRemove(key);
+                },
+                .signing_handle => {
+                    _ = child_env.swapRemove("SSH_AUTH_SOCK");
+                    _ = child_env.swapRemove("GIT_SSH_COMMAND");
+                },
+                .external_local_only => {},
+            }
+        }
+
+        if (parsed.daemon_endpoint == null) {
+            discovered_ep = try caisson_client.discoverDefaultEndpoint(gpa, io, env_map);
+        }
+
+        const ep_raw = parsed.daemon_endpoint orelse discovered_ep.?;
+        const endpoint = try caisson_client.parseDaemonEndpoint(ep_raw);
+        daemon_endpoint_saved = endpoint;
+
+        if (parsed.token_file) |tfp| {
+            bearer_owned = try store.readFileBoundedWiping(gpa, io, tfp, 256);
+            bearer_slice = std.mem.trim(u8, bearer_owned.?, " \t\r\n");
+        }
+
+        // Open live revocation tether before requesting the sealed grant.
+        tether = try caisson_client.RevocationTether.connect(
+            gpa,
+            io,
+            endpoint,
+            bearer_slice,
+            manifest.runnerIdSlice(),
+            &DaemonExecRevokeCtx.onRevoked,
+            &revoke_ctx,
+        );
+
+        const grant = try gpa.create(caisson.grant.LeaseGrant);
+        grant.* = .{};
+        defer {
+            grant.deinit();
+            gpa.destroy(grant);
+        }
+        try caisson_client.requestSealedGrant(gpa, io, endpoint, bearer_slice, manifest_raw, grant);
+        grant.assertInvariants();
+
+        // Record issued lease IDs immediately so every post-grant exit path releases its daemon slots.
+        for (grant.entrySlice()) |*ge| {
+            if (daemon_lease_count < daemon_lease_ids.len) {
+                daemon_lease_ids[daemon_lease_count] = ge.lease_id;
+                daemon_lease_count += 1;
+            }
+        }
+
+        const grant_now = store.nowUnix(io);
+        try validateDaemonGrant(grant, manifest, grant_now);
+
+        if (tether.?.isRevoked()) return error.RunnerRevoked;
+
+        var daemon_ssh_endpoint: ?[]const u8 = null;
+        for (grant.entrySlice()) |*ge| {
+            const ttl_secs: u64 = ge.expires_at - grant_now;
+            switch (ge.kind) {
+                .ephemeral_token => {
+                    const env_name = ge.envNameSlice();
+                    if (isBlockedEnvKeyFn(env_name)) return error.BlockedEnvKey;
+                    const sec_val = ge.secretSlice();
+                    if (std.mem.indexOfScalar(u8, sec_val, 0) != null) return error.InvalidSecretValue;
+                    if (child_env.get(env_name)) |old_val| {
+                        caisson.wipe.slice(@constCast(old_val));
+                    }
+                    try child_env.put(env_name, sec_val);
+                },
+                .brokered_origin => {
+                    const env_name = ge.envNameSlice();
+                    if (isBlockedEnvKeyFn(env_name)) return error.BlockedEnvKey;
+                    const ph = ge.placeholderSlice() orelse return error.InvalidSecretValue;
+                    if (!std.mem.startsWith(u8, ph, caisson.lease.PLACEHOLDER_PREFIX)) return error.InvalidSecretValue;
+                    var ph_entropy: [caisson.lease.PLACEHOLDER_ENTROPY_LEN]u8 = undefined;
+                    defer caisson.wipe.array(ph_entropy.len, &ph_entropy);
+                    _ = std.fmt.hexToBytes(&ph_entropy, ph[caisson.lease.PLACEHOLDER_PREFIX.len..]) catch return error.InvalidSecretValue;
+
+                    var me: caisson.lease.ManifestEntry = .{ .kind = .brokered_origin, .ttl_secs = ttl_secs };
+                    @memcpy(me.item_name[0..ge.item_name_len], ge.itemNameSlice());
+                    me.item_name_len = ge.item_name_len;
+                    @memcpy(me.env_name[0..ge.env_name_len], env_name);
+                    me.env_name_len = ge.env_name_len;
+                    @memcpy(me.origin[0..ge.origin_len], ge.originSlice());
+                    me.origin_len = ge.origin_len;
+
+                    var info = try leases.issueLease(
+                        manifest.runnerIdSlice(),
+                        &me,
+                        &ge.lease_id,
+                        &ph_entropy,
+                        grant_now,
+                    );
+                    defer info.deinit();
+                    try broker_secrets.put(&ge.lease_id, ge.secretSlice());
+                    if (child_env.get(env_name)) |old_val| {
+                        caisson.wipe.slice(@constCast(old_val));
+                    }
+                    try child_env.put(env_name, ph);
+                    need_broker = true;
+                },
+                .signing_handle => {
+                    const ep_val = ge.endpointSlice();
+                    if (ep_val.len == 0) return error.InvalidSecretValue;
+                    if (daemon_ssh_endpoint == null) {
+                        daemon_ssh_endpoint = ep_val;
+                    }
+                },
+                .external_local_only => return error.InvalidSecretValue,
+            }
+        }
+
+        if (daemon_ssh_endpoint) |sock_val| {
+            try child_env.put("SSH_AUTH_SOCK", sock_val);
+            if (builtin.os.tag == .windows) {
+                var git_cmd_buf: [win_platform.MAX_GIT_SSH_CMD_LEN]u8 = undefined;
+                const git_cmd = try win_platform.formatWindowsGitSshCommand(sock_val, &git_cmd_buf);
+                try child_env.put("GIT_SSH_COMMAND", git_cmd);
+            }
+        }
+    } else {
+        // Hydrate leases and SSH agent keys locally, then wipe master key immediately BEFORE child spawn.
         var master_sk: caisson.wipe.Secret(caisson.bech32.PQ_IDENTITY_SEED_LEN) = .empty;
         defer master_sk.deinit();
         var unlocked = false;
@@ -1266,7 +1548,7 @@ pub fn runExecCommand(
             }
 
             rec.deinit();
-            try store.findRecordInVault(gpa, io, parsed.vault_dir, &master_sk, entry.itemNameSlice(), rec);
+            try store.findRecordInVault(gpa, io, parsed.vault_dir.?, &master_sk, entry.itemNameSlice(), rec);
 
             var lease_id: [caisson.lease.LEASE_ID_LEN]u8 = undefined;
             try io.randomSecure(&lease_id);
@@ -1331,9 +1613,7 @@ pub fn runExecCommand(
         }
     }
 
-    // Start loopback HTTP broker and/or SSH agent listener only when needed.
-    var broker: ?*LoopbackBroker = null;
-    defer if (broker) |b| b.stopAndDestroy();
+    // Start loopback HTTP broker and/or local SSH agent listener only when needed.
     if (need_broker) {
         const b = try LoopbackBroker.start(gpa, io, leases, broker_secrets, parsed.broker_upstream);
         broker = b;
@@ -1342,8 +1622,6 @@ pub fn runExecCommand(
         try child_env.put("CAISSON_BROKER_URL", url);
     }
 
-    var ssh_listener: ?*SshAgentListener = null;
-    defer if (ssh_listener) |s| s.stopAndDestroy();
     if (need_ssh_agent) {
         const s = try SshAgentListener.start(gpa, io, env_map, agent);
         ssh_listener = s;
@@ -1356,22 +1634,105 @@ pub fn runExecCommand(
         }
     }
 
+    // Publish broker and arm revocation callback only after all hydration and startup finish.
+    {
+        revoke_ctx.mu.lockUncancelable(io);
+        defer revoke_ctx.mu.unlock(io);
+        if (revoke_ctx.revoked or (if (tether) |t| t.isRevoked() else false)) {
+            if (broker) |b| b.revokeAll();
+            return error.RunnerRevoked;
+        }
+        revoke_ctx.broker = broker;
+        revoke_ctx.ready = true;
+    }
+
     if (builtin.os.tag == .windows) {
         var job_guard = try win_platform.ChildJobGuard.init();
         defer job_guard.deinit();
+        {
+            revoke_ctx.mu.lockUncancelable(io);
+            defer revoke_ctx.mu.unlock(io);
+            if (revoke_ctx.revoked or (if (tether) |t| t.isRevoked() else false)) {
+                return error.RunnerRevoked;
+            }
+            revoke_ctx.win_job = &job_guard;
+        }
+        defer {
+            revoke_ctx.mu.lockUncancelable(io);
+            revoke_ctx.child_exited = true;
+            revoke_ctx.win_job = null;
+            revoke_ctx.mu.unlock(io);
+        }
         return try job_guard.spawnSuspendedAndWait(gpa, parsed.child_argv, &child_env);
     }
 
     var child = try std.process.spawn(io, .{
         .argv = parsed.child_argv,
         .environ_map = &child_env,
+        .pgid = 0,
     });
-    const term = try child.wait(io);
-    return switch (term) {
-        .exited => |code| code,
-        .signal => |sig| @truncate(128 +% @backingInt(sig)),
-        else => 1,
-    };
+    const pid = child.id orelse return 1;
+    var term_sent_ms: ?u32 = null;
+    var kill_sent = false;
+    {
+        revoke_ctx.mu.lockUncancelable(io);
+        defer revoke_ctx.mu.unlock(io);
+        revoke_ctx.posix_pid = pid;
+        if (revoke_ctx.revoked or (if (tether) |t| t.isRevoked() else false)) {
+            std.posix.kill(-pid, std.posix.SIG.TERM) catch {};
+            term_sent_ms = 0;
+        }
+    }
+
+    // Coordinate waitpid(WNOHANG) and process-group termination under revoke_ctx.mu so
+    // onRevoked can never signal a reaped/recycled PID, and escalate SIGTERM -> SIGKILL
+    // on the entire child process group if revocation is ignored.
+    while (true) {
+        var status: i32 = 0;
+        {
+            revoke_ctx.mu.lockUncancelable(io);
+            defer revoke_ctx.mu.unlock(io);
+            const res = std.posix.system.waitpid(pid, &status, std.posix.W.NOHANG);
+            const err = std.posix.errno(res);
+            if (err == .SUCCESS) {
+                const res_signed: isize = if (@typeInfo(@TypeOf(res)) == .int and @typeInfo(@TypeOf(res)).int.signedness == .unsigned)
+                    @bitCast(res)
+                else
+                    @intCast(res);
+                if (res_signed > 0) {
+                    revoke_ctx.child_exited = true;
+                    revoke_ctx.posix_pid = null;
+                    child.id = null;
+                    const ustatus: u32 = @bitCast(status);
+                    if (std.posix.W.IFEXITED(ustatus)) {
+                        return std.posix.W.EXITSTATUS(ustatus);
+                    }
+                    if (std.posix.W.IFSIGNALED(ustatus)) {
+                        return @truncate(128 +% @backingInt(std.posix.W.TERMSIG(ustatus)));
+                    }
+                    return 1;
+                }
+            } else if (err == .CHILD) {
+                revoke_ctx.child_exited = true;
+                revoke_ctx.posix_pid = null;
+                child.id = null;
+                return 1;
+            }
+            if (revoke_ctx.revoked or (if (tether) |t| t.isRevoked() else false)) {
+                if (term_sent_ms == null) {
+                    std.posix.kill(-pid, std.posix.SIG.TERM) catch {};
+                    term_sent_ms = 0;
+                } else if (term_sent_ms.? >= 250 and !kill_sent) {
+                    std.posix.kill(-pid, std.posix.SIG.KILL) catch {};
+                    kill_sent = true;
+                }
+            }
+        }
+        io.sleep(.fromMilliseconds(10), .awake) catch {};
+        if (term_sent_ms) |*ms| {
+            ms.* = ms.* +| 10;
+        }
+    }
 }
 
 /// Implements `caisson git-credential` accepting both action-first
@@ -1911,4 +2272,309 @@ test "caisson exec and git-credential end-to-end with CSK1 unlock, passphrase st
         &stubBlock,
     );
     try std.testing.expectEqual(@as(u8, 0), code);
+}
+
+test "parseExecArgs supports --daemon auto-discovery, explicit endpoint, and rejects conflicting --dir" {
+    const auto_d = try parseExecArgs(&.{ "caisson", "exec", "--manifest", "m.txt", "--daemon", "--", "/bin/true" });
+    try std.testing.expect(auto_d.daemon_mode);
+    try std.testing.expect(auto_d.daemon_endpoint == null);
+    try std.testing.expect(auto_d.vault_dir == null);
+
+    const explicit_d = try parseExecArgs(&.{
+        "caisson",
+        "exec",
+        "--manifest",
+        "m.txt",
+        "--daemon",
+        "unix:///tmp/serve.sock",
+        "--",
+        "/bin/true",
+    });
+    try std.testing.expect(explicit_d.daemon_mode);
+    try std.testing.expectEqualStrings("unix:///tmp/serve.sock", explicit_d.daemon_endpoint.?);
+
+    try std.testing.expectError(
+        error.ConflictingVaultAndDaemon,
+        parseExecArgs(&.{ "caisson", "exec", "--manifest", "m.txt", "--dir", "/tmp/v", "--daemon", "--", "/bin/true" }),
+    );
+    try std.testing.expectError(
+        error.UnexpectedTokenFile,
+        parseExecArgs(&.{ "caisson", "exec", "--manifest", "m.txt", "--dir", "/tmp/v", "--token-file", "/tmp/t", "--", "/bin/true" }),
+    );
+}
+
+test "caisson_client + caisson exec --daemon end-to-end: auto-discovery, sealed grant, and live tether revocation" {
+    if (builtin.os.tag == .windows) return;
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const tmp_len = try tmp.dir.realPath(io, &dir_buf);
+    const tmp_path = dir_buf[0..tmp_len];
+
+    const vault_dir = try std.fs.path.join(gpa, &.{ tmp_path, "vault" });
+    defer gpa.free(vault_dir);
+    try Io.Dir.cwd().createDir(io, vault_dir, .default_dir);
+    const blobs_dir = try std.fs.path.join(gpa, &.{ vault_dir, "blobs" });
+    defer gpa.free(blobs_dir);
+    try Io.Dir.cwd().createDir(io, blobs_dir, .default_dir);
+
+    const runtime_dir = try std.fs.path.join(gpa, &.{ tmp_path, "run" });
+    defer gpa.free(runtime_dir);
+    try Io.Dir.cwd().createDir(io, runtime_dir, .fromMode(0o700));
+
+    var master_sk: caisson.wipe.Secret(caisson.bech32.PQ_IDENTITY_SEED_LEN) = .empty;
+    defer master_sk.deinit();
+    @memset(master_sk.asMutSlice(), 0x45);
+    var master_pk: [caisson.hpke.XWing.PUBLIC_KEY_LEN]u8 = undefined;
+    try caisson.hpke.XWing.derivePublicKey(&master_sk, &master_pk);
+    const recipients = [_]caisson.bundle.Recipient{.{ .mlkem768_x25519 = master_pk }};
+
+    var id_buf: [256]u8 = undefined;
+    const id_str = try caisson.bech32.encodePqIdentity(&master_sk, &id_buf);
+    const id_path = try std.fs.path.join(gpa, &.{ tmp_path, "id.txt" });
+    defer gpa.free(id_path);
+    try store.writeAtomicFile(gpa, io, id_path, id_str, true);
+
+    try store.saveVaultRecipients(gpa, io, vault_dir, &recipients);
+    const index = try gpa.create(caisson.vault_index.VaultIndex);
+    index.* = .{};
+    defer {
+        index.deinit();
+        gpa.destroy(index);
+    }
+    try store.saveVaultIndex(gpa, io, vault_dir, index, &recipients, true);
+
+    const api_rec = try gpa.create(caisson.vault.Record);
+    api_rec.* = .{ .kind = .api_token };
+    defer {
+        api_rec.deinit();
+        gpa.destroy(api_rec);
+    }
+    try store.prepareRecordIdentity(index, "svc_token", io, api_rec);
+    try api_rec.setTitle("svc_token");
+    try api_rec.secret.set("tok_daemon_exec_77");
+    _ = try store.sealAndStoreRecord(gpa, io, vault_dir, api_rec, &recipients, index);
+
+    var env_map: std.process.Environ.Map = .init(gpa);
+    defer env_map.deinit();
+    try env_map.put("XDG_RUNTIME_DIR", runtime_dir);
+
+    const daemon = try @import("cmd_serve.zig").ServeDaemon.start(
+        gpa,
+        io,
+        &env_map,
+        .{
+            .vault_dir = vault_dir,
+            .transport = .unix_socket,
+            .identity_path = id_path,
+            .ttl_secs = 200,
+        },
+        &struct {
+            fn f(k: []const u8) bool {
+                return std.ascii.eqlIgnoreCase(k, "LD_PRELOAD");
+            }
+        }.f,
+    );
+    defer daemon.stopAndDestroy();
+
+    // 1. Auto-discover default runtime socket via caisson_client.
+    const discovered = try caisson_client.discoverDefaultEndpoint(gpa, io, &env_map);
+    defer gpa.free(discovered);
+    try std.testing.expectEqualStrings(daemon.endpointSlice().?, discovered);
+    const ep = try caisson_client.parseDaemonEndpoint(discovered);
+    try std.testing.expect(try caisson_client.healthz(gpa, io, ep, null));
+
+    // 2. Request a sealed LeaseGrant and verify live RevocationTether callback on revokeRunner.
+    const CallbackState = struct {
+        fired: std.atomic.Value(bool) = .init(false),
+        fn onRevoked(raw: ?*anyopaque) void {
+            const st: *@This() = @ptrCast(@alignCast(raw orelse return));
+            st.fired.store(true, .release);
+        }
+    };
+    var cb_state: CallbackState = .{};
+    const tether = try caisson_client.RevocationTether.connect(
+        gpa,
+        io,
+        ep,
+        null,
+        "client-runner-1",
+        &CallbackState.onRevoked,
+        &cb_state,
+    );
+    defer tether.closeAndDestroy();
+
+    const manifest_text =
+        "runner = client-runner-1\n" ++
+        "lease ephemeral_token svc_token env=SVC_TOKEN ttl=120\n";
+    const grant = try gpa.create(caisson.grant.LeaseGrant);
+    grant.* = .{};
+    defer {
+        grant.deinit();
+        gpa.destroy(grant);
+    }
+    try caisson_client.requestSealedGrant(gpa, io, ep, null, manifest_text, grant);
+    try std.testing.expectEqual(@as(usize, 1), grant.entry_count);
+    try std.testing.expectEqualStrings("tok_daemon_exec_77", grant.entries[0].secretSlice());
+
+    try caisson_client.revokeRunner(gpa, io, ep, null, "client-runner-1");
+    var wait_i: usize = 0;
+    while (!cb_state.fired.load(.acquire) and wait_i < 50) : (wait_i += 1) {
+        io.sleep(.fromMilliseconds(20), .awake) catch {};
+    }
+    try std.testing.expect(cb_state.fired.load(.acquire));
+    try std.testing.expect(tether.isRevoked());
+
+    // 3. Run `caisson exec --daemon` end-to-end with auto-discovery against the live daemon.
+    const manifest_path = try std.fs.path.join(gpa, &.{ tmp_path, "exec-daemon.manifest" });
+    defer gpa.free(manifest_path);
+    try store.writeAtomicFile(
+        gpa,
+        io,
+        manifest_path,
+        "runner = exec-daemon-runner\nlease ephemeral_token svc_token env=SVC_TOKEN ttl=120\n",
+        true,
+    );
+    const exit_code = try runExecCommand(
+        gpa,
+        io,
+        &env_map,
+        &.{
+            "caisson",
+            "exec",
+            "--manifest",
+            manifest_path,
+            "--daemon",
+            "--",
+            "/bin/sh",
+            "-c",
+            "test \"$SVC_TOKEN\" = \"tok_daemon_exec_77\"",
+        },
+        &struct {
+            fn f(k: []const u8) bool {
+                return std.ascii.eqlIgnoreCase(k, "LD_PRELOAD");
+            }
+        }.f,
+    );
+    try std.testing.expectEqual(@as(u8, 0), exit_code);
+
+    // 4. Run 34 sequential short-lived `caisson exec --daemon` invocations to verify
+    //    that issued leases are revoked on exit and never exhaust the 32-slot daemon table.
+    var seq_i: usize = 0;
+    while (seq_i < 34) : (seq_i += 1) {
+        const seq_code = try runExecCommand(
+            gpa,
+            io,
+            &env_map,
+            &.{
+                "caisson",
+                "exec",
+                "--manifest",
+                manifest_path,
+                "--daemon",
+                "--",
+                "/bin/sh",
+                "-c",
+                "test \"$SVC_TOKEN\" = \"tok_daemon_exec_77\"",
+            },
+            &struct {
+                fn f(k: []const u8) bool {
+                    return std.ascii.eqlIgnoreCase(k, "LD_PRELOAD");
+                }
+            }.f,
+        );
+        try std.testing.expectEqual(@as(u8, 0), seq_code);
+    }
+
+    // 5. Verify POSIX process-group SIGTERM -> SIGKILL escalation when a runner ignores SIGTERM.
+    const kill_manifest_path = try std.fs.path.join(gpa, &.{ tmp_path, "exec-kill.manifest" });
+    defer gpa.free(kill_manifest_path);
+    try store.writeAtomicFile(
+        gpa,
+        io,
+        kill_manifest_path,
+        "runner = exec-kill-runner\nlease ephemeral_token svc_token env=SVC_TOKEN ttl=120\n",
+        true,
+    );
+    const RevokerCtx = struct {
+        gpa: std.mem.Allocator,
+        io: Io,
+        ep: caisson_client.DaemonEndpoint,
+        fn run(ctx: @This()) void {
+            ctx.io.sleep(.fromMilliseconds(150), .awake) catch {};
+            caisson_client.revokeRunner(ctx.gpa, ctx.io, ctx.ep, null, "exec-kill-runner") catch {};
+        }
+    };
+    const rev_th = try std.Thread.spawn(.{}, RevokerCtx.run, .{RevokerCtx{ .gpa = gpa, .io = io, .ep = ep }});
+    defer rev_th.join();
+    const kill_code = try runExecCommand(
+        gpa,
+        io,
+        &env_map,
+        &.{
+            "caisson",
+            "exec",
+            "--manifest",
+            kill_manifest_path,
+            "--daemon",
+            "--",
+            "/bin/sh",
+            "-c",
+            "trap '' TERM; sleep 10",
+        },
+        &struct {
+            fn f(k: []const u8) bool {
+                return std.ascii.eqlIgnoreCase(k, "LD_PRELOAD");
+            }
+        }.f,
+    );
+    // Terminated by SIGKILL (128 + 9 = 137) or SIGTERM if before trap installed (128 + 15 = 143).
+    try std.testing.expect(kill_code == 137 or kill_code == 143);
+}
+
+test "validateDaemonGrant rejects expired, mismatched, and partial grants" {
+    const gpa = std.testing.allocator;
+    const manifest = try gpa.create(caisson.lease.Manifest);
+    manifest.* = .{};
+    defer gpa.destroy(manifest);
+    try caisson.lease.Manifest.parse(
+        "runner = worker-a\nlease ephemeral_token tok1 env=TOK1 ttl=60\n",
+        manifest,
+    );
+
+    const grant = try gpa.create(caisson.grant.LeaseGrant);
+    grant.* = .{};
+    defer {
+        grant.deinit();
+        gpa.destroy(grant);
+    }
+    @memcpy(grant.runner_id[0..8], "worker-a");
+    grant.runner_id_len = 8;
+    grant.issued_at = 1000;
+    grant.expires_at = 1060;
+    var ge: caisson.grant.GrantEntry = .{ .kind = .ephemeral_token, .expires_at = 1060 };
+    @memcpy(ge.item_name[0..4], "tok1");
+    ge.item_name_len = 4;
+    @memcpy(ge.env_name[0..4], "TOK1");
+    ge.env_name_len = 4;
+    try ge.secret.set("val");
+    try grant.addEntry(&ge);
+
+    try validateDaemonGrant(grant, manifest, 1010);
+    try std.testing.expectError(error.GrantExpired, validateDaemonGrant(grant, manifest, 1060));
+
+    // Mismatched runner ID fails closed.
+    @memcpy(grant.runner_id[0..8], "worker-b");
+    grant.runner_id_len = 8;
+    try std.testing.expectError(error.GrantMismatch, validateDaemonGrant(grant, manifest, 1010));
+
+    // Partial grant (missing manifest entry) fails closed.
+    @memcpy(grant.runner_id[0..8], "worker-a");
+    grant.runner_id_len = 8;
+    grant.entry_count = 0;
+    try std.testing.expectError(error.GrantMismatch, validateDaemonGrant(grant, manifest, 1010));
 }
