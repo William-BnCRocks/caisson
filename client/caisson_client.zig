@@ -13,7 +13,7 @@ pub fn httpsEnabled() bool {
 
 pub const MAX_GRANT_RESPONSE_BYTES: usize = caisson.grant.MAX_SEALED_GRANT_BYTES + 4096;
 pub const MAX_CONTROL_RESPONSE_BYTES: usize = 64 * 1024;
-const SOCKET_IO_TIMEOUT_SECS: i64 = 5;
+const SOCKET_IO_TIMEOUT_SECS: i64 = 15;
 
 pub const Error = error{
     InvalidEndpoint,
@@ -25,6 +25,7 @@ pub const Error = error{
     ProtocolError,
     Unauthorized,
     Forbidden,
+    UsernameMismatch,
     SessionLocked,
     ServerError,
     ResponseTooLarge,
@@ -504,15 +505,23 @@ pub const HttpResponse = struct {
     status_code: u16,
     raw: []u8,
     body_offset: usize,
+    username: [caisson.vault.MAX_USERNAME_LEN]u8 = @splat(0),
+    username_len: u8 = 0,
 
     pub fn body(self: *const HttpResponse) []const u8 {
         return self.raw[self.body_offset..];
+    }
+
+    pub fn usernameSlice(self: *const HttpResponse) []const u8 {
+        return self.username[0..@min(self.username_len, caisson.vault.MAX_USERNAME_LEN)];
     }
 
     pub fn deinit(self: *HttpResponse, gpa: std.mem.Allocator) void {
         caisson.wipe.slice(self.raw);
         gpa.free(self.raw);
         self.raw = &.{};
+        caisson.wipe.array(self.username.len, &self.username);
+        self.username_len = 0;
     }
 };
 
@@ -591,6 +600,12 @@ pub fn sendHttpsRequest(
         .POST => .POST,
     };
 
+    var authority_buf: [caisson.lease.MAX_ORIGIN_LEN + 8]u8 = undefined;
+    const host_header = if (endpoint.port == 443)
+        endpoint.host
+    else
+        std.fmt.bufPrint(&authority_buf, "{s}:{d}", .{ endpoint.host, endpoint.port }) catch return error.InvalidEndpoint;
+
     const resp = sluice_client.requestTls13(
         io,
         sluice_core_io.Address{ .ip_v4 = ip4, .port = endpoint.port },
@@ -603,7 +618,7 @@ pub fn sendHttpsRequest(
             .request = .{
                 .method = sluice_method,
                 .path = full_path,
-                .host = endpoint.host,
+                .host = host_header,
                 .headers = wire_headers[0..headers.len],
                 .body = body,
                 .ssrf_policy = .{
@@ -626,11 +641,19 @@ pub fn sendHttpsRequest(
 
     if (resp.body.len > max_resp_bytes) return error.ResponseTooLarge;
     const owned_body = gpa.dupe(u8, resp.body) catch return error.OutOfMemory;
-    return .{
+    var out_resp: HttpResponse = .{
         .status_code = resp.status,
         .raw = owned_body,
         .body_offset = 0,
     };
+    if (resp.getHeader("x-caisson-username")) |raw_val| {
+        const trimmed = std.mem.trim(u8, raw_val, " \t");
+        if (trimmed.len > 0 and trimmed.len <= caisson.vault.MAX_USERNAME_LEN) {
+            @memcpy(out_resp.username[0..trimmed.len], trimmed);
+            out_resp.username_len = @intCast(trimmed.len);
+        }
+    }
+    return out_resp;
 }
 
 fn parseHttpResponse(raw: []u8) Error!HttpResponse {
@@ -643,17 +666,37 @@ fn parseHttpResponse(raw: []u8) Error!HttpResponse {
     if (!std.mem.startsWith(u8, ver, "HTTP/1.")) return error.ProtocolError;
     const code_str = tok.next() orelse return error.ProtocolError;
     const code = std.fmt.parseInt(u16, code_str, 10) catch return error.ProtocolError;
-    return .{
+    var out_resp: HttpResponse = .{
         .status_code = code,
         .raw = raw,
         .body_offset = sep + 4,
     };
+    if (first_nl < head.len) {
+        var lines = std.mem.splitScalar(u8, head[first_nl + 1 ..], '\n');
+        while (lines.next()) |raw_line| {
+            const line = std.mem.trimEnd(u8, raw_line, "\r");
+            if (line.len == 0) break;
+            if (std.mem.indexOfScalar(u8, line, ':')) |colon| {
+                const name = std.mem.trim(u8, line[0..colon], " \t");
+                if (std.ascii.eqlIgnoreCase(name, "x-caisson-username")) {
+                    const val = std.mem.trim(u8, line[colon + 1 ..], " \t");
+                    if (val.len > 0 and val.len <= caisson.vault.MAX_USERNAME_LEN) {
+                        @memcpy(out_resp.username[0..val.len], val);
+                        out_resp.username_len = @intCast(val.len);
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    return out_resp;
 }
 
 fn mapHttpError(status_code: u16) Error {
     return switch (status_code) {
         401 => error.Unauthorized,
         403 => error.Forbidden,
+        409 => error.UsernameMismatch,
         503 => error.SessionLocked,
         else => error.ServerError,
     };
@@ -730,7 +773,7 @@ fn sendControlHttp(
             var chunk: [2048]u8 = undefined;
             defer caisson.wipe.array(chunk.len, &chunk);
             while (true) {
-                const n = pipe.readSome(&chunk, 5000);
+                const n = pipe.readSome(&chunk, 15_000);
                 if (n == 0) break;
                 if (out.items.len + n > max_resp_bytes) return error.ResponseTooLarge;
                 out.appendSlice(gpa, chunk[0..n]) catch return error.OutOfMemory;
@@ -791,7 +834,7 @@ fn sendControlRequest(
         },
         else => {
             var req_list: std.ArrayList(u8) = .empty;
-            errdefer {
+            defer {
                 caisson.wipe.slice(req_list.items);
                 req_list.deinit(gpa);
             }
@@ -822,10 +865,6 @@ fn sendControlRequest(
             req_list.appendSlice(gpa, "\r\n") catch return error.OutOfMemory;
             if (body.len > 0) {
                 req_list.appendSlice(gpa, body) catch return error.OutOfMemory;
-            }
-            defer {
-                caisson.wipe.slice(req_list.items);
-                req_list.deinit(gpa);
             }
             return sendControlHttp(gpa, io, endpoint, req_list.items, max_resp_bytes);
         },
@@ -870,6 +909,20 @@ pub fn requestSealedGrant(
     return requestSealedGrantWithOptions(gpa, io, endpoint, bearer_token, manifest_text, out_grant, .{});
 }
 
+pub const GrantUsernameOut = struct {
+    buf: [caisson.vault.MAX_USERNAME_LEN]u8 = @splat(0),
+    len: u8 = 0,
+
+    pub fn slice(self: *const GrantUsernameOut) []const u8 {
+        return self.buf[0..@min(self.len, caisson.vault.MAX_USERNAME_LEN)];
+    }
+
+    pub fn deinit(self: *GrantUsernameOut) void {
+        caisson.wipe.array(self.buf.len, &self.buf);
+        self.len = 0;
+    }
+};
+
 pub fn requestSealedGrantWithOptions(
     gpa: std.mem.Allocator,
     io: Io,
@@ -879,9 +932,32 @@ pub fn requestSealedGrantWithOptions(
     out_grant: *caisson.grant.LeaseGrant,
     https_opts: HttpsClientOptions,
 ) Error!void {
+    return requestSealedGrantForUser(gpa, io, endpoint, bearer_token, manifest_text, "", out_grant, null, https_opts);
+}
+
+/// Requests a sealed `LeaseGrant` with optional `X-Caisson-Username` account validation and
+/// returns any daemon-reported account username in `out_username` (used by `git-credential --daemon`).
+pub fn requestSealedGrantForUser(
+    gpa: std.mem.Allocator,
+    io: Io,
+    endpoint: DaemonEndpoint,
+    bearer_token: ?[]const u8,
+    manifest_text: []const u8,
+    requested_username: []const u8,
+    out_grant: *caisson.grant.LeaseGrant,
+    out_username: ?*GrantUsernameOut,
+    https_opts: HttpsClientOptions,
+) Error!void {
     out_grant.deinit();
     errdefer out_grant.deinit();
+    if (out_username) |ou| ou.deinit();
+    errdefer if (out_username) |ou| ou.deinit();
     try validateBearerToken(bearer_token);
+
+    if (requested_username.len > caisson.vault.MAX_USERNAME_LEN) return error.ProtocolError;
+    for (requested_username) |c| {
+        if (c < 0x20 or c == 0x7f) return error.ProtocolError;
+    }
 
     var eph_sk: caisson.wipe.Secret(caisson.hpke.XWing.SECRET_KEY_LEN) = .empty;
     defer eph_sk.deinit();
@@ -894,9 +970,13 @@ pub fn requestSealedGrantWithOptions(
     var recip_buf: [2048]u8 = undefined;
     const recip_str = caisson.bech32.encodePqRecipient(&eph_pk, &recip_buf) catch return error.ProtocolError;
 
-    const extra_hdrs = [_]HttpHeader{
-        .{ .name = "X-Caisson-Recipient", .value = recip_str },
-    };
+    var extra_hdrs: [2]HttpHeader = undefined;
+    var hdr_count: usize = 1;
+    extra_hdrs[0] = .{ .name = "X-Caisson-Recipient", .value = recip_str };
+    if (requested_username.len > 0) {
+        extra_hdrs[1] = .{ .name = "X-Caisson-Username", .value = requested_username };
+        hdr_count = 2;
+    }
     var resp = try sendControlRequest(
         gpa,
         io,
@@ -904,7 +984,7 @@ pub fn requestSealedGrantWithOptions(
         .POST,
         "/v1/grant",
         bearer_token,
-        &extra_hdrs,
+        extra_hdrs[0..hdr_count],
         manifest_text,
         MAX_GRANT_RESPONSE_BYTES,
         https_opts,
@@ -921,6 +1001,13 @@ pub fn requestSealedGrantWithOptions(
     caisson.grant.LeaseGrant.unsealXWing(resp.body(), &eph_sk, plain_scratch, out_grant) catch {
         return error.GrantUnsealFailed;
     };
+    if (out_username) |ou| {
+        const u = resp.usernameSlice();
+        if (u.len > 0) {
+            @memcpy(ou.buf[0..u.len], u);
+            ou.len = @intCast(u.len);
+        }
+    }
 }
 
 /// Immediately revokes all active leases, tethers, and per-runner SSH signers for `runner_id`.
@@ -931,6 +1018,17 @@ pub fn revokeRunner(
     bearer_token: ?[]const u8,
     runner_id: []const u8,
 ) Error!void {
+    return revokeRunnerWithOptions(gpa, io, endpoint, bearer_token, runner_id, .{});
+}
+
+pub fn revokeRunnerWithOptions(
+    gpa: std.mem.Allocator,
+    io: Io,
+    endpoint: DaemonEndpoint,
+    bearer_token: ?[]const u8,
+    runner_id: []const u8,
+    https_opts: HttpsClientOptions,
+) Error!void {
     try validateBearerToken(bearer_token);
     if (!caisson.lease.isValidIdent(runner_id, caisson.lease.MAX_RUNNER_ID_LEN)) {
         return error.InvalidRunnerId;
@@ -938,7 +1036,7 @@ pub fn revokeRunner(
     const body = std.fmt.allocPrint(gpa, "runner={s}\n", .{runner_id}) catch return error.OutOfMemory;
     defer gpa.free(body);
 
-    var resp = try sendControlRequest(gpa, io, endpoint, .POST, "/v1/revoke", bearer_token, &.{}, body, MAX_CONTROL_RESPONSE_BYTES, .{});
+    var resp = try sendControlRequest(gpa, io, endpoint, .POST, "/v1/revoke", bearer_token, &.{}, body, MAX_CONTROL_RESPONSE_BYTES, https_opts);
     defer resp.deinit(gpa);
     if (resp.status_code != 200) return mapHttpError(resp.status_code);
 }
@@ -952,6 +1050,17 @@ pub fn revokeLease(
     bearer_token: ?[]const u8,
     lease_id: *const [caisson.lease.LEASE_ID_LEN]u8,
 ) Error!void {
+    return revokeLeaseWithOptions(gpa, io, endpoint, bearer_token, lease_id, .{});
+}
+
+pub fn revokeLeaseWithOptions(
+    gpa: std.mem.Allocator,
+    io: Io,
+    endpoint: DaemonEndpoint,
+    bearer_token: ?[]const u8,
+    lease_id: *const [caisson.lease.LEASE_ID_LEN]u8,
+    https_opts: HttpsClientOptions,
+) Error!void {
     try validateBearerToken(bearer_token);
     var hex_buf: [caisson.lease.LEASE_ID_LEN * 2]u8 = undefined;
     const hex_chars = "0123456789abcdef";
@@ -962,7 +1071,7 @@ pub fn revokeLease(
     const body = std.fmt.allocPrint(gpa, "lease={s}\n", .{&hex_buf}) catch return error.OutOfMemory;
     defer gpa.free(body);
 
-    var resp = try sendControlRequest(gpa, io, endpoint, .POST, "/v1/revoke", bearer_token, &.{}, body, MAX_CONTROL_RESPONSE_BYTES, .{});
+    var resp = try sendControlRequest(gpa, io, endpoint, .POST, "/v1/revoke", bearer_token, &.{}, body, MAX_CONTROL_RESPONSE_BYTES, https_opts);
     defer resp.deinit(gpa);
     if (resp.status_code != 200) return mapHttpError(resp.status_code);
 }
@@ -1272,5 +1381,14 @@ test "https endpoint fails closed with HttpsDisabled when built without -Dhttps=
     try std.testing.expectError(
         error.HttpsDisabled,
         healthz(std.testing.allocator, std.testing.io, ep, "tok-123"),
+    );
+}
+
+test "healthz returns ConnectFailed without double-free on unavailable unix socket" {
+    if (builtin.os.tag == .windows) return;
+    const ep = try parseDaemonEndpoint("/tmp/caisson-nonexistent-test-socket.sock");
+    try std.testing.expectError(
+        error.ConnectFailed,
+        healthz(std.testing.allocator, std.testing.io, ep, "test-token"),
     );
 }
