@@ -559,6 +559,7 @@ pub fn sendHttpsRequest(
     opts: HttpsClientOptions,
 ) Error!HttpResponse {
     if (!build_options.enable_https) return error.HttpsDisabled;
+    if (!httpsEnabled()) return error.HttpsDisabled;
 
     if (endpoint.host.len == 0 or endpoint.host.len > caisson.lease.MAX_ORIGIN_LEN) {
         return error.InvalidEndpoint;
@@ -1395,5 +1396,20 @@ test "healthz returns ConnectFailed without double-free on unavailable unix sock
 }
 
 test "httpsEnabled reflects build_options and Sluice TLS capability" {
-    try std.testing.expectEqual(build_options.enable_https, httpsEnabled());
+    const expected = if (build_options.enable_https)
+        @typeInfo(sluice_client.TlsClientConnection).@"struct".field_names.len > 0
+    else
+        false;
+    try std.testing.expectEqual(expected, httpsEnabled());
+    if (!httpsEnabled()) {
+        const ep = HttpsEndpoint{
+            .host = "nonexistent.invalid",
+            .port = 443,
+            .base_path = "",
+        };
+        try std.testing.expectError(
+            error.HttpsDisabled,
+            sendHttpsRequest(std.testing.allocator, std.testing.io, ep, .GET, "/healthz", &.{}, "", 1024, .{}),
+        );
+    }
 }
