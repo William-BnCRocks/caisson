@@ -389,6 +389,56 @@ pub fn build(b: *std.Build) void {
         }),
     });
 
+    // PIC-safe mobile static-library cross-compile checks (offline, zero C deps)
+    const mobile_pic_step = b.step(
+        "check-mobile-pic",
+        "Verify PIC-safe ReleaseSafe static-library cross-compilation for aarch64-linux-android and aarch64-ios",
+    );
+    const mobile_pic_targets = [_]struct {
+        name: []const u8,
+        query: std.Target.Query,
+    }{
+        .{
+            .name = "caisson_android_aarch64_pic",
+            .query = .{
+                .cpu_arch = .aarch64,
+                .os_tag = .linux,
+                .abi = .android,
+            },
+        },
+        .{
+            .name = "caisson_ios_aarch64_pic",
+            .query = .{
+                .cpu_arch = .aarch64,
+                .os_tag = .ios,
+                .abi = .none,
+            },
+        },
+    };
+    for (mobile_pic_targets) |entry| {
+        const mobile_target = b.resolveTargetQuery(entry.query);
+        const mobile_caisson_mod = b.createModule(.{
+            .root_source_file = b.path("src/root.zig"),
+            .target = mobile_target,
+            .optimize = .ReleaseSafe,
+            .pic = true,
+        });
+        const mobile_pic_lib = b.addLibrary(.{
+            .linkage = .static,
+            .name = entry.name,
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("src/freestanding_check.zig"),
+                .target = mobile_target,
+                .optimize = .ReleaseSafe,
+                .pic = true,
+                .imports = &.{
+                    .{ .name = "caisson", .module = mobile_caisson_mod },
+                },
+            }),
+        });
+        mobile_pic_step.dependOn(&mobile_pic_lib.step);
+    }
+
     // Umbrella mechanical audit gate
     const audit_step = b.step("audit", "Run full deterministic verification gate");
     audit_step.dependOn(&fmt_check.step);
@@ -403,5 +453,6 @@ pub fn build(b: *std.Build) void {
     audit_step.dependOn(&run_core_tests_safe.step);
     audit_step.dependOn(&freestanding_obj.step);
     audit_step.dependOn(&windows_cli_exe.step);
+    audit_step.dependOn(mobile_pic_step);
     audit_step.dependOn(&consumer_smoke_cmd.step);
 }
