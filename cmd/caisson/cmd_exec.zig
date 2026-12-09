@@ -1736,8 +1736,8 @@ pub fn runExecCommand(
 }
 
 /// Implements `caisson git-credential` accepting both action-first
-/// (`caisson git-credential get --dir ...`) and Git's native operation-last
-/// (`caisson git-credential --dir ... get`) invocation forms.
+/// (`caisson git-credential get --dir ...` / `caisson git-credential get --daemon ...`)
+/// and Git's native operation-last (`caisson git-credential --daemon ... get`) forms.
 pub fn runGitCredential(
     gpa: std.mem.Allocator,
     io: Io,
@@ -1750,6 +1750,10 @@ pub fn runGitCredential(
 
     var action: ?[]const u8 = null;
     var vault_dir: ?[]const u8 = null;
+    var daemon_mode = false;
+    var daemon_endpoint: ?[]const u8 = null;
+    var token_file: ?[]const u8 = null;
+    var runner_id: []const u8 = "git-credential";
     var identity_path: ?[]const u8 = null;
     var passphrase_env: ?[]const u8 = null;
     var item_prefix: []const u8 = "git:";
@@ -1760,6 +1764,31 @@ pub fn runGitCredential(
         if (std.mem.eql(u8, arg, "--dir")) {
             if (i + 1 >= args.len) return error.MissingFlagValue;
             vault_dir = args[i + 1];
+            i += 2;
+        } else if (std.mem.eql(u8, arg, "--daemon")) {
+            daemon_mode = true;
+            if (i + 1 < args.len and
+                !std.mem.startsWith(u8, args[i + 1], "-") and
+                !std.mem.eql(u8, args[i + 1], "get") and
+                !std.mem.eql(u8, args[i + 1], "store") and
+                !std.mem.eql(u8, args[i + 1], "erase"))
+            {
+                _ = try caisson_client.parseDaemonEndpoint(args[i + 1]);
+                daemon_endpoint = args[i + 1];
+                i += 2;
+            } else {
+                i += 1;
+            }
+        } else if (std.mem.eql(u8, arg, "--token-file")) {
+            if (i + 1 >= args.len) return error.MissingFlagValue;
+            token_file = args[i + 1];
+            i += 2;
+        } else if (std.mem.eql(u8, arg, "--runner")) {
+            if (i + 1 >= args.len) return error.MissingFlagValue;
+            if (!caisson.lease.isValidIdent(args[i + 1], caisson.lease.MAX_RUNNER_ID_LEN)) {
+                return error.InvalidRunnerId;
+            }
+            runner_id = args[i + 1];
             i += 2;
         } else if (std.mem.eql(u8, arg, "-k") or std.mem.eql(u8, arg, "--identity")) {
             if (i + 1 >= args.len) return error.MissingFlagValue;
@@ -1786,13 +1815,18 @@ pub fn runGitCredential(
         }
     }
 
+    if (daemon_mode and vault_dir != null) return error.ConflictingVaultAndDaemon;
+    if (!daemon_mode and token_file != null) return error.UnexpectedTokenFile;
+
     const op = action orelse return error.MissingSubcommand;
     if (std.mem.eql(u8, op, "store") or std.mem.eql(u8, op, "erase")) {
         // Safe no-op: never persist plaintext credentials to disk.
         return;
     }
+    if (!daemon_mode and vault_dir == null) {
+        return error.MissingVaultDir;
+    }
 
-    const dir = vault_dir orelse return error.MissingVaultDir;
     const owned_input: ?[]u8 = if (stdin_override == null)
         try store.readStreamBoundedWiping(gpa, io, Io.File.stdin(), MAX_GIT_CRED_INPUT_BYTES)
     else
@@ -1804,12 +1838,96 @@ pub fn runGitCredential(
 
     const req = try parseGitCredentialRequest(stdin_override orelse owned_input.?);
 
+    var item_buf: [256]u8 = undefined;
+    const item_name = std.fmt.bufPrint(&item_buf, "{s}{s}", .{ item_prefix, req.hostSlice() }) catch return error.ItemNameTooLong;
+
+    if (daemon_mode) {
+        if (!caisson.lease.isValidIdent(item_name, caisson.lease.MAX_ITEM_NAME_LEN)) {
+            return error.ItemNameTooLong;
+        }
+
+        var discovered_ep: ?[]u8 = null;
+        defer if (discovered_ep) |p| gpa.free(p);
+        if (daemon_endpoint == null) {
+            discovered_ep = try caisson_client.discoverDefaultEndpoint(gpa, io, env_map);
+        }
+        const endpoint = try caisson_client.parseDaemonEndpoint(daemon_endpoint orelse discovered_ep.?);
+
+        var bearer_owned: ?[]u8 = null;
+        defer if (bearer_owned) |b| {
+            caisson.wipe.slice(b);
+            gpa.free(b);
+        };
+        var bearer_slice: ?[]const u8 = null;
+        if (token_file) |tfp| {
+            bearer_owned = try store.readFileBoundedWiping(gpa, io, tfp, 256);
+            bearer_slice = std.mem.trim(u8, bearer_owned.?, " \t\r\n");
+        }
+
+        var manifest_buf: [512]u8 = undefined;
+        const manifest_text = std.fmt.bufPrint(
+            &manifest_buf,
+            "runner={s}\nlease ephemeral_token {s} env=GIT_TOKEN ttl=60\n",
+            .{ runner_id, item_name },
+        ) catch return error.ItemNameTooLong;
+
+        const grant = try gpa.create(caisson.grant.LeaseGrant);
+        grant.* = .{};
+        defer {
+            grant.deinit();
+            gpa.destroy(grant);
+        }
+        var grant_user: caisson_client.GrantUsernameOut = .{};
+        defer grant_user.deinit();
+        const req_user = req.usernameSlice();
+        caisson_client.requestSealedGrantForUser(
+            gpa,
+            io,
+            endpoint,
+            bearer_slice,
+            manifest_text,
+            req_user,
+            grant,
+            &grant_user,
+            .{},
+        ) catch |err| {
+            if (err == error.UsernameMismatch) {
+                // Do not return another account's credential; let Git try other helpers.
+                return;
+            }
+            return err;
+        };
+        defer {
+            for (grant.entrySlice()) |*ge| {
+                caisson_client.revokeLease(gpa, io, endpoint, bearer_slice, &ge.lease_id) catch {};
+            }
+        }
+        if (grant.entry_count != 1) return error.InvalidCredentialResponse;
+        const ge = &grant.entries[0];
+        if (ge.kind != .ephemeral_token) return error.InvalidCredentialResponse;
+        if (!std.mem.eql(u8, ge.itemNameSlice(), item_name)) return error.InvalidCredentialResponse;
+
+        const rec_user = grant_user.slice();
+        const username = if (rec_user.len > 0)
+            rec_user
+        else if (req_user.len > 0)
+            req_user
+        else
+            "x-access-token";
+
+        var out_buf: [caisson.grant.MAX_SECRET_LEN + 512]u8 = undefined;
+        defer caisson.wipe.array(out_buf.len, &out_buf);
+        const resp = try formatGitCredentialResponse(&req, username, ge.secretSlice(), &out_buf);
+        try stdout.writeAll(resp);
+        try stdout.flush();
+        return;
+    }
+
+    const dir = vault_dir orelse return error.MissingVaultDir;
+
     var sk: caisson.wipe.Secret(caisson.bech32.PQ_IDENTITY_SEED_LEN) = .empty;
     defer sk.deinit();
     try loadMasterIdentity(gpa, io, env_map, identity_path, passphrase_env, &sk);
-
-    var item_buf: [256]u8 = undefined;
-    const item_name = std.fmt.bufPrint(&item_buf, "{s}{s}", .{ item_prefix, req.hostSlice() }) catch return error.ItemNameTooLong;
 
     const rec = try gpa.create(caisson.vault.Record);
     rec.* = .{};

@@ -2,20 +2,30 @@ const std = @import("std");
 const builtin = @import("builtin");
 const Io = std.Io;
 const caisson = @import("caisson");
+const build_options = @import("build_options");
+const sluice_client = if (build_options.enable_https) @import("sluice_client") else struct {};
+const sluice_http_wire = if (build_options.enable_https) @import("sluice_http_wire") else struct {};
+const sluice_core_io = if (build_options.enable_https) @import("sluice_core_io") else struct {};
+
+pub fn httpsEnabled() bool {
+    return build_options.enable_https;
+}
 
 pub const MAX_GRANT_RESPONSE_BYTES: usize = caisson.grant.MAX_SEALED_GRANT_BYTES + 4096;
 pub const MAX_CONTROL_RESPONSE_BYTES: usize = 64 * 1024;
-const SOCKET_IO_TIMEOUT_SECS: i64 = 5;
+const SOCKET_IO_TIMEOUT_SECS: i64 = 15;
 
 pub const Error = error{
     InvalidEndpoint,
     NonLoopbackEndpoint,
     UnsupportedTransport,
+    HttpsDisabled,
     DaemonNotFound,
     ConnectFailed,
     ProtocolError,
     Unauthorized,
     Forbidden,
+    UsernameMismatch,
     SessionLocked,
     ServerError,
     ResponseTooLarge,
@@ -30,10 +40,35 @@ pub const LoopbackEndpoint = struct {
     port: u16,
 };
 
+pub const HttpsEndpoint = struct {
+    host: []const u8,
+    port: u16 = 443,
+    base_path: []const u8 = "",
+};
+
+pub const HttpsClientOptions = struct {
+    cacert_pem_path: ?[]const u8 = null,
+    allow_loopback: bool = false,
+    allow_rfc1918: bool = false,
+    expected_spki_sha256: ?[32]u8 = null,
+    total_timeout_ms: u32 = 15_000,
+};
+
+pub const HttpHeader = struct {
+    name: []const u8,
+    value: []const u8,
+};
+
+pub const HttpMethod = enum {
+    GET,
+    POST,
+};
+
 pub const DaemonEndpoint = union(enum) {
     unix_socket: []const u8,
     named_pipe: []const u8,
     tcp_loopback: LoopbackEndpoint,
+    https: HttpsEndpoint,
 };
 
 fn parseIpv4Literal(host: []const u8) ?[4]u8 {
@@ -64,12 +99,72 @@ pub fn isValidWindowsPipePath(raw: []const u8) bool {
     return true;
 }
 
+fn isValidHttpsBasePath(path: []const u8) bool {
+    if (path.len == 0) return true;
+    if (path.len > 256 or path[0] != '/') return false;
+    var seg_start: usize = 1;
+    var i: usize = 1;
+    while (i <= path.len) : (i += 1) {
+        if (i == path.len or path[i] == '/') {
+            const seg = path[seg_start..i];
+            if (seg.len == 0) return false; // rejects `//` or trailing `/`
+            if (std.mem.eql(u8, seg, ".") or std.mem.eql(u8, seg, "..")) return false;
+            seg_start = i + 1;
+        } else {
+            const c = path[i];
+            const ok = (c >= 'a' and c <= 'z') or
+                (c >= 'A' and c <= 'Z') or
+                (c >= '0' and c <= '9') or
+                c == '-' or c == '_' or c == '.' or c == '~';
+            if (!ok) return false;
+        }
+    }
+    return true;
+}
+
+fn parseHttpsEndpoint(rest: []const u8) Error!HttpsEndpoint {
+    if (rest.len == 0) return error.InvalidEndpoint;
+    for (rest) |c| {
+        if (c <= 0x20 or c >= 0x7f or c == '@' or c == '?' or c == '#') {
+            return error.InvalidEndpoint;
+        }
+    }
+    const slash = std.mem.indexOfScalar(u8, rest, '/');
+    const authority = if (slash) |s| rest[0..s] else rest;
+    const raw_path = if (slash) |s| rest[s..] else "";
+    const base_path = std.mem.trimEnd(u8, raw_path, "/");
+    if (!isValidHttpsBasePath(base_path)) return error.InvalidEndpoint;
+
+    var host = authority;
+    var port: u16 = 443;
+    if (std.mem.indexOfScalar(u8, authority, ':')) |colon| {
+        if (std.mem.indexOfScalarPos(u8, authority, colon + 1, ':') != null) return error.InvalidEndpoint;
+        host = authority[0..colon];
+        const port_str = authority[colon + 1 ..];
+        if (port_str.len == 0) return error.InvalidEndpoint;
+        port = std.fmt.parseInt(u16, port_str, 10) catch return error.InvalidEndpoint;
+        if (port == 0) return error.InvalidEndpoint;
+    }
+
+    var norm_buf: [caisson.lease.MAX_ORIGIN_LEN]u8 = undefined;
+    _ = caisson.lease.normalizeOrigin(host, &norm_buf) catch return error.InvalidEndpoint;
+    return .{
+        .host = host,
+        .port = port,
+        .base_path = base_path,
+    };
+}
+
 /// Parses a `caisson serve` control endpoint:
 /// - `unix:///path/to/serve.sock` or `/path/to/serve.sock` or `./serve.sock` -> `.unix_socket`
 /// - `\\.\pipe\caisson-serve-...` -> `.named_pipe`
 /// - `http://127.x.y.z:port` or `127.x.y.z:port` -> `.tcp_loopback` (loopback-only; fails closed otherwise)
+/// - `https://host[:port][/base_path]` -> `.https` (outbound TLS 1.3 via Sluice when built with `-Dhttps=true`)
 pub fn parseDaemonEndpoint(raw: []const u8) Error!DaemonEndpoint {
     if (raw.len == 0) return error.InvalidEndpoint;
+    if (std.mem.startsWith(u8, raw, "https://")) {
+        return .{ .https = try parseHttpsEndpoint(raw["https://".len..]) };
+    }
     if (std.mem.startsWith(u8, raw, "unix://")) {
         const p = raw["unix://".len..];
         if (p.len == 0) return error.InvalidEndpoint;
@@ -406,21 +501,160 @@ const WinPipeClient = if (builtin.os.tag == .windows) struct {
     }
 } else struct {};
 
-const HttpResponse = struct {
+pub const HttpResponse = struct {
     status_code: u16,
     raw: []u8,
     body_offset: usize,
+    username: [caisson.vault.MAX_USERNAME_LEN]u8 = @splat(0),
+    username_len: u8 = 0,
 
-    fn body(self: *const HttpResponse) []const u8 {
+    pub fn body(self: *const HttpResponse) []const u8 {
         return self.raw[self.body_offset..];
     }
 
-    fn deinit(self: *HttpResponse, gpa: std.mem.Allocator) void {
+    pub fn usernameSlice(self: *const HttpResponse) []const u8 {
+        return self.username[0..@min(self.username_len, caisson.vault.MAX_USERNAME_LEN)];
+    }
+
+    pub fn deinit(self: *HttpResponse, gpa: std.mem.Allocator) void {
         caisson.wipe.slice(self.raw);
         gpa.free(self.raw);
         self.raw = &.{};
+        caisson.wipe.array(self.username.len, &self.username);
+        self.username_len = 0;
     }
 };
+
+fn resolveIpv4(io: Io, host: []const u8, port: u16) Error![4]u8 {
+    if (parseIpv4Literal(host)) |ip| return ip;
+    const hn = Io.net.HostName.init(host) catch return error.InvalidEndpoint;
+    var results_buf: [16]Io.net.HostName.LookupResult = undefined;
+    var q: Io.Queue(Io.net.HostName.LookupResult) = .init(&results_buf);
+    hn.lookup(io, &q, .{ .port = port, .family = .ip4 }) catch return error.ConnectFailed;
+    while (q.getOne(io)) |res| {
+        switch (res) {
+            .address => |addr| switch (addr) {
+                .ip4 => |ip4| return ip4.bytes,
+                .ip6 => {},
+            },
+            .canonical_name => {},
+        }
+    } else |_| {}
+    return error.ConnectFailed;
+}
+
+/// Sends an outbound HTTPS TLS 1.3 request via Sluice's `client` module (`requestTls13`).
+/// Returns `error.HttpsDisabled` when Caisson was built without `-Dhttps=true`.
+/// All scratch and response buffers are wiped before freeing.
+pub fn sendHttpsRequest(
+    gpa: std.mem.Allocator,
+    io: Io,
+    endpoint: HttpsEndpoint,
+    method: HttpMethod,
+    path: []const u8,
+    headers: []const HttpHeader,
+    body: []const u8,
+    max_resp_bytes: usize,
+    opts: HttpsClientOptions,
+) Error!HttpResponse {
+    if (!build_options.enable_https) return error.HttpsDisabled;
+
+    if (endpoint.host.len == 0 or endpoint.host.len > caisson.lease.MAX_ORIGIN_LEN) {
+        return error.InvalidEndpoint;
+    }
+    const ip4 = try resolveIpv4(io, endpoint.host, endpoint.port);
+
+    var host_z_buf: [caisson.lease.MAX_ORIGIN_LEN + 1]u8 = @splat(0);
+    @memcpy(host_z_buf[0..endpoint.host.len], endpoint.host);
+    host_z_buf[endpoint.host.len] = 0;
+    const host_z: [:0]const u8 = host_z_buf[0..endpoint.host.len :0];
+
+    const full_path = if (endpoint.base_path.len > 0)
+        std.fmt.allocPrint(gpa, "{s}{s}", .{ endpoint.base_path, path }) catch return error.OutOfMemory
+    else
+        gpa.dupe(u8, path) catch return error.OutOfMemory;
+    defer gpa.free(full_path);
+
+    if (headers.len > 16) return error.ProtocolError;
+    var wire_headers: [16]sluice_http_wire.Header = undefined;
+    for (headers, 0..) |h, idx| {
+        wire_headers[idx] = .{ .name = h.name, .value = h.value };
+    }
+
+    const wire_scratch_len = @max(@as(usize, 16 * 1024), body.len + 8192);
+    const wire_scratch = gpa.alloc(u8, wire_scratch_len) catch return error.OutOfMemory;
+    defer {
+        caisson.wipe.slice(wire_scratch);
+        gpa.free(wire_scratch);
+    }
+
+    const resp_buf_len = @max(@as(usize, 8192), max_resp_bytes + 8192);
+    const resp_buf = gpa.alloc(u8, resp_buf_len) catch return error.OutOfMemory;
+    defer {
+        caisson.wipe.slice(resp_buf);
+        gpa.free(resp_buf);
+    }
+
+    const sluice_method: sluice_http_wire.Method = switch (method) {
+        .GET => .GET,
+        .POST => .POST,
+    };
+
+    var authority_buf: [caisson.lease.MAX_ORIGIN_LEN + 8]u8 = undefined;
+    const host_header = if (endpoint.port == 443)
+        endpoint.host
+    else
+        std.fmt.bufPrint(&authority_buf, "{s}:{d}", .{ endpoint.host, endpoint.port }) catch return error.InvalidEndpoint;
+
+    const resp = sluice_client.requestTls13(
+        io,
+        sluice_core_io.Address{ .ip_v4 = ip4, .port = endpoint.port },
+        .{
+            .server_name = host_z,
+            .verify_peer = true,
+            .cacert_pem_path = opts.cacert_pem_path,
+            .expected_spki_sha256 = opts.expected_spki_sha256,
+            .disable_session_resumption = true,
+            .request = .{
+                .method = sluice_method,
+                .path = full_path,
+                .host = host_header,
+                .headers = wire_headers[0..headers.len],
+                .body = body,
+                .ssrf_policy = .{
+                    .allow_loopback = opts.allow_loopback,
+                    .allow_rfc1918 = opts.allow_rfc1918,
+                },
+                .enforce_ssrf = true,
+                .total_timeout_ms = opts.total_timeout_ms,
+                .max_body_bytes = max_resp_bytes,
+            },
+        },
+        wire_scratch,
+        resp_buf,
+    ) catch |err| switch (err) {
+        error.ResponseTooLarge, error.BodyTooLarge => return error.ResponseTooLarge,
+        error.TlsCoresDisabled => return error.HttpsDisabled,
+        error.SsrfBlocked => return error.Forbidden,
+        else => return error.ConnectFailed,
+    };
+
+    if (resp.body.len > max_resp_bytes) return error.ResponseTooLarge;
+    const owned_body = gpa.dupe(u8, resp.body) catch return error.OutOfMemory;
+    var out_resp: HttpResponse = .{
+        .status_code = resp.status,
+        .raw = owned_body,
+        .body_offset = 0,
+    };
+    if (resp.getHeader("x-caisson-username")) |raw_val| {
+        const trimmed = std.mem.trim(u8, raw_val, " \t");
+        if (trimmed.len > 0 and trimmed.len <= caisson.vault.MAX_USERNAME_LEN) {
+            @memcpy(out_resp.username[0..trimmed.len], trimmed);
+            out_resp.username_len = @intCast(trimmed.len);
+        }
+    }
+    return out_resp;
+}
 
 fn parseHttpResponse(raw: []u8) Error!HttpResponse {
     const sep = std.mem.indexOf(u8, raw, "\r\n\r\n") orelse return error.ProtocolError;
@@ -432,17 +666,37 @@ fn parseHttpResponse(raw: []u8) Error!HttpResponse {
     if (!std.mem.startsWith(u8, ver, "HTTP/1.")) return error.ProtocolError;
     const code_str = tok.next() orelse return error.ProtocolError;
     const code = std.fmt.parseInt(u16, code_str, 10) catch return error.ProtocolError;
-    return .{
+    var out_resp: HttpResponse = .{
         .status_code = code,
         .raw = raw,
         .body_offset = sep + 4,
     };
+    if (first_nl < head.len) {
+        var lines = std.mem.splitScalar(u8, head[first_nl + 1 ..], '\n');
+        while (lines.next()) |raw_line| {
+            const line = std.mem.trimEnd(u8, raw_line, "\r");
+            if (line.len == 0) break;
+            if (std.mem.indexOfScalar(u8, line, ':')) |colon| {
+                const name = std.mem.trim(u8, line[0..colon], " \t");
+                if (std.ascii.eqlIgnoreCase(name, "x-caisson-username")) {
+                    const val = std.mem.trim(u8, line[colon + 1 ..], " \t");
+                    if (val.len > 0 and val.len <= caisson.vault.MAX_USERNAME_LEN) {
+                        @memcpy(out_resp.username[0..val.len], val);
+                        out_resp.username_len = @intCast(val.len);
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    return out_resp;
 }
 
 fn mapHttpError(status_code: u16) Error {
     return switch (status_code) {
         401 => error.Unauthorized,
         403 => error.Forbidden,
+        409 => error.UsernameMismatch,
         503 => error.SessionLocked,
         else => error.ServerError,
     };
@@ -519,12 +773,13 @@ fn sendControlHttp(
             var chunk: [2048]u8 = undefined;
             defer caisson.wipe.array(chunk.len, &chunk);
             while (true) {
-                const n = pipe.readSome(&chunk, 5000);
+                const n = pipe.readSome(&chunk, 15_000);
                 if (n == 0) break;
                 if (out.items.len + n > max_resp_bytes) return error.ResponseTooLarge;
                 out.appendSlice(gpa, chunk[0..n]) catch return error.OutOfMemory;
             }
         },
+        .https => return error.UnsupportedTransport,
     }
 
     const owned = out.toOwnedSlice(gpa) catch return error.OutOfMemory;
@@ -535,6 +790,87 @@ fn sendControlHttp(
     return parseHttpResponse(owned);
 }
 
+fn sendControlRequest(
+    gpa: std.mem.Allocator,
+    io: Io,
+    endpoint: DaemonEndpoint,
+    method: HttpMethod,
+    path: []const u8,
+    bearer_token: ?[]const u8,
+    extra_headers: []const HttpHeader,
+    body: []const u8,
+    max_resp_bytes: usize,
+    https_opts: HttpsClientOptions,
+) Error!HttpResponse {
+    try validateBearerToken(bearer_token);
+
+    switch (endpoint) {
+        .https => |ep| {
+            var all_headers: [16]HttpHeader = undefined;
+            var hcount: usize = 0;
+            var auth_buf: [512]u8 = undefined;
+            defer caisson.wipe.array(auth_buf.len, &auth_buf);
+            if (bearer_token) |tok| {
+                const auth_val = std.fmt.bufPrint(&auth_buf, "Bearer {s}", .{tok}) catch return error.InvalidBearerToken;
+                all_headers[hcount] = .{ .name = "Authorization", .value = auth_val };
+                hcount += 1;
+            }
+            for (extra_headers) |eh| {
+                if (hcount >= all_headers.len) return error.ProtocolError;
+                all_headers[hcount] = eh;
+                hcount += 1;
+            }
+            return sendHttpsRequest(
+                gpa,
+                io,
+                ep,
+                method,
+                path,
+                all_headers[0..hcount],
+                body,
+                max_resp_bytes,
+                https_opts,
+            );
+        },
+        else => {
+            var req_list: std.ArrayList(u8) = .empty;
+            defer {
+                caisson.wipe.slice(req_list.items);
+                req_list.deinit(gpa);
+            }
+            const method_str = switch (method) {
+                .GET => "GET",
+                .POST => "POST",
+            };
+            req_list.appendSlice(gpa, method_str) catch return error.OutOfMemory;
+            req_list.appendSlice(gpa, " ") catch return error.OutOfMemory;
+            req_list.appendSlice(gpa, path) catch return error.OutOfMemory;
+            req_list.appendSlice(gpa, " HTTP/1.1\r\nHost: localhost\r\n") catch return error.OutOfMemory;
+            if (bearer_token) |tok| {
+                req_list.appendSlice(gpa, "Authorization: Bearer ") catch return error.OutOfMemory;
+                req_list.appendSlice(gpa, tok) catch return error.OutOfMemory;
+                req_list.appendSlice(gpa, "\r\n") catch return error.OutOfMemory;
+            }
+            for (extra_headers) |eh| {
+                req_list.appendSlice(gpa, eh.name) catch return error.OutOfMemory;
+                req_list.appendSlice(gpa, ": ") catch return error.OutOfMemory;
+                req_list.appendSlice(gpa, eh.value) catch return error.OutOfMemory;
+                req_list.appendSlice(gpa, "\r\n") catch return error.OutOfMemory;
+            }
+            if (body.len > 0 or method == .POST) {
+                var cl_buf: [64]u8 = undefined;
+                const cl = std.fmt.bufPrint(&cl_buf, "Content-Length: {d}\r\n", .{body.len}) catch return error.ProtocolError;
+                req_list.appendSlice(gpa, cl) catch return error.OutOfMemory;
+            }
+            req_list.appendSlice(gpa, "\r\n") catch return error.OutOfMemory;
+            if (body.len > 0) {
+                req_list.appendSlice(gpa, body) catch return error.OutOfMemory;
+            }
+            return sendControlHttp(gpa, io, endpoint, req_list.items, max_resp_bytes);
+        },
+    }
+}
+
 /// Checks `GET /healthz` on a running `caisson serve` daemon.
 pub fn healthz(
     gpa: std.mem.Allocator,
@@ -542,17 +878,17 @@ pub fn healthz(
     endpoint: DaemonEndpoint,
     bearer_token: ?[]const u8,
 ) Error!bool {
-    try validateBearerToken(bearer_token);
-    const req = if (bearer_token) |tok|
-        std.fmt.allocPrint(gpa, "GET /healthz HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {s}\r\n\r\n", .{tok}) catch return error.OutOfMemory
-    else
-        std.fmt.allocPrint(gpa, "GET /healthz HTTP/1.1\r\nHost: localhost\r\n\r\n", .{}) catch return error.OutOfMemory;
-    defer {
-        caisson.wipe.slice(req);
-        gpa.free(req);
-    }
+    return healthzWithOptions(gpa, io, endpoint, bearer_token, .{});
+}
 
-    var resp = try sendControlHttp(gpa, io, endpoint, req, MAX_CONTROL_RESPONSE_BYTES);
+pub fn healthzWithOptions(
+    gpa: std.mem.Allocator,
+    io: Io,
+    endpoint: DaemonEndpoint,
+    bearer_token: ?[]const u8,
+    https_opts: HttpsClientOptions,
+) Error!bool {
+    var resp = try sendControlRequest(gpa, io, endpoint, .GET, "/healthz", bearer_token, &.{}, "", MAX_CONTROL_RESPONSE_BYTES, https_opts);
     defer resp.deinit(gpa);
     if (resp.status_code == 200) return true;
     if (resp.status_code == 503) return false;
@@ -570,9 +906,58 @@ pub fn requestSealedGrant(
     manifest_text: []const u8,
     out_grant: *caisson.grant.LeaseGrant,
 ) Error!void {
+    return requestSealedGrantWithOptions(gpa, io, endpoint, bearer_token, manifest_text, out_grant, .{});
+}
+
+pub const GrantUsernameOut = struct {
+    buf: [caisson.vault.MAX_USERNAME_LEN]u8 = @splat(0),
+    len: u8 = 0,
+
+    pub fn slice(self: *const GrantUsernameOut) []const u8 {
+        return self.buf[0..@min(self.len, caisson.vault.MAX_USERNAME_LEN)];
+    }
+
+    pub fn deinit(self: *GrantUsernameOut) void {
+        caisson.wipe.array(self.buf.len, &self.buf);
+        self.len = 0;
+    }
+};
+
+pub fn requestSealedGrantWithOptions(
+    gpa: std.mem.Allocator,
+    io: Io,
+    endpoint: DaemonEndpoint,
+    bearer_token: ?[]const u8,
+    manifest_text: []const u8,
+    out_grant: *caisson.grant.LeaseGrant,
+    https_opts: HttpsClientOptions,
+) Error!void {
+    return requestSealedGrantForUser(gpa, io, endpoint, bearer_token, manifest_text, "", out_grant, null, https_opts);
+}
+
+/// Requests a sealed `LeaseGrant` with optional `X-Caisson-Username` account validation and
+/// returns any daemon-reported account username in `out_username` (used by `git-credential --daemon`).
+pub fn requestSealedGrantForUser(
+    gpa: std.mem.Allocator,
+    io: Io,
+    endpoint: DaemonEndpoint,
+    bearer_token: ?[]const u8,
+    manifest_text: []const u8,
+    requested_username: []const u8,
+    out_grant: *caisson.grant.LeaseGrant,
+    out_username: ?*GrantUsernameOut,
+    https_opts: HttpsClientOptions,
+) Error!void {
     out_grant.deinit();
     errdefer out_grant.deinit();
+    if (out_username) |ou| ou.deinit();
+    errdefer if (out_username) |ou| ou.deinit();
     try validateBearerToken(bearer_token);
+
+    if (requested_username.len > caisson.vault.MAX_USERNAME_LEN) return error.ProtocolError;
+    for (requested_username) |c| {
+        if (c < 0x20 or c == 0x7f) return error.ProtocolError;
+    }
 
     var eph_sk: caisson.wipe.Secret(caisson.hpke.XWing.SECRET_KEY_LEN) = .empty;
     defer eph_sk.deinit();
@@ -585,24 +970,25 @@ pub fn requestSealedGrant(
     var recip_buf: [2048]u8 = undefined;
     const recip_str = caisson.bech32.encodePqRecipient(&eph_pk, &recip_buf) catch return error.ProtocolError;
 
-    const req = if (bearer_token) |tok|
-        std.fmt.allocPrint(
-            gpa,
-            "POST /v1/grant HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {s}\r\nX-Caisson-Recipient: {s}\r\nContent-Length: {d}\r\n\r\n{s}",
-            .{ tok, recip_str, manifest_text.len, manifest_text },
-        ) catch return error.OutOfMemory
-    else
-        std.fmt.allocPrint(
-            gpa,
-            "POST /v1/grant HTTP/1.1\r\nHost: localhost\r\nX-Caisson-Recipient: {s}\r\nContent-Length: {d}\r\n\r\n{s}",
-            .{ recip_str, manifest_text.len, manifest_text },
-        ) catch return error.OutOfMemory;
-    defer {
-        caisson.wipe.slice(req);
-        gpa.free(req);
+    var extra_hdrs: [2]HttpHeader = undefined;
+    var hdr_count: usize = 1;
+    extra_hdrs[0] = .{ .name = "X-Caisson-Recipient", .value = recip_str };
+    if (requested_username.len > 0) {
+        extra_hdrs[1] = .{ .name = "X-Caisson-Username", .value = requested_username };
+        hdr_count = 2;
     }
-
-    var resp = try sendControlHttp(gpa, io, endpoint, req, MAX_GRANT_RESPONSE_BYTES);
+    var resp = try sendControlRequest(
+        gpa,
+        io,
+        endpoint,
+        .POST,
+        "/v1/grant",
+        bearer_token,
+        extra_hdrs[0..hdr_count],
+        manifest_text,
+        MAX_GRANT_RESPONSE_BYTES,
+        https_opts,
+    );
     defer resp.deinit(gpa);
     if (resp.status_code != 200) return mapHttpError(resp.status_code);
 
@@ -615,6 +1001,13 @@ pub fn requestSealedGrant(
     caisson.grant.LeaseGrant.unsealXWing(resp.body(), &eph_sk, plain_scratch, out_grant) catch {
         return error.GrantUnsealFailed;
     };
+    if (out_username) |ou| {
+        const u = resp.usernameSlice();
+        if (u.len > 0) {
+            @memcpy(ou.buf[0..u.len], u);
+            ou.len = @intCast(u.len);
+        }
+    }
 }
 
 /// Immediately revokes all active leases, tethers, and per-runner SSH signers for `runner_id`.
@@ -625,6 +1018,17 @@ pub fn revokeRunner(
     bearer_token: ?[]const u8,
     runner_id: []const u8,
 ) Error!void {
+    return revokeRunnerWithOptions(gpa, io, endpoint, bearer_token, runner_id, .{});
+}
+
+pub fn revokeRunnerWithOptions(
+    gpa: std.mem.Allocator,
+    io: Io,
+    endpoint: DaemonEndpoint,
+    bearer_token: ?[]const u8,
+    runner_id: []const u8,
+    https_opts: HttpsClientOptions,
+) Error!void {
     try validateBearerToken(bearer_token);
     if (!caisson.lease.isValidIdent(runner_id, caisson.lease.MAX_RUNNER_ID_LEN)) {
         return error.InvalidRunnerId;
@@ -632,24 +1036,7 @@ pub fn revokeRunner(
     const body = std.fmt.allocPrint(gpa, "runner={s}\n", .{runner_id}) catch return error.OutOfMemory;
     defer gpa.free(body);
 
-    const req = if (bearer_token) |tok|
-        std.fmt.allocPrint(
-            gpa,
-            "POST /v1/revoke HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {s}\r\nContent-Length: {d}\r\n\r\n{s}",
-            .{ tok, body.len, body },
-        ) catch return error.OutOfMemory
-    else
-        std.fmt.allocPrint(
-            gpa,
-            "POST /v1/revoke HTTP/1.1\r\nHost: localhost\r\nContent-Length: {d}\r\n\r\n{s}",
-            .{ body.len, body },
-        ) catch return error.OutOfMemory;
-    defer {
-        caisson.wipe.slice(req);
-        gpa.free(req);
-    }
-
-    var resp = try sendControlHttp(gpa, io, endpoint, req, MAX_CONTROL_RESPONSE_BYTES);
+    var resp = try sendControlRequest(gpa, io, endpoint, .POST, "/v1/revoke", bearer_token, &.{}, body, MAX_CONTROL_RESPONSE_BYTES, https_opts);
     defer resp.deinit(gpa);
     if (resp.status_code != 200) return mapHttpError(resp.status_code);
 }
@@ -663,6 +1050,17 @@ pub fn revokeLease(
     bearer_token: ?[]const u8,
     lease_id: *const [caisson.lease.LEASE_ID_LEN]u8,
 ) Error!void {
+    return revokeLeaseWithOptions(gpa, io, endpoint, bearer_token, lease_id, .{});
+}
+
+pub fn revokeLeaseWithOptions(
+    gpa: std.mem.Allocator,
+    io: Io,
+    endpoint: DaemonEndpoint,
+    bearer_token: ?[]const u8,
+    lease_id: *const [caisson.lease.LEASE_ID_LEN]u8,
+    https_opts: HttpsClientOptions,
+) Error!void {
     try validateBearerToken(bearer_token);
     var hex_buf: [caisson.lease.LEASE_ID_LEN * 2]u8 = undefined;
     const hex_chars = "0123456789abcdef";
@@ -673,24 +1071,7 @@ pub fn revokeLease(
     const body = std.fmt.allocPrint(gpa, "lease={s}\n", .{&hex_buf}) catch return error.OutOfMemory;
     defer gpa.free(body);
 
-    const req = if (bearer_token) |tok|
-        std.fmt.allocPrint(
-            gpa,
-            "POST /v1/revoke HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {s}\r\nContent-Length: {d}\r\n\r\n{s}",
-            .{ tok, body.len, body },
-        ) catch return error.OutOfMemory
-    else
-        std.fmt.allocPrint(
-            gpa,
-            "POST /v1/revoke HTTP/1.1\r\nHost: localhost\r\nContent-Length: {d}\r\n\r\n{s}",
-            .{ body.len, body },
-        ) catch return error.OutOfMemory;
-    defer {
-        caisson.wipe.slice(req);
-        gpa.free(req);
-    }
-
-    var resp = try sendControlHttp(gpa, io, endpoint, req, MAX_CONTROL_RESPONSE_BYTES);
+    var resp = try sendControlRequest(gpa, io, endpoint, .POST, "/v1/revoke", bearer_token, &.{}, body, MAX_CONTROL_RESPONSE_BYTES, https_opts);
     defer resp.deinit(gpa);
     if (resp.status_code != 200) return mapHttpError(resp.status_code);
 }
@@ -779,6 +1160,7 @@ pub const RevocationTether = struct {
                 try handshakePipe(&pipe, req);
                 self.win_pipe = pipe;
             },
+            .https => return error.UnsupportedTransport,
         }
 
         self.thread = std.Thread.spawn(.{}, monitorLoop, .{self}) catch {
@@ -964,4 +1346,49 @@ test "discoverDefaultEndpoint rejects symlinked or world-accessible directories 
     } else |err| {
         try std.testing.expectEqual(error.DaemonNotFound, err);
     }
+}
+
+test "parseDaemonEndpoint parses https:// endpoints and rejects userinfo, query, fragment, and traversal" {
+    const h1 = try parseDaemonEndpoint("https://vault.example.com");
+    try std.testing.expectEqualStrings("vault.example.com", h1.https.host);
+    try std.testing.expectEqual(@as(u16, 443), h1.https.port);
+    try std.testing.expectEqualStrings("", h1.https.base_path);
+
+    const h2 = try parseDaemonEndpoint("https://vault.example.com:8443/caisson/");
+    try std.testing.expectEqualStrings("vault.example.com", h2.https.host);
+    try std.testing.expectEqual(@as(u16, 8443), h2.https.port);
+    try std.testing.expectEqualStrings("/caisson", h2.https.base_path);
+
+    const h3 = try parseDaemonEndpoint("https://127.0.0.1:9443/api/v1");
+    try std.testing.expectEqualStrings("127.0.0.1", h3.https.host);
+    try std.testing.expectEqual(@as(u16, 9443), h3.https.port);
+    try std.testing.expectEqualStrings("/api/v1", h3.https.base_path);
+
+    try std.testing.expectError(error.InvalidEndpoint, parseDaemonEndpoint("https://"));
+    try std.testing.expectError(error.InvalidEndpoint, parseDaemonEndpoint("https://user@vault.example.com"));
+    try std.testing.expectError(error.InvalidEndpoint, parseDaemonEndpoint("https://vault.example.com?foo=1"));
+    try std.testing.expectError(error.InvalidEndpoint, parseDaemonEndpoint("https://vault.example.com#frag"));
+    try std.testing.expectError(error.InvalidEndpoint, parseDaemonEndpoint("https://vault.example.com/a/../b"));
+    try std.testing.expectError(error.InvalidEndpoint, parseDaemonEndpoint("https://vault.example.com//double"));
+    try std.testing.expectError(error.InvalidEndpoint, parseDaemonEndpoint("https://vault.example.com:0"));
+    try std.testing.expectError(error.InvalidEndpoint, parseDaemonEndpoint("https://vault.example.com:abc"));
+    try std.testing.expectError(error.NonLoopbackEndpoint, parseDaemonEndpoint("http://vault.example.com:443"));
+}
+
+test "https endpoint fails closed with HttpsDisabled when built without -Dhttps=true" {
+    if (build_options.enable_https) return;
+    const ep = try parseDaemonEndpoint("https://vault.example.com");
+    try std.testing.expectError(
+        error.HttpsDisabled,
+        healthz(std.testing.allocator, std.testing.io, ep, "tok-123"),
+    );
+}
+
+test "healthz returns ConnectFailed without double-free on unavailable unix socket" {
+    if (builtin.os.tag == .windows) return;
+    const ep = try parseDaemonEndpoint("/tmp/caisson-nonexistent-test-socket.sock");
+    try std.testing.expectError(
+        error.ConnectFailed,
+        healthz(std.testing.allocator, std.testing.io, ep, "test-token"),
+    );
 }

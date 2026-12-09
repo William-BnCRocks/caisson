@@ -31,6 +31,16 @@ pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
 
+    const enable_https = b.option(
+        bool,
+        "https",
+        "Enable outbound HTTPS via Sluice TLS 1.3 client (fetches lazy sluice dependency)",
+    ) orelse false;
+
+    const client_options = b.addOptions();
+    client_options.addOption(bool, "enable_https", enable_https);
+    const client_options_mod = client_options.createModule();
+
     const caisson_mod = b.addModule("caisson", .{
         .root_source_file = b.path("src/root.zig"),
         .target = target,
@@ -43,6 +53,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .imports = &.{
             .{ .name = "caisson", .module = caisson_mod },
+            .{ .name = "build_options", .module = client_options_mod },
         },
     });
 
@@ -55,9 +66,29 @@ pub fn build(b: *std.Build) void {
             .imports = &.{
                 .{ .name = "caisson", .module = caisson_mod },
                 .{ .name = "caisson_client", .module = caisson_client_mod },
+                .{ .name = "build_options", .module = client_options_mod },
             },
         }),
     });
+
+    if (enable_https) {
+        if (b.lazyDependency("sluice", .{
+            .target = target,
+            .optimize = optimize,
+            .profile = .tls,
+        })) |sluice_dep| {
+            const sluice_client = sluice_dep.module("client");
+            const sluice_http_wire = sluice_dep.module("http_wire");
+            const sluice_core_io = sluice_dep.module("core_io");
+            caisson_client_mod.addImport("sluice_client", sluice_client);
+            caisson_client_mod.addImport("sluice_http_wire", sluice_http_wire);
+            caisson_client_mod.addImport("sluice_core_io", sluice_core_io);
+            cli_exe.root_module.addImport("sluice_client", sluice_client);
+            cli_exe.root_module.addImport("sluice_http_wire", sluice_http_wire);
+            cli_exe.root_module.addImport("sluice_core_io", sluice_core_io);
+        }
+    }
+
     b.installArtifact(cli_exe);
 
     const run_cmd = b.addRunArtifact(cli_exe);
@@ -270,12 +301,16 @@ pub fn build(b: *std.Build) void {
         }),
     });
 
-    // Windows cross-compile check
+    // Windows cross-compile check (offline, zero C deps)
     const windows_target = b.resolveTargetQuery(.{
         .cpu_arch = .x86_64,
         .os_tag = .windows,
         .abi = .gnu,
     });
+    const win_options = b.addOptions();
+    win_options.addOption(bool, "enable_https", false);
+    const win_options_mod = win_options.createModule();
+
     const windows_caisson_mod = b.createModule(.{
         .root_source_file = b.path("src/root.zig"),
         .target = windows_target,
@@ -287,6 +322,7 @@ pub fn build(b: *std.Build) void {
         .optimize = .ReleaseSafe,
         .imports = &.{
             .{ .name = "caisson", .module = windows_caisson_mod },
+            .{ .name = "build_options", .module = win_options_mod },
         },
     });
     const windows_cli_exe = b.addExecutable(.{
@@ -298,6 +334,7 @@ pub fn build(b: *std.Build) void {
             .imports = &.{
                 .{ .name = "caisson", .module = windows_caisson_mod },
                 .{ .name = "caisson_client", .module = windows_caisson_client_mod },
+                .{ .name = "build_options", .module = win_options_mod },
             },
         }),
     });
