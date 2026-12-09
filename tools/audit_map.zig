@@ -67,6 +67,9 @@ fn mapSourceTarget(full_path: []const u8, default_target: []const u8) []const u8
     if (std.mem.eql(u8, full_path, "tests/oracle_age.zig")) {
         return "zig build oracle -Doracle=true";
     }
+    if (std.mem.eql(u8, full_path, "tests/mobile_pic_probe.zig")) {
+        return "zig build check-mobile-pic";
+    }
     if (std.mem.eql(u8, full_path, "src/otp.zig")) {
         return "zig build test-otp";
     }
