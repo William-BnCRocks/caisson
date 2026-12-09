@@ -64,13 +64,21 @@ pub fn makeChunkNonce(chunk_index: u64, is_final: bool) [AEAD_NONCE_LEN]u8 {
 }
 
 /// Returns the exact encrypted STREAM payload byte length (including the 16-byte nonce)
-/// for a plaintext of length `plaintext_len`.
-pub fn encryptedPayloadLen(plaintext_len: usize) Error!usize {
+/// for a plaintext of length `plaintext_len` chunked into `chunk_size`-byte frames.
+/// Rejects `chunk_size == 0` with `error.InvalidChunkSize` and arithmetic overflow with `error.StreamTooLong`.
+pub fn maxCipherLen(plaintext_len: usize, chunk_size: usize) Error!usize {
+    if (chunk_size == 0) return error.InvalidChunkSize;
     if (plaintext_len == 0) return NONCE_LEN + TAG_LEN;
-    const num_chunks = (plaintext_len - 1) / CHUNK_SIZE + 1;
+    const num_chunks = (plaintext_len - 1) / chunk_size + 1;
     const tags_len = std.math.mul(usize, num_chunks, TAG_LEN) catch return error.StreamTooLong;
     const body_len = std.math.add(usize, plaintext_len, tags_len) catch return error.StreamTooLong;
     return std.math.add(usize, NONCE_LEN, body_len) catch return error.StreamTooLong;
+}
+
+/// Returns the exact encrypted STREAM payload byte length (including the 16-byte nonce)
+/// for a plaintext of length `plaintext_len` using the standard 64 KiB C2SP age chunk size.
+pub fn encryptedPayloadLen(plaintext_len: usize) Error!usize {
+    return maxCipherLen(plaintext_len, CHUNK_SIZE);
 }
 
 /// Validates a complete STREAM payload length (including the 16-byte nonce) and returns
@@ -436,4 +444,28 @@ test "STREAM rejects uninitialized/finished use, truncation, reordering, and non
     var chunk0_pt: [CHUNK_SIZE]u8 = @splat(0xee);
     try std.testing.expectError(error.AuthenticationFailed, dec.decryptChunk(&chunk0_ct, true, &chunk0_pt));
     try std.testing.expect(wipe.isAllZero(&chunk0_pt));
+}
+
+test "maxCipherLen computes exact chunked STREAM overhead and rejects zero chunk size or overflow" {
+    try std.testing.expectError(error.InvalidChunkSize, maxCipherLen(0, 0));
+    try std.testing.expectError(error.InvalidChunkSize, maxCipherLen(1024, 0));
+
+    try std.testing.expectEqual(@as(usize, NONCE_LEN + TAG_LEN), try maxCipherLen(0, CHUNK_SIZE));
+    try std.testing.expectEqual(@as(usize, NONCE_LEN + TAG_LEN), try maxCipherLen(0, 4096));
+
+    try std.testing.expectEqual(
+        try encryptedPayloadLen(CHUNK_SIZE),
+        try maxCipherLen(CHUNK_SIZE, CHUNK_SIZE),
+    );
+    try std.testing.expectEqual(
+        try encryptedPayloadLen(CHUNK_SIZE + 1),
+        try maxCipherLen(CHUNK_SIZE + 1, CHUNK_SIZE),
+    );
+
+    try std.testing.expectEqual(@as(usize, NONCE_LEN + 4096 + TAG_LEN), try maxCipherLen(4096, 4096));
+    try std.testing.expectEqual(@as(usize, NONCE_LEN + 4097 + 2 * TAG_LEN), try maxCipherLen(4097, 4096));
+    try std.testing.expectEqual(@as(usize, NONCE_LEN + 100 + 100 * TAG_LEN), try maxCipherLen(100, 1));
+
+    try std.testing.expectError(error.StreamTooLong, maxCipherLen(std.math.maxInt(usize), 1));
+    try std.testing.expectError(error.StreamTooLong, maxCipherLen(std.math.maxInt(usize), CHUNK_SIZE));
 }
