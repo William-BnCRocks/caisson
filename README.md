@@ -13,7 +13,7 @@ Instead of leaving plaintext `.env` files on disk, shelling out to external encr
 
 ## Status & Requirements
 
-Release `v0.4.0` (post-quantum `age` v1.3 kernel, blind-blob vault, action capsules, sans-IO capability broker, Unified Capability Lease Engine, Argon2id-wrapped ephemeral sessions with zero master-key residency, in-process OpenSSH agent & short-lived cert signer, custody-only OS-ACL `caisson serve` daemon with ephemeral X-Wing sealed `LeaseGrant` & live revocation tether, `caisson exec --daemon`, embeddable multi-recipient blind-blob `sealForRecipients`/`unsealForRecipient`/`rekeyForRecipients` API, and optional `caisson_client` Zig module). Requires **Zig 0.17.1+**.
+Release `v0.4.1` (post-quantum `age` v1.3 kernel, blind-blob vault, action capsules, sans-IO capability broker, Unified Capability Lease Engine, Argon2id-wrapped ephemeral sessions with zero master-key residency, in-process OpenSSH agent & short-lived cert signer, custody-only OS-ACL `caisson serve` daemon with ephemeral X-Wing sealed `LeaseGrant` & live revocation tether, `caisson exec --daemon`, embeddable multi-recipient blind-blob `sealForRecipients`/`unsealForRecipient`/`rekeyForRecipients` API, pure-Zig sans-IO GitHub App RS256 JWT signer & token codec, optional `-Dhttps=true` Sluice HTTPS transport in `caisson_client`, `caisson serve` GitHub App installation-token minting, and `caisson git-credential --daemon`). Requires **Zig 0.17.1+**.
 
 ## Quick Start
 
@@ -50,6 +50,7 @@ const opened = try caisson.bundle.unsealXWing(sealed, &secret_key, pt_buf);
 2. **v0.2.0:** Content-addressed blind-blob vault, OTP, revocable action capsules, sans-IO capability broker, and single-shot `caisson proxy` CLI with local Bitwarden/1Password adapters.
 3. **v0.3.0:** Pure-Zig Argon2id identity wrapping & ephemeral session keypairs (zero master-key residency), sans-IO Unified Capability Lease Engine (`ephemeral_token`, `brokered_origin`, `signing_handle`, `external_local_only`), in-process OpenSSH agent & short-lived Ed25519 cert signer, single-binary `caisson exec` / `caisson git-credential` (POSIX + Windows Named Pipe/Job Object), and optional loopback `caisson serve` daemon.
 4. **v0.4.0:** Custody-only OS-ACL `caisson serve` daemon (`AF_UNIX` `0700` / Windows owner-DACL Named Pipe), sans-IO ephemeral X-Wing sealed `LeaseGrant` (`src/grant.zig`), live `/v1/tether` revocation stream & per-runner SSH signing listeners, `caisson exec --daemon`, embeddable multi-recipient blind-blob envelope API (`src/envelope.zig`), and optional `caisson_client` Zig module.
+5. **v0.4.1:** Pure-Zig sans-IO GitHub App RS256 JWT signer & installation-token codec (`src/github_app.zig`), optional `-Dhttps=true` Sluice HTTPS daemon transport in `caisson_client`, `caisson serve` GitHub App token minting on `POST /v1/grant`, and `caisson git-credential --daemon` for local or HTTPS remote daemon workflows.
 
 ## Vault Rekey & Key Rotation Guarantees
 
