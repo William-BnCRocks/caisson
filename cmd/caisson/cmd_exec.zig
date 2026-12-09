@@ -1823,6 +1823,9 @@ pub fn runGitCredential(
         // Safe no-op: never persist plaintext credentials to disk.
         return;
     }
+    if (!daemon_mode and vault_dir == null) {
+        return error.MissingVaultDir;
+    }
 
     const owned_input: ?[]u8 = if (stdin_override == null)
         try store.readStreamBoundedWiping(gpa, io, Io.File.stdin(), MAX_GIT_CRED_INPUT_BYTES)
@@ -1874,7 +1877,26 @@ pub fn runGitCredential(
             grant.deinit();
             gpa.destroy(grant);
         }
-        try caisson_client.requestSealedGrant(gpa, io, endpoint, bearer_slice, manifest_text, grant);
+        var grant_user: caisson_client.GrantUsernameOut = .{};
+        defer grant_user.deinit();
+        const req_user = req.usernameSlice();
+        caisson_client.requestSealedGrantForUser(
+            gpa,
+            io,
+            endpoint,
+            bearer_slice,
+            manifest_text,
+            req_user,
+            grant,
+            &grant_user,
+            .{},
+        ) catch |err| {
+            if (err == error.UsernameMismatch) {
+                // Do not return another account's credential; let Git try other helpers.
+                return;
+            }
+            return err;
+        };
         defer {
             for (grant.entrySlice()) |*ge| {
                 caisson_client.revokeLease(gpa, io, endpoint, bearer_slice, &ge.lease_id) catch {};
@@ -1885,8 +1907,13 @@ pub fn runGitCredential(
         if (ge.kind != .ephemeral_token) return error.InvalidCredentialResponse;
         if (!std.mem.eql(u8, ge.itemNameSlice(), item_name)) return error.InvalidCredentialResponse;
 
-        const req_user = req.usernameSlice();
-        const username = if (req_user.len > 0) req_user else "x-access-token";
+        const rec_user = grant_user.slice();
+        const username = if (rec_user.len > 0)
+            rec_user
+        else if (req_user.len > 0)
+            req_user
+        else
+            "x-access-token";
 
         var out_buf: [caisson.grant.MAX_SECRET_LEN + 512]u8 = undefined;
         defer caisson.wipe.array(out_buf.len, &out_buf);
