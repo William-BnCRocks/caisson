@@ -8,7 +8,8 @@ const sluice_http_wire = if (build_options.enable_https) @import("sluice_http_wi
 const sluice_core_io = if (build_options.enable_https) @import("sluice_core_io") else struct {};
 
 pub fn httpsEnabled() bool {
-    return build_options.enable_https;
+    if (!build_options.enable_https) return false;
+    return @typeInfo(sluice_client.TlsClientConnection).@"struct".fields.len > 0;
 }
 
 pub const MAX_GRANT_RESPONSE_BYTES: usize = caisson.grant.MAX_SEALED_GRANT_BYTES + 4096;
