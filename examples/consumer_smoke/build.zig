@@ -9,10 +9,10 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
-    const caisson_client_mod = caisson_build.createClientModule(b, caisson_dep, .{
-        .target = target,
-        .optimize = optimize,
-    });
+    const caisson_client_mod = caisson_build.createClientModule(b, caisson_dep, .{});
+    const caisson_client_mod_again = caisson_build.createClientModule(b, caisson_dep, .{});
+    std.debug.assert(caisson_client_mod == caisson_client_mod_again);
+    std.debug.assert(caisson_client_mod == caisson_dep.module("caisson_client"));
 
     const exe = b.addExecutable(.{
         .name = "consumer_smoke",

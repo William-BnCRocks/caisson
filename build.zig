@@ -18,7 +18,7 @@ pub const SluiceModules = struct {
     core_io: *std.Build.Module,
 
     /// Extracts the required Sluice modules from a parent project's `sluice` dependency
-    /// built with `.profile = .tls`.
+    /// built with `.profile = .tls` (or `.h2`/`.full`).
     pub fn fromDependency(sluice_dep: *std.Build.Dependency) SluiceModules {
         return .{
             .client = sluice_dep.module("client"),
@@ -28,12 +28,12 @@ pub const SluiceModules = struct {
     }
 };
 
-/// Options for constructing a `caisson_client` module in a parent Zig project.
+/// Options for configuring the `caisson_client` module in a parent Zig project.
 pub const ClientModuleOptions = struct {
-    target: std.Build.ResolvedTarget,
-    optimize: std.builtin.OptimizeMode,
     /// Pass the parent's own Sluice modules to share a single Sluice/TLS build
     /// instead of fetching a second copy through Caisson's lazy dependency.
+    /// When `null`, returns `caisson_dep.module("caisson_client")` unchanged
+    /// (preserving whatever `.https` setting `caisson_dep` was configured with).
     sluice: ?SluiceModules = null,
 };
 
@@ -43,26 +43,29 @@ fn attachSluiceImports(mod: *std.Build.Module, sluice: SluiceModules) void {
     mod.addImport("sluice_core_io", sluice.core_io);
 }
 
-/// Creates a `caisson_client` module backed by `caisson_dep`, optionally injecting
-/// the parent project's own Sluice modules to avoid duplicate Sluice/TLS builds.
+/// Returns the shared `caisson_client` module from `caisson_dep`, optionally
+/// injecting the parent project's own Sluice modules so the build shares a single
+/// Sluice/TLS graph and never creates duplicate `caisson_client` module roots.
 pub fn createClientModule(
     b: *std.Build,
     caisson_dep: *std.Build.Dependency,
     opts: ClientModuleOptions,
 ) *std.Build.Module {
-    const client_options = b.addOptions();
-    client_options.addOption(bool, "enable_https", opts.sluice != null);
-
-    const mod = b.createModule(.{
-        .root_source_file = caisson_dep.path("client/caisson_client.zig"),
-        .target = opts.target,
-        .optimize = opts.optimize,
-        .imports = &.{
-            .{ .name = "caisson", .module = caisson_dep.module("caisson") },
-            .{ .name = "build_options", .module = client_options.createModule() },
-        },
-    });
-    if (opts.sluice) |s| attachSluiceImports(mod, s);
+    const mod = caisson_dep.module("caisson_client");
+    if (opts.sluice) |s| {
+        if (mod.import_table.get("sluice_client")) |existing_client| {
+            const existing_wire = mod.import_table.get("sluice_http_wire");
+            const existing_io = mod.import_table.get("sluice_core_io");
+            if (existing_client != s.client or existing_wire != s.http_wire or existing_io != s.core_io) {
+                @panic("caisson.createClientModule called with conflicting Sluice modules on the same caisson dependency");
+            }
+            return mod;
+        }
+        const client_options = b.addOptions();
+        client_options.addOption(bool, "enable_https", true);
+        mod.addImport("build_options", client_options.createModule());
+        attachSluiceImports(mod, s);
+    }
     return mod;
 }
 
