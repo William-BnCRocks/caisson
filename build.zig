@@ -11,6 +11,61 @@ comptime {
     }
 }
 
+/// Sluice module triplet required when enabling HTTPS transport in `caisson_client`.
+pub const SluiceModules = struct {
+    client: *std.Build.Module,
+    http_wire: *std.Build.Module,
+    core_io: *std.Build.Module,
+
+    /// Extracts the required Sluice modules from a parent project's `sluice` dependency
+    /// built with `.profile = .tls`.
+    pub fn fromDependency(sluice_dep: *std.Build.Dependency) SluiceModules {
+        return .{
+            .client = sluice_dep.module("client"),
+            .http_wire = sluice_dep.module("http_wire"),
+            .core_io = sluice_dep.module("core_io"),
+        };
+    }
+};
+
+/// Options for constructing a `caisson_client` module in a parent Zig project.
+pub const ClientModuleOptions = struct {
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+    /// Pass the parent's own Sluice modules to share a single Sluice/TLS build
+    /// instead of fetching a second copy through Caisson's lazy dependency.
+    sluice: ?SluiceModules = null,
+};
+
+fn attachSluiceImports(mod: *std.Build.Module, sluice: SluiceModules) void {
+    mod.addImport("sluice_client", sluice.client);
+    mod.addImport("sluice_http_wire", sluice.http_wire);
+    mod.addImport("sluice_core_io", sluice.core_io);
+}
+
+/// Creates a `caisson_client` module backed by `caisson_dep`, optionally injecting
+/// the parent project's own Sluice modules to avoid duplicate Sluice/TLS builds.
+pub fn createClientModule(
+    b: *std.Build,
+    caisson_dep: *std.Build.Dependency,
+    opts: ClientModuleOptions,
+) *std.Build.Module {
+    const client_options = b.addOptions();
+    client_options.addOption(bool, "enable_https", opts.sluice != null);
+
+    const mod = b.createModule(.{
+        .root_source_file = caisson_dep.path("client/caisson_client.zig"),
+        .target = opts.target,
+        .optimize = opts.optimize,
+        .imports = &.{
+            .{ .name = "caisson", .module = caisson_dep.module("caisson") },
+            .{ .name = "build_options", .module = client_options.createModule() },
+        },
+    });
+    if (opts.sluice) |s| attachSluiceImports(mod, s);
+    return mod;
+}
+
 fn addFileTestRun(
     b: *std.Build,
     path: []const u8,
@@ -77,12 +132,7 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
             .profile = .tls,
         })) |sluice_dep| {
-            const sluice_client = sluice_dep.module("client");
-            const sluice_http_wire = sluice_dep.module("http_wire");
-            const sluice_core_io = sluice_dep.module("core_io");
-            caisson_client_mod.addImport("sluice_client", sluice_client);
-            caisson_client_mod.addImport("sluice_http_wire", sluice_http_wire);
-            caisson_client_mod.addImport("sluice_core_io", sluice_core_io);
+            attachSluiceImports(caisson_client_mod, SluiceModules.fromDependency(sluice_dep));
         }
     }
 
