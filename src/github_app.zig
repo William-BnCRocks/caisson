@@ -14,8 +14,8 @@ pub const MAX_JWT_TTL_SECONDS: u64 = 600;
 pub const MAX_JWT_LEN: usize = 1024;
 pub const MAX_REPO_COUNT: usize = 32;
 pub const MAX_REPO_NAME_LEN: usize = 100;
-pub const MAX_TOKEN_LEN: usize = 512;
-pub const MAX_RESPONSE_JSON_BYTES: usize = 65536;
+pub const MAX_TOKEN_LEN: usize = 2048;
+pub const MAX_RESPONSE_JSON_BYTES: usize = 262144;
 pub const MAX_JSON_NESTING: usize = 16;
 
 /// ASN.1 OID for rsaEncryption (1.2.840.113549.1.1.1).
@@ -63,17 +63,31 @@ pub const RsaPrivateKey = struct {
     n_len: u16 = 0,
     e_buf: [MAX_EXPONENT_BYTES]u8 = @splat(0),
     e_len: u8 = 0,
-    d_buf: [MAX_RSA_BYTES]u8 = @splat(0),
+    /// Private exponent right-aligned to `n_len` bytes inside a redacted `wipe.Secret`
+    /// so `{any}` formatting cannot expose raw key material and signing runs over the
+    /// full modulus length.
+    d: wipe.Secret(MAX_RSA_BYTES) = .empty,
     d_len: u16 = 0,
 
     pub fn deinit(self: *RsaPrivateKey) void {
         wipe.array(MAX_RSA_BYTES, &self.n_buf);
         wipe.array(MAX_EXPONENT_BYTES, &self.e_buf);
-        wipe.array(MAX_RSA_BYTES, &self.d_buf);
+        self.d.deinit();
         self.n_len = 0;
         self.e_len = 0;
         self.d_len = 0;
         self.loaded = false;
+    }
+
+    /// Runtime validation enforced even in ReleaseFast builds so malformed or
+    /// manually constructed key structs cannot bypass buffer bounds.
+    pub fn validate(self: *const RsaPrivateKey) Error!void {
+        if (!self.loaded) return error.InvalidKey;
+        if (self.n_len < MIN_RSA_BYTES or self.n_len > MAX_RSA_BYTES) return error.InvalidKey;
+        if (self.e_len < 1 or self.e_len > MAX_EXPONENT_BYTES) return error.InvalidKey;
+        if (self.d_len < 1 or self.d_len > self.n_len) return error.InvalidKey;
+        if ((self.n_buf[self.n_len - 1] & 1) == 0) return error.InvalidKey;
+        if ((self.e_buf[self.e_len - 1] & 1) == 0) return error.InvalidKey;
     }
 
     pub fn assertInvariants(self: *const RsaPrivateKey) void {
@@ -102,7 +116,7 @@ pub const RsaPrivateKey = struct {
 
     pub fn privateExponent(self: *const RsaPrivateKey) []const u8 {
         self.assertInvariants();
-        return self.d_buf[0..self.d_len];
+        return self.d.asSlice()[0..self.d_len];
     }
 
     pub fn modulusLen(self: *const RsaPrivateKey) usize {
@@ -234,14 +248,19 @@ pub fn parsePkcs1Der(der: []const u8, out: *RsaPrivateKey) Error!void {
     out.n_len = @intCast(n.len);
     @memcpy(out.e_buf[0..e.len], e);
     out.e_len = @intCast(e.len);
-    @memcpy(out.d_buf[0..d.len], d);
-    out.d_len = @intCast(d.len);
+
+    // Right-align `d` to `n.len` zero-padded bytes so signing runs over a constant
+    // full-modulus exponent length regardless of leading zero bytes in `d`.
+    const d_pad = n.len - d.len;
+    @memcpy(out.d.asMutSlice()[d_pad..n.len], d);
+    out.d_len = @intCast(n.len);
+
     out.loaded = true;
     out.assertInvariants();
 }
 
 /// Parses an unencrypted PKCS#8 PrivateKeyInfo DER structure (rsaEncryption OID)
-/// in place into `out`.
+/// in place into `out`. Accepts the optional RFC 5208 `[0]` attributes field.
 pub fn parsePkcs8Der(der: []const u8, out: *RsaPrivateKey) Error!void {
     out.deinit();
     errdefer out.deinit();
@@ -264,6 +283,10 @@ pub fn parsePkcs8Der(der: []const u8, out: *RsaPrivateKey) Error!void {
     try alg.expectAtEnd();
 
     const pkcs1_der = try seq.readTlv(0x04);
+    // Optional RFC 5208 Section 5 `attributes [0] IMPLICIT Attributes`.
+    if (seq.pos < seq.bytes.len and seq.bytes[seq.pos] == 0xa0) {
+        _ = try seq.readTlv(0xa0);
+    }
     try seq.expectAtEnd();
 
     try parsePkcs1Der(pkcs1_der, out);
@@ -286,9 +309,11 @@ pub fn parsePem(pem: []const u8, out: *RsaPrivateKey) Error!void {
     var body: []const u8 = undefined;
 
     if (std.mem.startsWith(u8, trimmed, PEM_PKCS1_BEGIN) and std.mem.endsWith(u8, trimmed, PEM_PKCS1_END)) {
+        if (trimmed.len < PEM_PKCS1_BEGIN.len + PEM_PKCS1_END.len) return error.InvalidPem;
         is_pkcs8 = false;
         body = trimmed[PEM_PKCS1_BEGIN.len .. trimmed.len - PEM_PKCS1_END.len];
     } else if (std.mem.startsWith(u8, trimmed, PEM_PKCS8_BEGIN) and std.mem.endsWith(u8, trimmed, PEM_PKCS8_END)) {
+        if (trimmed.len < PEM_PKCS8_BEGIN.len + PEM_PKCS8_END.len) return error.InvalidPem;
         is_pkcs8 = true;
         body = trimmed[PEM_PKCS8_BEGIN.len .. trimmed.len - PEM_PKCS8_END.len];
     } else {
@@ -334,12 +359,11 @@ pub fn signPkcs1v15Sha256(
     message: []const u8,
     out_sig: []u8,
 ) Error![]u8 {
-    if (!key.loaded) return error.InvalidKey;
+    try key.validate();
     key.assertInvariants();
 
-    const em_len = key.modulusLen();
+    const em_len: usize = key.n_len;
     if (out_sig.len < em_len) return error.BufferTooSmall;
-    std.debug.assert(em_len >= MIN_RSA_BYTES and em_len <= MAX_RSA_BYTES);
 
     var digest: [32]u8 = undefined;
     defer wipe.array(32, &digest);
@@ -349,7 +373,7 @@ pub fn signPkcs1v15Sha256(
     defer wipe.array(MAX_RSA_BYTES, &em);
 
     const t_len = SHA256_DIGEST_INFO_PREFIX.len + digest.len;
-    std.debug.assert(em_len >= t_len + 11);
+    if (em_len < t_len + 11 or em_len > MAX_RSA_BYTES) return error.InvalidKey;
     const ps_len = em_len - t_len - 3;
 
     em[0] = 0x00;
@@ -398,7 +422,7 @@ pub fn mintAppJwt(
     exp_unix: u64,
     out_buf: []u8,
 ) Error![]u8 {
-    if (!key.loaded) return error.InvalidKey;
+    try key.validate();
     key.assertInvariants();
     if (!isValidAppId(app_id)) return error.InvalidAppId;
     if (exp_unix <= iat_unix) return error.InvalidTimestamp;
@@ -413,7 +437,7 @@ pub fn mintAppJwt(
     ) catch return error.BufferTooSmall;
 
     const payload_b64_len = std.base64.url_safe_no_pad.Encoder.calcSize(payload_json.len);
-    const sig_raw_len = key.modulusLen();
+    const sig_raw_len: usize = key.n_len;
     const sig_b64_len = std.base64.url_safe_no_pad.Encoder.calcSize(sig_raw_len);
     const signing_input_len = JWT_RS256_HEADER_B64.len + 1 + payload_b64_len;
     const total_len = signing_input_len + 1 + sig_b64_len;
@@ -499,16 +523,21 @@ pub const InstallationTokenRequest = struct {
         }
     }
 
-    pub fn repoAt(self: *const InstallationTokenRequest, index: usize) []const u8 {
-        std.debug.assert(index < self.repo_count);
-        return self.repos[index][0..self.repo_lens[index]];
+    /// Returns the repository name at `index`, or `null` if `index`, `repo_count`,
+    /// or `repo_lens[index]` is out of bounds. Safe in ReleaseFast builds.
+    pub fn repoAt(self: *const InstallationTokenRequest, index: usize) ?[]const u8 {
+        if (self.repo_count > MAX_REPO_COUNT or index >= self.repo_count) return null;
+        const len: usize = self.repo_lens[index];
+        if (len == 0 or len > MAX_REPO_NAME_LEN) return null;
+        return self.repos[index][0..len];
     }
 
     pub fn addRepo(self: *InstallationTokenRequest, name: []const u8) Error!void {
-        self.assertInvariants();
+        if (self.repo_count > MAX_REPO_COUNT) return error.TooManyRepositories;
         if (!isValidRepoName(name)) return error.InvalidRepositoryName;
         for (0..self.repo_count) |i| {
-            if (std.mem.eql(u8, self.repoAt(i), name)) return error.DuplicateRepository;
+            const existing = self.repoAt(i) orelse return error.InvalidRepositoryName;
+            if (std.mem.eql(u8, existing, name)) return error.DuplicateRepository;
         }
         if (self.repo_count >= MAX_REPO_COUNT) return error.TooManyRepositories;
         @memcpy(self.repos[self.repo_count][0..name.len], name);
@@ -553,21 +582,26 @@ fn appendPermission(
 }
 
 /// Formats the JSON request body for `POST /app/installations/{id}/access_tokens`.
-/// Fails closed if `installation_id == 0`, `repo_count == 0`, or all permissions are `.none`.
+/// Fails closed if `installation_id == 0`, `repo_count == 0`, `repo_count > MAX_REPO_COUNT`,
+/// any repository name is invalid or duplicated, or all permissions are `.none`.
 pub fn formatInstallationTokenRequestJson(
     req: *const InstallationTokenRequest,
     out_buf: []u8,
 ) Error![]u8 {
-    req.assertInvariants();
     if (req.installation_id == 0) return error.InvalidInstallationId;
     if (req.repo_count == 0) return error.EmptyRepositoryScope;
+    if (req.repo_count > MAX_REPO_COUNT) return error.TooManyRepositories;
     if (!req.permissions.hasAny()) return error.EmptyPermissions;
 
     var pos: usize = 0;
     try appendSlice(out_buf, &pos, "{\"repositories\":[");
     for (0..req.repo_count) |i| {
-        const name = req.repoAt(i);
+        const name = req.repoAt(i) orelse return error.InvalidRepositoryName;
         if (!isValidRepoName(name)) return error.InvalidRepositoryName;
+        for (0..i) |j| {
+            const prev = req.repoAt(j) orelse return error.InvalidRepositoryName;
+            if (std.mem.eql(u8, prev, name)) return error.DuplicateRepository;
+        }
         if (i > 0) try appendSlice(out_buf, &pos, ",");
         try appendSlice(out_buf, &pos, "\"");
         try appendSlice(out_buf, &pos, name);
@@ -672,6 +706,23 @@ pub fn parseRfc3339Utc(ts: []const u8) Error!u64 {
         @as(u64, second);
 }
 
+fn parseHex4(hex: []const u8) Error!u16 {
+    if (hex.len != 4) return error.InvalidResponse;
+    var acc: u16 = 0;
+    for (hex) |ch| {
+        const nibble: u16 = if (ch >= '0' and ch <= '9')
+            ch - '0'
+        else if (ch >= 'a' and ch <= 'f')
+            ch - 'a' + 10
+        else if (ch >= 'A' and ch <= 'F')
+            ch - 'A' + 10
+        else
+            return error.InvalidResponse;
+        acc = (acc << 4) | nibble;
+    }
+    return acc;
+}
+
 const JsonScanner = struct {
     src: []const u8,
     pos: usize = 0,
@@ -715,9 +766,8 @@ const JsonScanner = struct {
                     't' => '\t',
                     'u' => blk: {
                         if (self.pos + 4 > self.src.len) return error.InvalidResponse;
-                        const hex = self.src[self.pos .. self.pos + 4];
+                        const cp = try parseHex4(self.src[self.pos .. self.pos + 4]);
                         self.pos += 4;
-                        const cp = std.fmt.parseInt(u16, hex, 16) catch return error.InvalidResponse;
                         if (cp > 0x7f) return error.InvalidResponse;
                         break :blk @intCast(cp);
                     },
@@ -750,8 +800,7 @@ const JsonScanner = struct {
                     '"', '\\', '/', 'b', 'f', 'n', 'r', 't' => {},
                     'u' => {
                         if (self.pos + 4 > self.src.len) return error.InvalidResponse;
-                        _ = std.fmt.parseInt(u16, self.src[self.pos .. self.pos + 4], 16) catch
-                            return error.InvalidResponse;
+                        _ = try parseHex4(self.src[self.pos .. self.pos + 4]);
                         self.pos += 4;
                     },
                     else => return error.InvalidResponse,
@@ -759,6 +808,51 @@ const JsonScanner = struct {
             }
         }
         return error.InvalidResponse;
+    }
+
+    fn skipNumber(self: *JsonScanner) Error!void {
+        // RFC 8259 Section 6: number = [ minus ] int [ frac ] [ exp ]
+        if (self.pos < self.src.len and self.src[self.pos] == '-') {
+            self.pos += 1;
+        }
+        if (self.pos >= self.src.len) return error.InvalidResponse;
+
+        if (self.src[self.pos] == '0') {
+            self.pos += 1;
+            if (self.pos < self.src.len and self.src[self.pos] >= '0' and self.src[self.pos] <= '9') {
+                return error.InvalidResponse; // leading zero not allowed
+            }
+        } else if (self.src[self.pos] >= '1' and self.src[self.pos] <= '9') {
+            self.pos += 1;
+            while (self.pos < self.src.len and self.src[self.pos] >= '0' and self.src[self.pos] <= '9') {
+                self.pos += 1;
+            }
+        } else {
+            return error.InvalidResponse;
+        }
+
+        if (self.pos < self.src.len and self.src[self.pos] == '.') {
+            self.pos += 1;
+            if (self.pos >= self.src.len or self.src[self.pos] < '0' or self.src[self.pos] > '9') {
+                return error.InvalidResponse;
+            }
+            while (self.pos < self.src.len and self.src[self.pos] >= '0' and self.src[self.pos] <= '9') {
+                self.pos += 1;
+            }
+        }
+
+        if (self.pos < self.src.len and (self.src[self.pos] == 'e' or self.src[self.pos] == 'E')) {
+            self.pos += 1;
+            if (self.pos < self.src.len and (self.src[self.pos] == '+' or self.src[self.pos] == '-')) {
+                self.pos += 1;
+            }
+            if (self.pos >= self.src.len or self.src[self.pos] < '0' or self.src[self.pos] > '9') {
+                return error.InvalidResponse;
+            }
+            while (self.pos < self.src.len and self.src[self.pos] >= '0' and self.src[self.pos] <= '9') {
+                self.pos += 1;
+            }
+        }
     }
 
     fn skipPrimitive(self: *JsonScanner) Error!void {
@@ -781,19 +875,7 @@ const JsonScanner = struct {
             return;
         }
         if (ch == '-' or (ch >= '0' and ch <= '9')) {
-            const start = self.pos;
-            if (self.src[self.pos] == '-') self.pos += 1;
-            if (self.pos >= self.src.len or self.src[self.pos] < '0' or self.src[self.pos] > '9') {
-                return error.InvalidResponse;
-            }
-            while (self.pos < self.src.len) {
-                const c = self.src[self.pos];
-                const num_char = (c >= '0' and c <= '9') or c == '.' or c == 'e' or c == 'E' or c == '+' or c == '-';
-                if (!num_char) break;
-                self.pos += 1;
-            }
-            if (self.pos == start) return error.InvalidResponse;
-            return;
+            return self.skipNumber();
         }
         return error.InvalidResponse;
     }
@@ -881,6 +963,9 @@ pub fn parseInstallationTokenResponseJson(
     errdefer out.deinit();
 
     if (json_bytes.len == 0 or json_bytes.len > MAX_RESPONSE_JSON_BYTES) {
+        return error.InvalidResponse;
+    }
+    if (!std.unicode.utf8ValidateSlice(json_bytes)) {
         return error.InvalidResponse;
     }
 
@@ -1016,6 +1101,7 @@ test "parsePem loads PKCS#1 and PKCS#8 equivalently and mintAppJwt verifies with
     defer k1.deinit();
     try parsePem(TEST_RSA_PKCS1_PEM, &k1);
     try std.testing.expectEqual(@as(usize, 256), k1.modulusLen());
+    try std.testing.expectEqual(@as(usize, 256), k1.privateExponent().len);
 
     var k8: RsaPrivateKey = .{};
     defer k8.deinit();
@@ -1023,6 +1109,22 @@ test "parsePem loads PKCS#1 and PKCS#8 equivalently and mintAppJwt verifies with
     try std.testing.expectEqualSlices(u8, k1.modulus(), k8.modulus());
     try std.testing.expectEqualSlices(u8, k1.publicExponent(), k8.publicExponent());
     try std.testing.expectEqualSlices(u8, k1.privateExponent(), k8.privateExponent());
+
+    // Redaction check: both `{f}` and `{any}` must omit private exponent bytes.
+    var fmt_buf: [8192]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        "<redacted:rsa_private_key>",
+        try std.fmt.bufPrint(&fmt_buf, "{f}", .{&k8}),
+    );
+    const any_rendered = try std.fmt.bufPrint(&fmt_buf, "{any}", .{k8});
+    var d_prefix_buf: [64]u8 = undefined;
+    const d_prefix = try std.fmt.bufPrint(&d_prefix_buf, "{d}, {d}, {d}, {d}", .{
+        k8.privateExponent()[0],
+        k8.privateExponent()[1],
+        k8.privateExponent()[2],
+        k8.privateExponent()[3],
+    });
+    try std.testing.expect(std.mem.indexOf(u8, any_rendered, d_prefix) == null);
 
     var jwt_buf: [MAX_JWT_LEN]u8 = undefined;
     const jwt = try mintAppJwt(&k8, "123456", 1700000000, 1700000540, &jwt_buf);
@@ -1061,15 +1163,40 @@ test "parsePem loads PKCS#1 and PKCS#8 equivalently and mintAppJwt verifies with
     );
 
     // Corrupted private exponent must fail closed with KeyMismatch.
-    k1.d_buf[0] ^= 0x01;
+    k1.d.asMutSlice()[0] ^= 0x01;
     try std.testing.expectError(
         error.KeyMismatch,
         mintAppJwt(&k1, "123456", 1700000000, 1700000540, &jwt_buf),
     );
 
     k1.deinit();
-    try std.testing.expect(wipe.isAllZero(&k1.d_buf));
+    try std.testing.expect(wipe.isAllZero(k1.d.asSlice()));
     try std.testing.expect(wipe.isAllZero(&k1.n_buf));
+}
+
+test "parsePem rejects overlapping markers and sign/mint reject malformed key lengths" {
+    var k: RsaPrivateKey = .{};
+    defer k.deinit();
+    try std.testing.expectError(
+        error.InvalidPem,
+        parsePem("-----BEGIN RSA PRIVATE KEY-----END RSA PRIVATE KEY-----", &k),
+    );
+    try std.testing.expectError(
+        error.InvalidPem,
+        parsePem("-----BEGIN PRIVATE KEY-----END PRIVATE KEY-----", &k),
+    );
+
+    // Malformed manually constructed key must fail closed at runtime.
+    var bad: RsaPrivateKey = .{
+        .loaded = true,
+        .n_len = MAX_RSA_BYTES + 64,
+        .e_len = 3,
+        .d_len = 256,
+    };
+    var sig_buf: [MAX_RSA_BYTES]u8 = undefined;
+    var jwt_buf: [MAX_JWT_LEN]u8 = undefined;
+    try std.testing.expectError(error.InvalidKey, signPkcs1v15Sha256(&bad, "msg", &sig_buf));
+    try std.testing.expectError(error.InvalidKey, mintAppJwt(&bad, "123", 1000, 1300, &jwt_buf));
 }
 
 test "mintAppJwt enforces TTL <= 600, valid timestamps, and valid app_id" {
@@ -1085,7 +1212,7 @@ test "mintAppJwt enforces TTL <= 600, valid timestamps, and valid app_id" {
     try std.testing.expectError(error.InvalidAppId, mintAppJwt(&k, "123\"bad", 1000, 1300, &jwt_buf));
 }
 
-test "installation token path and JSON request fail closed on empty repos or invalid names" {
+test "installation token path and JSON request fail closed on invalid, out-of-range, or duplicate repos" {
     var path_buf: [64]u8 = undefined;
     try std.testing.expectError(error.InvalidInstallationId, formatInstallationTokenPath(0, &path_buf));
     try std.testing.expectEqualStrings(
@@ -1094,6 +1221,9 @@ test "installation token path and JSON request fail closed on empty repos or inv
     );
 
     var req: InstallationTokenRequest = .{ .installation_id = 987654 };
+    try std.testing.expect(req.repoAt(0) == null);
+    try std.testing.expect(req.repoAt(MAX_REPO_COUNT) == null);
+
     var json_buf: [512]u8 = undefined;
     try std.testing.expectError(
         error.EmptyRepositoryScope,
@@ -1115,6 +1245,34 @@ test "installation token path and JSON request fail closed on empty repos or inv
         body,
     );
 
+    // Direct-initialized duplicates and out-of-range counts/lengths must fail closed.
+    var dup_req: InstallationTokenRequest = .{ .installation_id = 987654, .repo_count = 2 };
+    @memcpy(dup_req.repos[0][0..7], "caisson");
+    dup_req.repo_lens[0] = 7;
+    @memcpy(dup_req.repos[1][0..7], "caisson");
+    dup_req.repo_lens[1] = 7;
+    try std.testing.expectError(
+        error.DuplicateRepository,
+        formatInstallationTokenRequestJson(&dup_req, &json_buf),
+    );
+
+    var bad_count_req: InstallationTokenRequest = .{
+        .installation_id = 987654,
+        .repo_count = MAX_REPO_COUNT + 1,
+    };
+    try std.testing.expectError(
+        error.TooManyRepositories,
+        formatInstallationTokenRequestJson(&bad_count_req, &json_buf),
+    );
+
+    var bad_len_req: InstallationTokenRequest = .{ .installation_id = 987654, .repo_count = 1 };
+    bad_len_req.repo_lens[0] = MAX_REPO_NAME_LEN + 1;
+    try std.testing.expect(bad_len_req.repoAt(0) == null);
+    try std.testing.expectError(
+        error.InvalidRepositoryName,
+        formatInstallationTokenRequestJson(&bad_len_req, &json_buf),
+    );
+
     req.permissions = .{ .contents = .none, .metadata = .none };
     try std.testing.expectError(
         error.EmptyPermissions,
@@ -1122,7 +1280,7 @@ test "installation token path and JSON request fail closed on empty repos or inv
     );
 }
 
-test "parseRfc3339Utc and parseInstallationTokenResponseJson handle valid and hostile inputs" {
+test "parseRfc3339Utc and parseInstallationTokenResponseJson handle valid, stateless, and hostile inputs" {
     try std.testing.expectEqual(@as(u64, 0), try parseRfc3339Utc("1970-01-01T00:00:00Z"));
     try std.testing.expectEqual(@as(u64, 1700000000), try parseRfc3339Utc("2023-11-14T22:13:20Z"));
     try std.testing.expectEqual(@as(u64, 1709208000), try parseRfc3339Utc("2024-02-29T12:00:00Z"));
@@ -1140,7 +1298,7 @@ test "parseRfc3339Utc and parseInstallationTokenResponseJson handle valid and ho
         \\  "permissions": { "contents": "write", "metadata": "read" },
         \\  "repository_selection": "selected",
         \\  "repositories": [
-        \\    { "id": 1, "name": "caisson", "private": false, "topics": ["zig", "security"] }
+        \\    { "id": 1, "name": "caisson", "private": false, "score": 1.5e-2, "desc": "caf\u0041 \u00e9 é", "topics": ["zig", "security"] }
         \\  ]
         \\}
     ;
@@ -1151,7 +1309,20 @@ test "parseRfc3339Utc and parseInstallationTokenResponseJson handle valid and ho
     try std.testing.expectEqualStrings("ghs_16C7e42F292c6912E7710c838347Ae178B4a", resp.token.slice());
     try std.testing.expectEqual(@as(u64, 1796781600), resp.expires_at_unix);
 
-    // Hostile JSON: duplicate token, missing expires_at, trailing garbage, control char in token.
+    // Stateless GitHub App installation token (> 512 bytes) must succeed.
+    var long_tok: [600]u8 = @splat('a');
+    @memcpy(long_tok[0..4], "ghs_");
+    var long_json_buf: [1024]u8 = undefined;
+    const long_json = try std.fmt.bufPrint(
+        &long_json_buf,
+        "{{\"token\":\"{s}\",\"expires_at\":\"2026-12-09T02:00:00Z\"}}",
+        .{long_tok[0..]},
+    );
+    try parseInstallationTokenResponseJson(long_json, &resp);
+    try std.testing.expectEqualStrings(&long_tok, resp.token.slice());
+
+    // Hostile JSON: duplicate token, missing expires_at, trailing garbage, control char,
+    // invalid UTF-8, malformed \u escape with '+', and malformed JSON numbers.
     try std.testing.expectError(
         error.InvalidResponse,
         parseInstallationTokenResponseJson("{\"token\":\"ghs_a\",\"token\":\"ghs_b\",\"expires_at\":\"2026-12-09T02:00:00Z\"}", &resp),
@@ -1167,5 +1338,33 @@ test "parseRfc3339Utc and parseInstallationTokenResponseJson handle valid and ho
     try std.testing.expectError(
         error.InvalidResponse,
         parseInstallationTokenResponseJson("{\"token\":\"ghs_a\\nb\",\"expires_at\":\"2026-12-09T02:00:00Z\"}", &resp),
+    );
+    try std.testing.expectError(
+        error.InvalidResponse,
+        parseInstallationTokenResponseJson("{\"token\":\"ghs_\\u+041\",\"expires_at\":\"2026-12-09T02:00:00Z\"}", &resp),
+    );
+    try std.testing.expectError(
+        error.InvalidResponse,
+        parseInstallationTokenResponseJson("{\"token\":\"ghs_a\",\"expires_at\":\"2026-12-09T02:00:00Z\",\"x\":\"\\u+041\"}", &resp),
+    );
+    try std.testing.expectError(
+        error.InvalidResponse,
+        parseInstallationTokenResponseJson("{\"token\":\"ghs_a\",\"expires_at\":\"2026-12-09T02:00:00Z\",\"x\":\"\xff\"}", &resp),
+    );
+    try std.testing.expectError(
+        error.InvalidResponse,
+        parseInstallationTokenResponseJson("{\"token\":\"ghs_a\",\"expires_at\":\"2026-12-09T02:00:00Z\",\"extra\":1e}", &resp),
+    );
+    try std.testing.expectError(
+        error.InvalidResponse,
+        parseInstallationTokenResponseJson("{\"token\":\"ghs_a\",\"expires_at\":\"2026-12-09T02:00:00Z\",\"extra\":1.}", &resp),
+    );
+    try std.testing.expectError(
+        error.InvalidResponse,
+        parseInstallationTokenResponseJson("{\"token\":\"ghs_a\",\"expires_at\":\"2026-12-09T02:00:00Z\",\"extra\":01}", &resp),
+    );
+    try std.testing.expectError(
+        error.InvalidResponse,
+        parseInstallationTokenResponseJson("{\"token\":\"ghs_a\",\"expires_at\":\"2026-12-09T02:00:00Z\",\"extra\":1+2}", &resp),
     );
 }
