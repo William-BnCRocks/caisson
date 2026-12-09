@@ -83,9 +83,6 @@ pub fn build(b: *std.Build) void {
             caisson_client_mod.addImport("sluice_client", sluice_client);
             caisson_client_mod.addImport("sluice_http_wire", sluice_http_wire);
             caisson_client_mod.addImport("sluice_core_io", sluice_core_io);
-            cli_exe.root_module.addImport("sluice_client", sluice_client);
-            cli_exe.root_module.addImport("sluice_http_wire", sluice_http_wire);
-            cli_exe.root_module.addImport("sluice_core_io", sluice_core_io);
         }
     }
 
