@@ -18,3 +18,5 @@ jobs:
           version: 0.17.1
       - name: Run full verification gate
         run: zig build audit -j2 --summary all
+      - name: Verify optional Sluice HTTPS transport (-Dhttps=true)
+        run: zig build -Dhttps=true test-client test-cli -j2 --summary all
