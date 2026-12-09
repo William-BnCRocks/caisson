@@ -1,10 +1,15 @@
 const std = @import("std");
+const caisson_build = @import("caisson");
 
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
 
     const caisson_dep = b.dependency("caisson", .{
+        .target = target,
+        .optimize = optimize,
+    });
+    const caisson_client_mod = caisson_build.createClientModule(b, caisson_dep, .{
         .target = target,
         .optimize = optimize,
     });
@@ -17,7 +22,7 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
             .imports = &.{
                 .{ .name = "caisson", .module = caisson_dep.module("caisson") },
-                .{ .name = "caisson_client", .module = caisson_dep.module("caisson_client") },
+                .{ .name = "caisson_client", .module = caisson_client_mod },
             },
         }),
     });
