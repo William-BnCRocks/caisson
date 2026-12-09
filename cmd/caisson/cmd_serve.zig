@@ -2,6 +2,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const Io = std.Io;
 const caisson = @import("caisson");
+const caisson_client = @import("caisson_client");
 const store = @import("vault_store.zig");
 const cmd_exec = @import("cmd_exec.zig");
 const win_platform = @import("win_platform.zig");
@@ -182,6 +183,170 @@ fn containsCtlOrLineBreak(s: []const u8) bool {
         if (c < 0x20 or c == 0x7f) return true;
     }
     return false;
+}
+
+pub const GitHubAppRecordConfig = struct {
+    app_id: [32]u8 = @splat(0),
+    app_id_len: u8 = 0,
+    installation_id: [32]u8 = @splat(0),
+    installation_id_len: u8 = 0,
+    api_host: [caisson.lease.MAX_ORIGIN_LEN]u8 = @splat(0),
+    api_host_len: u8 = 0,
+    api_port: u16 = 443,
+    req: caisson.github_app.InstallationTokenRequest = .{},
+
+    pub fn appIdSlice(self: *const GitHubAppRecordConfig) []const u8 {
+        return self.app_id[0..@min(self.app_id_len, self.app_id.len)];
+    }
+
+    pub fn installationIdSlice(self: *const GitHubAppRecordConfig) []const u8 {
+        return self.installation_id[0..@min(self.installation_id_len, self.installation_id.len)];
+    }
+
+    pub fn apiHostSlice(self: *const GitHubAppRecordConfig) []const u8 {
+        return self.api_host[0..@min(self.api_host_len, self.api_host.len)];
+    }
+};
+
+fn isAsciiDigits(s: []const u8, max_len: usize) bool {
+    if (s.len == 0 or s.len > max_len) return false;
+    for (s) |c| {
+        if (c < '0' or c > '9') return false;
+    }
+    return true;
+}
+
+/// Returns true if `secret` is an RSA private key PEM block (PKCS#1 or PKCS#8).
+pub fn isRsaPrivateKeyPem(secret: []const u8) bool {
+    const trimmed = std.mem.trim(u8, secret, " \t\r\n");
+    return std.mem.startsWith(u8, trimmed, "-----BEGIN RSA PRIVATE KEY-----") or
+        std.mem.startsWith(u8, trimmed, "-----BEGIN PRIVATE KEY-----");
+}
+
+fn parseGitHubAppKvSource(text: []const u8, cfg: *GitHubAppRecordConfig) !void {
+    var it = std.mem.tokenizeAny(u8, text, "\r\n;");
+    while (it.next()) |raw_tok| {
+        const tok = std.mem.trim(u8, raw_tok, " \t");
+        if (tok.len == 0) continue;
+        const eq = std.mem.indexOfScalar(u8, tok, '=') orelse continue;
+        const key = std.mem.trim(u8, tok[0..eq], " \t");
+        const val = std.mem.trim(u8, tok[eq + 1 ..], " \t");
+        if (std.mem.eql(u8, key, "app_id")) {
+            if (!isAsciiDigits(val, cfg.app_id.len)) return error.InvalidGitHubAppConfig;
+            @memcpy(cfg.app_id[0..val.len], val);
+            cfg.app_id_len = @intCast(val.len);
+        } else if (std.mem.eql(u8, key, "installation_id")) {
+            if (!isAsciiDigits(val, cfg.installation_id.len)) return error.InvalidGitHubAppConfig;
+            const parsed_id = std.fmt.parseInt(u64, val, 10) catch return error.InvalidGitHubAppConfig;
+            if (parsed_id == 0) return error.InvalidGitHubAppConfig;
+            @memcpy(cfg.installation_id[0..val.len], val);
+            cfg.installation_id_len = @intCast(val.len);
+            cfg.req.installation_id = parsed_id;
+        } else if (std.mem.eql(u8, key, "repositories")) {
+            var repos = std.mem.splitScalar(u8, val, ',');
+            while (repos.next()) |raw_repo| {
+                const repo = std.mem.trim(u8, raw_repo, " \t");
+                if (repo.len == 0) continue;
+                cfg.req.addRepo(repo) catch return error.InvalidGitHubAppConfig;
+            }
+        } else if (std.mem.eql(u8, key, "permissions")) {
+            if (std.mem.eql(u8, val, "read")) {
+                cfg.req.permissions.contents = .read;
+            } else if (std.mem.eql(u8, val, "write")) {
+                cfg.req.permissions.contents = .write;
+            } else {
+                return error.InvalidGitHubAppConfig;
+            }
+        } else if (std.mem.eql(u8, key, "api_host")) {
+            var host_part = val;
+            var port: u16 = 443;
+            if (std.mem.indexOfScalar(u8, val, ':')) |colon| {
+                host_part = val[0..colon];
+                port = std.fmt.parseInt(u16, val[colon + 1 ..], 10) catch return error.InvalidGitHubAppConfig;
+                if (port == 0) return error.InvalidGitHubAppConfig;
+            }
+            const nlen = caisson.lease.normalizeOrigin(host_part, &cfg.api_host) catch return error.InvalidGitHubAppConfig;
+            cfg.api_host_len = @intCast(nlen);
+            cfg.api_port = port;
+        }
+    }
+}
+
+/// Parses GitHub App metadata (`app_id`, `installation_id`, optional `repositories`,
+/// `permissions`, `api_host`) from a vault record's `notes` and `username` fields.
+pub fn parseGitHubAppRecordConfig(rec: *const caisson.vault.Record) !GitHubAppRecordConfig {
+    var cfg: GitHubAppRecordConfig = .{};
+    const default_host = "api.github.com";
+    @memcpy(cfg.api_host[0..default_host.len], default_host);
+    cfg.api_host_len = default_host.len;
+    cfg.api_port = 443;
+
+    try parseGitHubAppKvSource(rec.usernameSlice(), &cfg);
+    try parseGitHubAppKvSource(rec.notes.slice(), &cfg);
+
+    if (cfg.app_id_len == 0 or cfg.installation_id_len == 0) {
+        return error.InvalidGitHubAppConfig;
+    }
+    return cfg;
+}
+
+pub const GitHubTokenMinterFn = *const fn (
+    gpa: std.mem.Allocator,
+    io: Io,
+    api_host: []const u8,
+    api_port: u16,
+    installation_id: []const u8,
+    app_jwt: []const u8,
+    request_json: []const u8,
+    out_token: *caisson.github_app.InstallationTokenResponse,
+) anyerror!void;
+
+pub fn defaultMintGitHubAppToken(
+    gpa: std.mem.Allocator,
+    io: Io,
+    api_host: []const u8,
+    api_port: u16,
+    installation_id: []const u8,
+    app_jwt: []const u8,
+    request_json: []const u8,
+    out_token: *caisson.github_app.InstallationTokenResponse,
+) anyerror!void {
+    var path_buf: [128]u8 = undefined;
+    const path = std.fmt.bufPrint(
+        &path_buf,
+        "/app/installations/{s}/access_tokens",
+        .{installation_id},
+    ) catch return error.InvalidGitHubAppConfig;
+
+    var auth_buf: [caisson.github_app.MAX_JWT_LEN + 16]u8 = undefined;
+    defer caisson.wipe.array(auth_buf.len, &auth_buf);
+    const auth_val = std.fmt.bufPrint(&auth_buf, "Bearer {s}", .{app_jwt}) catch return error.InvalidGitHubAppConfig;
+
+    const headers = [_]caisson_client.HttpHeader{
+        .{ .name = "Authorization", .value = auth_val },
+        .{ .name = "Accept", .value = "application/vnd.github+json" },
+        .{ .name = "X-GitHub-Api-Version", .value = "2022-11-28" },
+        .{ .name = "Content-Type", .value = "application/json" },
+        .{ .name = "User-Agent", .value = "caisson" },
+    };
+
+    var resp = try caisson_client.sendHttpsRequest(
+        gpa,
+        io,
+        .{ .host = api_host, .port = api_port },
+        .POST,
+        path,
+        &headers,
+        request_json,
+        caisson.github_app.MAX_RESPONSE_JSON_BYTES,
+        .{},
+    );
+    defer resp.deinit(gpa);
+
+    if (resp.status_code != 201 and resp.status_code != 200) {
+        return error.GitHubTokenMintRejected;
+    }
+    try caisson.github_app.parseInstallationTokenResponseJson(resp.body(), out_token);
 }
 
 const SessionRecord = struct {
@@ -664,6 +829,7 @@ pub const ServeDaemon = struct {
     watchdog_thread: ?std.Thread = null,
     thread: ?std.Thread = null,
     test_clock_offset_secs: std.atomic.Value(u64) = .init(0),
+    github_token_minter: GitHubTokenMinterFn = defaultMintGitHubAppToken,
 
     pub fn endpointSlice(self: *const ServeDaemon) ?[]const u8 {
         return switch (self.transport) {
@@ -1779,10 +1945,216 @@ pub const ServeDaemon = struct {
             }
         }
 
+        const PendingGitHubMint = struct {
+            entry_idx: usize = 0,
+            pem: caisson.wipe.Secret(caisson.vault.MAX_SECRET_LEN) = .empty,
+            pem_len: usize = 0,
+            cfg: GitHubAppRecordConfig = .{},
+            fn deinit(self_pm: *@This()) void {
+                self_pm.pem.deinit();
+                self_pm.pem_len = 0;
+            }
+        };
+
+        var pending_mints: [caisson.grant.MAX_GRANT_ENTRIES]?*PendingGitHubMint = @splat(null);
+        defer for (&pending_mints) |*pm_opt| {
+            if (pm_opt.*) |pm| {
+                pm.deinit();
+                self.gpa.destroy(pm);
+                pm_opt.* = null;
+            }
+        };
+        var pending_mint_count: usize = 0;
+
+        var minted_tokens: [caisson.grant.MAX_GRANT_ENTRIES]?*caisson.github_app.InstallationTokenResponse = @splat(null);
+        defer for (&minted_tokens) |*mt_opt| {
+            if (mt_opt.*) |mt| {
+                mt.deinit();
+                self.gpa.destroy(mt);
+                mt_opt.* = null;
+            }
+        };
+
         var err_status: ?[]const u8 = null;
         var err_body: []const u8 = "";
 
+        // Phase 1 (under lock): validate session/runner/records and extract any GitHub App PEMs for off-lock minting.
         {
+            self.state_mutex.lockUncancelable(self.io);
+            defer self.state_mutex.unlock(self.io);
+
+            _ = self.session.expireIfNeeded(now);
+            _ = self.leases.pruneExpired(now);
+            if (!self.session.isValid(now)) {
+                err_status = "503 Service Unavailable";
+                err_body = "session_locked\n";
+            } else if (self.leases.isRunnerRevoked(runner_id)) {
+                err_status = "403 Forbidden";
+                err_body = "runner_revoked\n";
+            } else {
+                for (manifest.entrySlice(), 0..) |*entry, eidx| {
+                    const rec = self.gpa.create(caisson.vault.Record) catch {
+                        err_status = "500 Internal Server Error";
+                        err_body = "out_of_memory\n";
+                        break;
+                    };
+                    rec.* = .{};
+                    defer {
+                        rec.deinit();
+                        self.gpa.destroy(rec);
+                    }
+                    self.vault.unsealByTitle(entry.itemNameSlice(), &self.session, now, rec) catch |err| {
+                        switch (err) {
+                            error.RecordNotFound => {
+                                err_status = "404 Not Found";
+                                err_body = "record_not_found\n";
+                            },
+                            error.SessionExpired, error.SessionLocked => {
+                                err_status = "503 Service Unavailable";
+                                err_body = "session_locked\n";
+                            },
+                            else => {
+                                err_status = "500 Internal Server Error";
+                                err_body = "unseal_failed\n";
+                            },
+                        }
+                        break;
+                    };
+                    const sec = rec.secret.slice();
+                    if (entry.kind == .signing_handle) {
+                        if (rec.kind != .ssh_key) {
+                            err_status = "400 Bad Request";
+                            err_body = "record_kind_mismatch\n";
+                            break;
+                        }
+                        var seed_chk: caisson.wipe.Secret(caisson.ssh_agent.ED25519_SEED_LEN) = .empty;
+                        defer seed_chk.deinit();
+                        cmd_exec.parseSigningSeed(sec, &seed_chk) catch {
+                            err_status = "400 Bad Request";
+                            err_body = "invalid_signing_key\n";
+                            break;
+                        };
+                    } else if (rec.kind == .ssh_key) {
+                        err_status = "403 Forbidden";
+                        err_body = "signing_key_custody_violation\n";
+                        break;
+                    } else if (isRsaPrivateKeyPem(sec)) {
+                        // Custody invariant: raw RSA private key PEMs must never be exported in grants.
+                        // Mint a short-lived GitHub App installation token instead if configured.
+                        const cfg = parseGitHubAppRecordConfig(rec) catch {
+                            err_status = "403 Forbidden";
+                            err_body = "signing_key_custody_violation\n";
+                            break;
+                        };
+                        const pm = self.gpa.create(PendingGitHubMint) catch {
+                            err_status = "500 Internal Server Error";
+                            err_body = "out_of_memory\n";
+                            break;
+                        };
+                        pm.* = .{
+                            .entry_idx = eidx,
+                            .pem_len = sec.len,
+                            .cfg = cfg,
+                        };
+                        @memcpy(pm.pem.asMutSlice()[0..sec.len], sec);
+                        pending_mints[eidx] = pm;
+                        pending_mint_count += 1;
+                    } else {
+                        if (sec.len == 0 or sec.len > caisson.grant.MAX_SECRET_LEN or containsCtlOrLineBreak(sec)) {
+                            err_status = "400 Bad Request";
+                            err_body = "invalid_secret_value\n";
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Phase 2 (off-lock): sign RS256 App JWT and mint short-lived GitHub App installation token(s).
+        if (err_status == null and pending_mint_count > 0) {
+            const minter_fn = self.github_token_minter;
+            for (pending_mints[0..manifest.entry_count], 0..) |pm_opt, eidx| {
+                const pm = pm_opt orelse continue;
+                const rsa_key = self.gpa.create(caisson.github_app.RsaPrivateKey) catch {
+                    err_status = "500 Internal Server Error";
+                    err_body = "out_of_memory\n";
+                    break;
+                };
+                rsa_key.* = .{};
+                defer {
+                    rsa_key.deinit();
+                    self.gpa.destroy(rsa_key);
+                }
+                caisson.github_app.parsePem(pm.pem.asSlice()[0..pm.pem_len], rsa_key) catch {
+                    err_status = "400 Bad Request";
+                    err_body = "invalid_github_app_key\n";
+                    break;
+                };
+
+                var jwt_buf: [caisson.github_app.MAX_JWT_LEN]u8 = undefined;
+                defer caisson.wipe.array(jwt_buf.len, &jwt_buf);
+                const iat_unix = now -| 60;
+                const exp_unix = now +| 300;
+                const app_jwt = caisson.github_app.mintAppJwt(
+                    rsa_key,
+                    pm.cfg.appIdSlice(),
+                    iat_unix,
+                    exp_unix,
+                    &jwt_buf,
+                ) catch {
+                    err_status = "500 Internal Server Error";
+                    err_body = "github_app_jwt_failed\n";
+                    break;
+                };
+
+                var req_json_buf: [4096]u8 = undefined;
+                const req_json = caisson.github_app.formatInstallationTokenRequestJson(
+                    &pm.cfg.req,
+                    &req_json_buf,
+                ) catch {
+                    err_status = "400 Bad Request";
+                    err_body = "invalid_github_app_request\n";
+                    break;
+                };
+
+                const tok = self.gpa.create(caisson.github_app.InstallationTokenResponse) catch {
+                    err_status = "500 Internal Server Error";
+                    err_body = "out_of_memory\n";
+                    break;
+                };
+                tok.* = .{};
+                minted_tokens[eidx] = tok;
+
+                minter_fn(
+                    self.gpa,
+                    self.io,
+                    pm.cfg.apiHostSlice(),
+                    pm.cfg.api_port,
+                    pm.cfg.installationIdSlice(),
+                    app_jwt,
+                    req_json,
+                    tok,
+                ) catch |err| {
+                    if (err == error.HttpsDisabled) {
+                        err_status = "503 Service Unavailable";
+                        err_body = "https_disabled\n";
+                    } else {
+                        err_status = "502 Bad Gateway";
+                        err_body = "github_app_mint_failed\n";
+                    }
+                    break;
+                };
+                const minted_val = tok.token.slice();
+                if (minted_val.len == 0 or minted_val.len > caisson.grant.MAX_SECRET_LEN or containsCtlOrLineBreak(minted_val)) {
+                    err_status = "502 Bad Gateway";
+                    err_body = "invalid_minted_token\n";
+                    break;
+                }
+            }
+        }
+
+        // Phase 3 (under lock): re-verify session/runner, issue leases, and seal the X-Wing LeaseGrant.
+        if (err_status == null) {
             self.state_mutex.lockUncancelable(self.io);
             defer self.state_mutex.unlock(self.io);
 
@@ -1801,7 +2173,6 @@ pub const ServeDaemon = struct {
                     err_body = "session_locked\n";
                 };
 
-                // Pre-validate every record and check signer slot availability before mutating state.
                 var free_signer_idx: ?usize = null;
                 if (err_status == null and signing_count > 0) {
                     for (&self.signers, 0..) |*s, idx| {
@@ -1813,64 +2184,6 @@ pub const ServeDaemon = struct {
                     if (free_signer_idx == null) {
                         err_status = "503 Service Unavailable";
                         err_body = "signer_table_full\n";
-                    }
-                }
-
-                if (err_status == null) {
-                    for (manifest.entrySlice()) |*entry| {
-                        const rec = self.gpa.create(caisson.vault.Record) catch {
-                            err_status = "500 Internal Server Error";
-                            err_body = "out_of_memory\n";
-                            break;
-                        };
-                        rec.* = .{};
-                        defer {
-                            rec.deinit();
-                            self.gpa.destroy(rec);
-                        }
-                        self.vault.unsealByTitle(entry.itemNameSlice(), &self.session, now, rec) catch |err| {
-                            switch (err) {
-                                error.RecordNotFound => {
-                                    err_status = "404 Not Found";
-                                    err_body = "record_not_found\n";
-                                },
-                                error.SessionExpired, error.SessionLocked => {
-                                    err_status = "503 Service Unavailable";
-                                    err_body = "session_locked\n";
-                                },
-                                else => {
-                                    err_status = "500 Internal Server Error";
-                                    err_body = "unseal_failed\n";
-                                },
-                            }
-                            break;
-                        };
-                        const sec = rec.secret.slice();
-                        if (entry.kind == .signing_handle) {
-                            if (rec.kind != .ssh_key) {
-                                err_status = "400 Bad Request";
-                                err_body = "record_kind_mismatch\n";
-                                break;
-                            }
-                            var seed_chk: caisson.wipe.Secret(caisson.ssh_agent.ED25519_SEED_LEN) = .empty;
-                            defer seed_chk.deinit();
-                            cmd_exec.parseSigningSeed(sec, &seed_chk) catch {
-                                err_status = "400 Bad Request";
-                                err_body = "invalid_signing_key\n";
-                                break;
-                            };
-                        } else {
-                            if (rec.kind == .ssh_key) {
-                                err_status = "403 Forbidden";
-                                err_body = "signing_key_custody_violation\n";
-                                break;
-                            }
-                            if (sec.len == 0 or sec.len > caisson.grant.MAX_SECRET_LEN or containsCtlOrLineBreak(sec)) {
-                                err_status = "400 Bad Request";
-                                err_body = "invalid_secret_value\n";
-                                break;
-                            }
-                        }
                     }
                 }
 
@@ -1954,7 +2267,7 @@ pub const ServeDaemon = struct {
                     if (err_status == null) {
                         var signing_idx: usize = 0;
                         const max_grant_ttl = if (grant.expires_at > now) grant.expires_at - now else 1;
-                        for (manifest.entrySlice()) |*entry| {
+                        for (manifest.entrySlice(), 0..) |*entry, eidx| {
                             var lease_id: [caisson.lease.LEASE_ID_LEN]u8 = undefined;
                             defer caisson.wipe.array(lease_id.len, &lease_id);
                             self.io.randomSecure(&lease_id) catch {
@@ -2020,29 +2333,40 @@ pub const ServeDaemon = struct {
                                     break;
                                 };
                             } else {
-                                const rec = self.gpa.create(caisson.vault.Record) catch {
-                                    err_status = "500 Internal Server Error";
-                                    err_body = "out_of_memory\n";
-                                    break;
+                                var static_rec: ?*caisson.vault.Record = null;
+                                defer if (static_rec) |r| {
+                                    r.deinit();
+                                    self.gpa.destroy(r);
                                 };
-                                rec.* = .{};
-                                defer {
-                                    rec.deinit();
-                                    self.gpa.destroy(rec);
+                                var secret_val: []const u8 = "";
+                                var eff_exp = entry_exp;
+                                if (minted_tokens[eidx]) |mt| {
+                                    secret_val = mt.token.slice();
+                                    eff_exp = @min(eff_exp, mt.expires_at_unix);
+                                    if (eff_exp <= now) eff_exp = now +| 1;
+                                } else {
+                                    const rec = self.gpa.create(caisson.vault.Record) catch {
+                                        err_status = "500 Internal Server Error";
+                                        err_body = "out_of_memory\n";
+                                        break;
+                                    };
+                                    rec.* = .{};
+                                    static_rec = rec;
+                                    self.vault.unsealByTitle(entry.itemNameSlice(), &self.session, now, rec) catch {
+                                        err_status = "503 Service Unavailable";
+                                        err_body = "session_locked\n";
+                                        break;
+                                    };
+                                    secret_val = rec.secret.slice();
                                 }
-                                self.vault.unsealByTitle(entry.itemNameSlice(), &self.session, now, rec) catch {
-                                    err_status = "503 Service Unavailable";
-                                    err_body = "session_locked\n";
-                                    break;
-                                };
 
                                 var ge = switch (entry.kind) {
                                     .ephemeral_token => caisson.grant.GrantEntry.initEphemeralToken(
                                         &lease_id,
                                         entry.itemNameSlice(),
                                         entry.envNameSlice(),
-                                        rec.secret.slice(),
-                                        entry_exp,
+                                        secret_val,
+                                        eff_exp,
                                     ) catch {
                                         err_status = "400 Bad Request";
                                         err_body = "grant_entry_failed\n";
@@ -2054,8 +2378,8 @@ pub const ServeDaemon = struct {
                                         entry.envNameSlice(),
                                         entry.originSlice(),
                                         &info.placeholder,
-                                        rec.secret.slice(),
-                                        entry_exp,
+                                        secret_val,
+                                        eff_exp,
                                     ) catch {
                                         err_status = "400 Bad Request";
                                         err_body = "grant_entry_failed\n";
@@ -3434,4 +3758,198 @@ test "ServeDaemon enforces ssh_key custody, per-lease signing revoke, TTL clampi
 
     const dead_ua = try Io.net.UnixAddress.init(ssh_sock_path);
     try std.testing.expect(std.meta.isError(dead_ua.connect(io)));
+}
+
+test "ServeDaemon mints GitHub App installation tokens on /v1/grant, refuses raw RSA PEM export, and serves caisson git-credential --daemon" {
+    if (builtin.os.tag == .windows) return;
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root_path = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root_path);
+
+    const vault_dir = try std.fmt.allocPrint(gpa, "{s}/vault", .{root_path});
+    defer gpa.free(vault_dir);
+    const id_path = try std.fmt.allocPrint(gpa, "{s}/id.txt", .{root_path});
+    defer gpa.free(id_path);
+
+    var master_sk: caisson.wipe.Secret(caisson.bech32.PQ_IDENTITY_SEED_LEN) = .empty;
+    defer master_sk.deinit();
+    @memset(master_sk.asMutSlice(), 0x55);
+
+    var master_pk: [caisson.hpke.XWing.PUBLIC_KEY_LEN]u8 = undefined;
+    try caisson.hpke.XWing.derivePublicKey(&master_sk, &master_pk);
+
+    var id_line: [256]u8 = undefined;
+    const id_str = try caisson.bech32.encodePqIdentity(&master_sk, &id_line);
+    try store.writeAtomicFile(gpa, io, id_path, id_str, true);
+
+    try tmp.dir.createDirPath(io, "vault/blobs");
+    const recipients = [_]caisson.bundle.Recipient{.{ .mlkem768_x25519 = master_pk }};
+    try store.saveVaultRecipients(gpa, io, vault_dir, &recipients);
+
+    const index = try gpa.create(caisson.vault_index.VaultIndex);
+    index.* = .{};
+    defer {
+        index.deinit();
+        gpa.destroy(index);
+    }
+    try store.saveVaultIndex(gpa, io, vault_dir, index, &recipients, true);
+
+    // 1. Raw RSA PEM without app_id/installation_id must be rejected with 403 custody violation.
+    const raw_pem_rec = try gpa.create(caisson.vault.Record);
+    raw_pem_rec.* = .{ .kind = .api_token };
+    defer {
+        raw_pem_rec.deinit();
+        gpa.destroy(raw_pem_rec);
+    }
+    try store.prepareRecordIdentity(index, "raw-rsa-key", io, raw_pem_rec);
+    try raw_pem_rec.setTitle("raw-rsa-key");
+    try raw_pem_rec.secret.set("-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n");
+    _ = try store.sealAndStoreRecord(gpa, io, vault_dir, raw_pem_rec, &recipients, index);
+
+    // 2. GitHub App RSA-2048 PEM record with app_id + installation_id + repo scope.
+    const test_rsa_pem =
+        \\-----BEGIN RSA PRIVATE KEY-----
+        \\MIIEowIBAAKCAQEA5NGwDYM6tl/trRdGwC4uTpWZsCauC9/Mv2dmLAEUkGv8lRH3
+        \\eKtnWgWgVVnqWpuGZ74ukKBXsgNt4z0Z2W1xbKNnuQ5M2/j4SwEi/bfdZY0J0wqY
+        \\PYN4VBzQ6h2DXp9NPrrablB7GKAl8r9f9bxS+S8g3oLGcgmuRGt1RAQ2l8SiKoJk
+        \\U5wiuQOQtVjp4LC8UiX0OC4cg3cwHICdrXqGfTDTvenl9VlLyyxUTlkJGnmSpajd
+        \\TeLmAA4k1+4hDmKFoUVR3Su5YS1/A1MuTh+s69xBHhKbPFI+bgZHj9xYGqmlU3ao
+        \\0FaeA0K+HdXyS5HxFDepoMEei6BQ8gM4ydvh3QIDAQABAoIBADMy1/muC00TWdMJ
+        \\CkOmEaZzwtevT/JIOT/6mtntw/QstW+FfaH6eD2kVKPEYrOzaPd9jl2+AuFJ8ySN
+        \\X2NPIbn1NhgqIvh1VNkzf+jVYyx9ylz2WeopqJrpd7VqtSJO8rG+jXFxgJmZ++O8
+        \\/nO1l7s52FjxWgXaNKwKf0qgxrZeVK7UyQ7Za+fF/EJlekL+edGtPLIF+ROJavg/
+        \\ZDopyVO0HrXzlXMgDctNPRTPRQWgC7kGA39S8WBcf3YnJDRob9un80SRTKVKE/7i
+        \\AsNkqViai2b+sat5XJoNgMlcOGtmFn42Updl/4rhZY1w52ockqwSs1Gfl9AcD5tE
+        \\pK5oLwECgYEA+Wt8omvhD7Ut7mR+0md8bD0e/cvuIWju4NEc9CAxSXnk+ECh/DGy
+        \\iFdw79ZT1u1PJ544JoPfPftZTX+v7RQhX7AOXAfESuMbS3IIcHup2rLnOsF379dF
+        \\RL3bm+ZPzwR8WCGqom6JAGe5tr7gls6EkFVh5JUF3HMjqs0OIaIBUjkCgYEA6tsR
+        \\oXCyFnxUYGOJSS9PdnyIdRvl2E0vpo3Tu4qHDCzSB7nao2Wz4CnwCcrnRsLLbK+z
+        \\z/mGyVcBGX+DJ6AXdFxWrqq6Oted1zv+UVmpsU9f75HrGmNSYss5bNWYPGtBzH2w
+        \\W52RcJ8CqqfjiRrwqeq8FSLdT4IkqsPRekMkfMUCgYAG+OI7CBj6f24RQ+3no8zu
+        \\mabMIW8+r9g9oJrWmC/IhgfIiMX+bsU22nrluXAOigO0b8/SA82xxdzxNaiNUAq+
+        \\ygUcvXrXPRH+QenKeyp8WpPsKIxZwALHsSb6bK2+c7mmHQrQD5b00/F1ElDk5lD+
+        \\V+Sspx3K080jcSf7+LNgwQKBgBBhZTJoZNNyqoPqjVnAZf9yoiXg40AZ6hfoznrH
+        \\J7Iusht92AULg+c/pZFZSJZD4eJbwuPfmIoUemwn26L45InmItmd6M1P2p93fL55
+        \\zX8jdSKFf+tgQA/J8uBnaW3VYUp8/b72F33OaWYzvYgDjAOd7q5etybjgeEzNToc
+        \\0r+tAoGBAOIx8i2DoxnmJcBFuT5V/WOklCLFkOYhqDMJijDWA0P0Mq8+YpWHy8v2
+        \\iADdT2/+pjLmNlInqsM3W7xQb+E+Pm/R37bgDIHVQLENv7WTeYRfZLtDU5WQ/NmL
+        \\bfBvQp7AsySt8zSjAcfGXR4qsXRu4T6doz1SrUIFRghNjYMeeFEP
+        \\-----END RSA PRIVATE KEY-----
+    ;
+
+    const gh_rec = try gpa.create(caisson.vault.Record);
+    gh_rec.* = .{ .kind = .api_token };
+    defer {
+        gh_rec.deinit();
+        gpa.destroy(gh_rec);
+    }
+    try store.prepareRecordIdentity(index, "git:github.com", io, gh_rec);
+    try gh_rec.setTitle("git:github.com");
+    try gh_rec.notes.set("app_id=123456\ninstallation_id=789012\nrepositories=caisson\npermissions=write\napi_host=api.github.com\n");
+    try gh_rec.secret.set(test_rsa_pem);
+    _ = try store.sealAndStoreRecord(gpa, io, vault_dir, gh_rec, &recipients, index);
+
+    var env_map: std.process.Environ.Map = .init(gpa);
+    defer env_map.deinit();
+
+    const daemon = try ServeDaemon.start(
+        gpa,
+        io,
+        &env_map,
+        .{
+            .vault_dir = vault_dir,
+            .transport = .unix_socket,
+            .identity_path = id_path,
+            .ttl_secs = 600,
+        },
+        &testIsBlockedEnvKey,
+    );
+    defer daemon.stopAndDestroy();
+
+    // Inject deterministic mock GitHub App token minter that validates JWT & request JSON
+    // and returns a 560-byte stateless installation token.
+    const MockMinter = struct {
+        fn mint(
+            _: std.mem.Allocator,
+            _: Io,
+            api_host: []const u8,
+            api_port: u16,
+            installation_id: []const u8,
+            app_jwt: []const u8,
+            request_json: []const u8,
+            out_token: *caisson.github_app.InstallationTokenResponse,
+        ) anyerror!void {
+            if (!std.mem.eql(u8, api_host, "api.github.com")) return error.UnexpectedHost;
+            if (api_port != 443) return error.UnexpectedPort;
+            if (!std.mem.eql(u8, installation_id, "789012")) return error.UnexpectedInstallation;
+            // Verify RS256 JWT has 3 dot-separated segments starting with RS256 header.
+            if (!std.mem.startsWith(u8, app_jwt, "eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9.")) return error.InvalidJwt;
+            var dots: usize = 0;
+            for (app_jwt) |c| {
+                if (c == '.') dots += 1;
+            }
+            if (dots != 2) return error.InvalidJwt;
+            if (std.mem.indexOf(u8, request_json, "\"repositories\":[\"caisson\"]") == null) return error.InvalidRequestJson;
+
+            var tok_val: [560]u8 = @splat('a');
+            @memcpy(tok_val[0..4], "ghs_");
+            var json_buf: [1024]u8 = undefined;
+            const json_body = try std.fmt.bufPrint(
+                &json_buf,
+                "{{\"token\":\"{s}\",\"expires_at\":\"2099-01-01T00:00:00Z\"}}",
+                .{&tok_val},
+            );
+            try caisson.github_app.parseInstallationTokenResponseJson(json_body, out_token);
+        }
+    };
+    daemon.github_token_minter = &MockMinter.mint;
+
+    const sock_path = daemon.endpointSlice().?;
+    const ep = try caisson_client.parseDaemonEndpoint(sock_path);
+
+    // 1. Raw RSA PEM without app_id/installation_id must fail closed with error.Forbidden.
+    const bad_grant = try gpa.create(caisson.grant.LeaseGrant);
+    bad_grant.* = .{};
+    defer {
+        bad_grant.deinit();
+        gpa.destroy(bad_grant);
+    }
+    try std.testing.expectError(
+        error.Forbidden,
+        caisson_client.requestSealedGrant(
+            gpa,
+            io,
+            ep,
+            null,
+            "runner=r-custody\nlease ephemeral_token raw-rsa-key env=BAD ttl=60\n",
+            bad_grant,
+        ),
+    );
+
+    // 2. `caisson git-credential --daemon <sock> get` receives the freshly minted 560-byte ghs_ token
+    // over X-Wing sealed grant (RSA PEM never leaves the daemon).
+    var out_aw: Io.Writer.Allocating = .init(gpa);
+    defer out_aw.deinit();
+    try cmd_exec.runGitCredential(
+        gpa,
+        io,
+        &env_map,
+        &.{ "caisson", "git-credential", "--daemon", sock_path, "get" },
+        "protocol=https\nhost=github.com\n\n",
+        &out_aw.writer,
+    );
+
+    var expected_tok: [560]u8 = @splat('a');
+    @memcpy(expected_tok[0..4], "ghs_");
+    const expected_resp = try std.fmt.allocPrint(
+        gpa,
+        "protocol=https\nhost=github.com\nusername=x-access-token\npassword={s}\n\n",
+        .{&expected_tok},
+    );
+    defer gpa.free(expected_resp);
+    try std.testing.expectEqualStrings(expected_resp, out_aw.written());
 }
