@@ -9,6 +9,11 @@
             .hash = "sinebar-0.1.0-X9PGUZVJCwCBFnPInKTPe68JhRE5IL7-TOsySPr80kKC",
             .lazy = true,
         },
+        .sluice = .{
+            .url = "https://github.com/William-BnCRocks/sluice/archive/refs/tags/v0.3.0.tar.gz",
+            .hash = "sluice-0.3.0-ZuzMs5MqKwAcJWmrFGY_G5QH3NFeKOIoU9ZOXwNucfjP",
+            .lazy = true,
+        },
     },
     .paths = .{
         "build.zig",
