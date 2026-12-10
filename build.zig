@@ -389,6 +389,113 @@ pub fn build(b: *std.Build) void {
         }),
     });
 
+    // PIC-safe mobile static-library cross-compile checks (offline, zero C deps)
+    const mobile_pic_step = b.step(
+        "check-mobile-pic",
+        "Verify PIC-safe ReleaseSafe static-library emission and Android .so linking for aarch64-linux-android and aarch64-ios",
+    );
+    const android_target = b.resolveTargetQuery(.{
+        .cpu_arch = .aarch64,
+        .os_tag = .linux,
+        .abi = .android,
+    });
+    const android_caisson_mod = b.createModule(.{
+        .root_source_file = b.path("src/root.zig"),
+        .target = android_target,
+        .optimize = .ReleaseSafe,
+        .pic = true,
+    });
+    const android_pic_lib = b.addLibrary(.{
+        .linkage = .static,
+        .name = "caisson_android_aarch64_pic",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/mobile_pic_probe.zig"),
+            .target = android_target,
+            .optimize = .ReleaseSafe,
+            .pic = true,
+            .imports = &.{
+                .{ .name = "caisson", .module = android_caisson_mod },
+            },
+        }),
+    });
+    const check_android_archive = b.addCheckFile(android_pic_lib.getEmittedBin(), .{
+        .expected_matches = &.{"!<arch>\n"},
+    });
+    mobile_pic_step.dependOn(&check_android_archive.step);
+
+    const android_so_wf = b.addWriteFiles();
+    const android_so_shim = android_so_wf.add("android_so_shim.zig",
+        \\extern fn caisson_mobile_pic_anchor() usize;
+        \\extern fn caisson_mobile_pic_bundle_digest([*]const u8, usize, *[32]u8) void;
+        \\extern fn caisson_mobile_pic_recipient_fp(*const [1216]u8, *[32]u8) i32;
+        \\extern fn caisson_mobile_pic_max_cipher_len(usize, usize) usize;
+        \\extern fn caisson_mobile_pic_seal_unseal(*const [32]u8, *const [32]u8, *const [16]u8, *const [64]u8, [*]const u8, usize, [*]u8, usize) i32;
+        \\export fn caisson_android_so_probe(
+        \\    seed: *const [32]u8,
+        \\    fk: *const [32]u8,
+        \\    nonce: *const [16]u8,
+        \\    eseed: *const [64]u8,
+        \\    pk: *const [1216]u8,
+        \\    in_ptr: [*]const u8,
+        \\    in_len: usize,
+        \\    out_ptr: [*]u8,
+        \\    out_cap: usize,
+        \\    digest_out: *[32]u8,
+        \\) i32 {
+        \\    _ = caisson_mobile_pic_anchor();
+        \\    caisson_mobile_pic_bundle_digest(in_ptr, in_len, digest_out);
+        \\    _ = caisson_mobile_pic_recipient_fp(pk, digest_out);
+        \\    _ = caisson_mobile_pic_max_cipher_len(in_len, 65536);
+        \\    return caisson_mobile_pic_seal_unseal(seed, fk, nonce, eseed, in_ptr, in_len, out_ptr, out_cap);
+        \\}
+        \\
+    );
+    const android_pic_so = b.addLibrary(.{
+        .linkage = .dynamic,
+        .name = "caisson_android_aarch64_pic_so",
+        .root_module = b.createModule(.{
+            .root_source_file = android_so_shim,
+            .target = android_target,
+            .optimize = .ReleaseSafe,
+            .pic = true,
+        }),
+    });
+    android_pic_so.root_module.addObjectFile(android_pic_lib.getEmittedBin());
+    android_pic_so.link_z_notext = false;
+    const check_android_so = b.addCheckFile(android_pic_so.getEmittedBin(), .{
+        .expected_matches = &.{"\x7fELF"},
+    });
+    mobile_pic_step.dependOn(&check_android_so.step);
+
+    const ios_target = b.resolveTargetQuery(.{
+        .cpu_arch = .aarch64,
+        .os_tag = .ios,
+        .abi = .none,
+    });
+    const ios_caisson_mod = b.createModule(.{
+        .root_source_file = b.path("src/root.zig"),
+        .target = ios_target,
+        .optimize = .ReleaseSafe,
+        .pic = true,
+    });
+    const ios_pic_lib = b.addLibrary(.{
+        .linkage = .static,
+        .name = "caisson_ios_aarch64_pic",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/mobile_pic_probe.zig"),
+            .target = ios_target,
+            .optimize = .ReleaseSafe,
+            .pic = true,
+            .imports = &.{
+                .{ .name = "caisson", .module = ios_caisson_mod },
+            },
+        }),
+    });
+    const check_ios_archive = b.addCheckFile(ios_pic_lib.getEmittedBin(), .{
+        .expected_matches = &.{"!<arch>\n"},
+    });
+    mobile_pic_step.dependOn(&check_ios_archive.step);
+
     // Umbrella mechanical audit gate
     const audit_step = b.step("audit", "Run full deterministic verification gate");
     audit_step.dependOn(&fmt_check.step);
@@ -403,5 +510,6 @@ pub fn build(b: *std.Build) void {
     audit_step.dependOn(&run_core_tests_safe.step);
     audit_step.dependOn(&freestanding_obj.step);
     audit_step.dependOn(&windows_cli_exe.step);
+    audit_step.dependOn(mobile_pic_step);
     audit_step.dependOn(&consumer_smoke_cmd.step);
 }
