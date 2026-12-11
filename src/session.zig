@@ -569,6 +569,8 @@ test "EphemeralSession wipes master key, seals session-bound blobs, and auto-wip
     try sess.initFromLockedIdentity(gpa, Io.failing, wrapped, "session-pass", &sess_id, &sess_seed, 1_700_000_000, 3600);
     sess.assertInvariants();
     try std.testing.expect(sess.isValid(1_700_001_000));
+    try std.testing.expect(!sess.isValid(1_699_999_999));
+    try std.testing.expect(!sess.isValid(1_700_003_600));
     try std.testing.expectEqualSlices(u8, &expected_digest, &sess.master_pk_digest);
 
     // Master key is distinct from ephemeral session key

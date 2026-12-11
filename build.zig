@@ -279,6 +279,40 @@ pub fn build(b: *std.Build) void {
     audit_map_step.dependOn(&run_audit_map.step);
     audit_map_step.dependOn(&run_audit_map_tests.step);
 
+    const mutant_audit_mod = b.createModule(.{
+        .root_source_file = b.path("tools/mutant_audit.zig"),
+        .target = host_target,
+        .optimize = .Debug,
+    });
+    const mutant_audit_exe = b.addExecutable(.{
+        .name = "mutant_audit",
+        .root_module = mutant_audit_mod,
+    });
+    const run_mutant_audit = b.addRunArtifact(mutant_audit_exe);
+    run_mutant_audit.addArg(b.graph.zig_exe);
+    run_mutant_audit.addPassthruArgs();
+    const mutant_audit_tests = b.addTest(.{
+        .root_module = mutant_audit_mod,
+    });
+    const run_mutant_audit_tests = b.addRunArtifact(mutant_audit_tests);
+    for ([_][]const u8{
+        "src/stanza.zig",
+        "src/stream.zig",
+        "src/wipe.zig",
+        "src/envelope.zig",
+        "src/bech32.zig",
+        "src/hpke.zig",
+        "src/revocation.zig",
+        "src/broker.zig",
+        "src/session.zig",
+        "cmd/caisson/main.zig",
+    }) |p| {
+        run_mutant_audit_tests.addFileInput(b.path(p));
+    }
+
+    const test_mutants_step = b.step("test-mutants", "Run AST-anchored security-boundary and crypto-break mutant audit");
+    test_mutants_step.dependOn(&run_mutant_audit.step);
+
     const test_step = b.step("test", "Run all unit tests");
     test_step.dependOn(&run_core_tests.step);
     test_step.dependOn(&run_cli_tests.step);
@@ -286,6 +320,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_vector_tests.step);
     test_step.dependOn(&run_audit_boundaries_tests.step);
     test_step.dependOn(&run_audit_map_tests.step);
+    test_step.dependOn(&run_mutant_audit_tests.step);
 
     // Consumer smoke check (offline isolated cache, 1 MB stack)
     const consumer_smoke_cmd = b.addSystemCommand(&.{
@@ -503,6 +538,7 @@ pub fn build(b: *std.Build) void {
     audit_step.dependOn(&run_audit_boundaries_tests.step);
     audit_step.dependOn(&run_audit_map.step);
     audit_step.dependOn(&run_audit_map_tests.step);
+    audit_step.dependOn(&run_mutant_audit_tests.step);
     audit_step.dependOn(&run_core_tests.step);
     audit_step.dependOn(&run_cli_tests.step);
     audit_step.dependOn(&run_client_tests.step);
