@@ -1109,6 +1109,7 @@ test "parseCommand recognizes Stage 2 commands and references submodules" {
     std.testing.refAllDecls(cmd_serve);
     std.testing.refAllDecls(win_platform);
     std.testing.refAllDecls(@import("vfs_fault_test.zig"));
+    std.testing.refAllDecls(@import("chaos_clock_ipc_test.zig"));
 }
 
 test "runExec injects ordinary secrets and rejects blocked or out-of-contract manifest keys" {
