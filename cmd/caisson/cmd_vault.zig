@@ -48,15 +48,23 @@ pub fn runVault(
         var vlock = try store.acquireVaultLock(gpa, io, dir);
         defer vlock.release();
 
+        const idx_path = try std.fs.path.join(gpa, &.{ dir, "index.age" });
+        defer gpa.free(idx_path);
+        if (Io.Dir.cwd().statFile(io, idx_path, .{ .follow_symlinks = false })) |_| {
+            return error.PathAlreadyExists;
+        } else |err| switch (err) {
+            error.FileNotFound => {},
+            else => return err,
+        }
+
         const index = try gpa.create(caisson.vault_index.VaultIndex);
         index.* = .{};
         defer {
             index.deinit();
             gpa.destroy(index);
         }
-        // Exclusive creation refuses to replace an existing index.age.
-        try store.saveVaultIndex(gpa, io, dir, index, recipients[0..rec_count], true);
         try store.saveVaultRecipients(gpa, io, dir, recipients[0..rec_count]);
+        try store.saveVaultIndex(gpa, io, dir, index, recipients[0..rec_count], true);
         try stdout.print("initialized vault at {s}\n", .{dir});
         try stdout.flush();
         return;
