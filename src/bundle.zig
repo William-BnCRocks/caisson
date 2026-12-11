@@ -41,6 +41,9 @@ pub const Error = error{
     InvalidBase64,
     InvalidMac,
     NoMatchingIdentity,
+    ClassicalRecipientPresent,
+    LegacyTagV1Present,
+    PassphraseRecipientPresent,
     HpkeFailed,
     InvalidChunkSize,
     EmptyFinalChunk,
@@ -390,11 +393,13 @@ pub fn sealDeterministic(
     return out[0..pos];
 }
 
-/// Unseals a C2SP age v1.3 blob using an X-Wing identity `sk_r` into `out`.
+/// Unseals a C2SP age v1.4 blob using an X-Wing identity `sk_r` under `policy` into `out`.
+/// Under `.strict_pq`, rejects headers containing known classical recipient stanzas before HPKE open.
 /// Verifies header MAC before decrypting the STREAM payload, and wipes `out` on any non-overlap failure.
-pub fn unsealXWing(
+pub fn unsealXWingWithPolicy(
     age_blob: []const u8,
     sk_r: *const wipe.Secret(hpke.XWing.SECRET_KEY_LEN),
+    policy: stanza.PqPolicy,
     out: []u8,
 ) Error![]u8 {
     if (slicesOverlap(out, age_blob) or slicesOverlap(out, sk_r.asSlice())) {
@@ -405,16 +410,27 @@ pub fn unsealXWing(
     var file_key: wipe.Secret(stanza.FILE_KEY_LEN) = .empty;
     defer file_key.deinit();
 
-    const hdr = try stanza.unwrapHeaderXWing(age_blob, sk_r, &file_key);
+    const hdr = try stanza.unwrapHeaderXWingWithPolicy(age_blob, sk_r, policy, &file_key);
     return stream.decryptPayload(&file_key, age_blob[hdr.payload_offset..], out);
 }
 
-/// Unseals an encrypted secret manifest blob using `sk_r` and parses all entries into
-/// `entries_out` and `storage_buf`. Always wipes `plaintext_scratch` before returning
-/// (after rejecting overlapping buffers) and wipes `storage_buf` on non-overlap failure.
-pub fn unsealManifestXWing(
+/// Unseals a C2SP age v1.4 blob under `.strict_pq` policy using an X-Wing identity `sk_r` into `out`.
+/// Verifies header MAC before decrypting the STREAM payload, and wipes `out` on any non-overlap failure.
+pub fn unsealXWing(
     age_blob: []const u8,
     sk_r: *const wipe.Secret(hpke.XWing.SECRET_KEY_LEN),
+    out: []u8,
+) Error![]u8 {
+    return unsealXWingWithPolicy(age_blob, sk_r, .strict_pq, out);
+}
+
+/// Unseals an encrypted secret manifest blob using `sk_r` under `policy` and parses all entries into
+/// `entries_out` and `storage_buf`. Always wipes `plaintext_scratch` before returning
+/// (after rejecting overlapping buffers) and wipes `storage_buf` on non-overlap failure.
+pub fn unsealManifestXWingWithPolicy(
+    age_blob: []const u8,
+    sk_r: *const wipe.Secret(hpke.XWing.SECRET_KEY_LEN),
+    policy: stanza.PqPolicy,
     plaintext_scratch: []u8,
     entries_out: []Entry,
     storage_buf: []u8,
@@ -435,8 +451,21 @@ pub fn unsealManifestXWing(
     defer wipe.slice(plaintext_scratch);
     errdefer wipe.slice(storage_buf);
 
-    const plaintext = try unsealXWing(age_blob, sk_r, plaintext_scratch);
+    const plaintext = try unsealXWingWithPolicy(age_blob, sk_r, policy, plaintext_scratch);
     return parseManifest(plaintext, entries_out, storage_buf);
+}
+
+/// Unseals an encrypted secret manifest blob under `.strict_pq` policy using `sk_r` and parses all
+/// entries into `entries_out` and `storage_buf`. Always wipes `plaintext_scratch` before returning
+/// (after rejecting overlapping buffers) and wipes `storage_buf` on non-overlap failure.
+pub fn unsealManifestXWing(
+    age_blob: []const u8,
+    sk_r: *const wipe.Secret(hpke.XWing.SECRET_KEY_LEN),
+    plaintext_scratch: []u8,
+    entries_out: []Entry,
+    storage_buf: []u8,
+) Error![]Entry {
+    return unsealManifestXWingWithPolicy(age_blob, sk_r, .strict_pq, plaintext_scratch, entries_out, storage_buf);
 }
 
 test "manifest format and parse round-trip with quoting, comments, and error wiping" {

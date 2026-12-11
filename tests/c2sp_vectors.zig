@@ -95,6 +95,33 @@ test "C2SP CCTV official age test vectors (mlkem768x25519, HMAC, STREAM)" {
                 defer sk.deinit();
                 try caisson.bech32.decodePqIdentity(id_str, &sk);
 
+                if (std.mem.eql(u8, vec.name, "hybrid_and_x25519")) {
+                    const info = try caisson.stanza.inspectHeader(meta.age_blob);
+                    try std.testing.expectEqual(caisson.stanza.PqPosture.mixed_classical_downgrade, info.posture);
+                    try std.testing.expectEqual(@as(usize, 1), info.pq_stanza_count);
+                    try std.testing.expectEqual(@as(usize, 1), info.classical_stanza_count);
+                    try std.testing.expectError(
+                        error.ClassicalRecipientPresent,
+                        caisson.bundle.unsealXWing(meta.age_blob, &sk, &pt_buf),
+                    );
+                    const pt = try caisson.bundle.unsealXWingWithPolicy(meta.age_blob, &sk, .allow_mixed, &pt_buf);
+                    if (meta.payload_sha256) |expected_hash| {
+                        var actual_hash: [32]u8 = undefined;
+                        Sha256.hash(pt, &actual_hash, .{});
+                        try std.testing.expectEqualSlices(u8, &expected_hash, &actual_hash);
+                    }
+                    continue;
+                }
+                if (std.mem.eql(u8, vec.name, "hybrid_grease")) {
+                    const info = try caisson.stanza.inspectHeader(meta.age_blob);
+                    try std.testing.expectEqual(caisson.stanza.PqPosture.pq_only, info.posture);
+                }
+                if (std.mem.eql(u8, vec.name, "hybrid_extra_argument") or
+                    std.mem.eql(u8, vec.name, "hybrid_short_share"))
+                {
+                    try std.testing.expectError(error.InvalidStanza, caisson.stanza.inspectHeader(meta.age_blob));
+                }
+
                 const res = caisson.bundle.unsealXWing(meta.age_blob, &sk, &pt_buf);
                 switch (meta.expect) {
                     .success => {

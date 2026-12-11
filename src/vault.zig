@@ -83,6 +83,9 @@ pub const Error = error{
     InvalidBase64,
     InvalidMac,
     NoMatchingIdentity,
+    ClassicalRecipientPresent,
+    LegacyTagV1Present,
+    PassphraseRecipientPresent,
     HpkeFailed,
     InvalidChunkSize,
     EmptyFinalChunk,
@@ -638,6 +641,9 @@ pub fn mapBundleError(err: bundle.Error) Error {
         error.InvalidBase64 => error.InvalidBase64,
         error.InvalidMac => error.InvalidMac,
         error.NoMatchingIdentity => error.NoMatchingIdentity,
+        error.ClassicalRecipientPresent => error.ClassicalRecipientPresent,
+        error.LegacyTagV1Present => error.LegacyTagV1Present,
+        error.PassphraseRecipientPresent => error.PassphraseRecipientPresent,
         error.HpkeFailed => error.HpkeFailed,
         error.InvalidChunkSize => error.InvalidChunkSize,
         error.EmptyFinalChunk => error.EmptyFinalChunk,
@@ -647,6 +653,12 @@ pub fn mapBundleError(err: bundle.Error) Error {
         error.AuthenticationFailed => error.AuthenticationFailed,
         else => error.InvalidFrame,
     };
+}
+
+test "mapBundleError preserves strict PQ policy errors" {
+    try std.testing.expectEqual(Error.ClassicalRecipientPresent, mapBundleError(bundle.Error.ClassicalRecipientPresent));
+    try std.testing.expectEqual(Error.LegacyTagV1Present, mapBundleError(bundle.Error.LegacyTagV1Present));
+    try std.testing.expectEqual(Error.PassphraseRecipientPresent, mapBundleError(bundle.Error.PassphraseRecipientPresent));
 }
 
 test "fixed-bucket padding conceals secret size and rejects tampered padding" {
