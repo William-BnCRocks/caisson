@@ -48,6 +48,8 @@ pub const Scope = struct {
     method_mask: capsule.MethodMask,
     path_prefix: []const u8,
     inject_mode: capsule.InjectMode,
+    runner_id: []const u8,
+    class_tags: []const []const u8 = &.{},
 };
 
 pub const Claims = struct {
@@ -93,6 +95,40 @@ fn slicesOverlap(a: []const u8, b: []const u8) bool {
         (b_start >= a_start and b_start - a_start < a.len);
 }
 
+fn hexNibble(ch: u8) ?u8 {
+    return switch (ch) {
+        '0'...'9' => ch - '0',
+        'a'...'f' => ch - 'a' + 10,
+        'A'...'F' => ch - 'A' + 10,
+        else => null,
+    };
+}
+
+fn isSafePathPrefix(path: []const u8) bool {
+    if (path.len == 0 or path.len > capsule.MAX_PATH_LEN or path[0] != '/') return false;
+    for (path) |ch| {
+        if (ch <= 0x20 or ch >= 0x7f or ch == '\\' or ch == '?' or ch == '#') return false;
+    }
+    var it = std.mem.splitScalar(u8, path, '/');
+    while (it.next()) |seg| {
+        if (std.mem.eql(u8, seg, ".") or std.mem.eql(u8, seg, "..")) return false;
+    }
+    var i: usize = 0;
+    while (i < path.len) : (i += 1) {
+        if (path[i] == '%') {
+            if (i + 2 >= path.len) return false;
+            const hi = hexNibble(path[i + 1]) orelse return false;
+            const lo = hexNibble(path[i + 2]) orelse return false;
+            const decoded: u8 = (hi << 4) | lo;
+            if (decoded == '.' or decoded == '/' or decoded == '\\' or decoded == '%' or decoded < 0x20 or decoded == 0x7f) {
+                return false;
+            }
+            i += 2;
+        }
+    }
+    return true;
+}
+
 /// Validates an optional SDK-compatible prefix (e.g. `""`, `"sk-"`, `"ghp_"`).
 /// Disallows `.` so a prefix can never spoof `HANDLE_MARKER`.
 pub fn isValidSdkPrefix(prefix: []const u8) bool {
@@ -112,24 +148,33 @@ fn validateScope(scope: Scope) Error!void {
         return error.InvalidScope;
     }
     for (scope.host) |ch| {
-        if (ch <= 0x20 or ch >= 0x7f or ch == '/' or ch == '\\' or ch == '@') {
+        if (ch <= 0x20 or ch >= 0x7f or ch == '*' or ch == '/' or ch == '\\' or ch == '@') {
             return error.InvalidScope;
         }
     }
-    if (scope.path_prefix.len == 0 or scope.path_prefix.len > capsule.MAX_PATH_LEN or scope.path_prefix[0] != '/') {
+    if (!isSafePathPrefix(scope.path_prefix)) {
         return error.InvalidScope;
-    }
-    for (scope.path_prefix) |ch| {
-        if (ch <= 0x20 or ch >= 0x7f) return error.InvalidScope;
     }
     const raw_mask: u8 = @bitCast(scope.method_mask);
     if (scope.method_mask._reserved != 0 or raw_mask == 0) {
         return error.InvalidScope;
     }
+    if (!revocation.isValidIdentifier(scope.runner_id, revocation.MAX_RUNNER_ID_LEN)) {
+        return error.InvalidScope;
+    }
+    if (scope.class_tags.len > revocation.MAX_CLASS_TAGS) {
+        return error.InvalidScope;
+    }
+    for (scope.class_tags) |tag| {
+        if (!revocation.isValidIdentifier(tag, revocation.MAX_TAG_LEN)) {
+            return error.InvalidScope;
+        }
+    }
 }
 
 /// Computes the 16-byte domain-separated BLAKE3 digest binding target host
-/// (ASCII-lowercased), allowed HTTP methods, path prefix, and injection mode.
+/// (ASCII-lowercased), allowed HTTP methods, path prefix, injection mode,
+/// runner ID, and class tags (ASCII-lowercased).
 pub fn computeScopeHash(scope: Scope) Error![SCOPE_HASH_LEN]u8 {
     try validateScope(scope);
 
@@ -153,6 +198,19 @@ pub fn computeScopeHash(scope: Scope) Error![SCOPE_HASH_LEN]u8 {
 
     h.update(&.{@backingInt(scope.inject_mode)});
 
+    std.mem.writeInt(u16, &len_buf, @intCast(scope.runner_id.len), .little);
+    h.update(&len_buf);
+    h.update(scope.runner_id);
+
+    h.update(&.{@intCast(scope.class_tags.len)});
+    for (scope.class_tags) |tag| {
+        std.mem.writeInt(u16, &len_buf, @intCast(tag.len), .little);
+        h.update(&len_buf);
+        for (tag) |ch| {
+            h.update(&.{std.ascii.toLower(ch)});
+        }
+    }
+
     var out: [SCOPE_HASH_LEN]u8 = undefined;
     h.final(&out);
     return out;
@@ -163,7 +221,12 @@ fn computeMac(
     sdk_prefix: []const u8,
     payload: *const [PAYLOAD_LEN]u8,
 ) [MAC_LEN]u8 {
-    var h = std.crypto.hash.Blake3.init(.{ .key = key.* });
+    var key_copy: [KEY_LEN]u8 = key.*;
+    defer wipe.array(KEY_LEN, &key_copy);
+
+    var h = std.crypto.hash.Blake3.init(.{ .key = key_copy });
+    defer wipe.value(std.crypto.hash.Blake3, &h);
+
     h.update(MAC_DOMAIN);
     h.update(&.{0});
     h.update(&.{@intCast(sdk_prefix.len)});
@@ -189,6 +252,9 @@ pub fn mint(
         return error.InvalidPrefix;
     }
     if ((params.flags & ~KNOWN_FLAGS_MASK) != 0) {
+        return error.InvalidHandle;
+    }
+    if (params.epoch == 0) {
         return error.InvalidHandle;
     }
     if (params.expires_at <= params.issued_at) {
@@ -230,7 +296,8 @@ pub fn mint(
 }
 
 /// Verifies a stateless capability handle in constant time against `key`,
-/// `[issued_at, expires_at)`, `revocations`, and `expected_scope`.
+/// `[issued_at, expires_at)`, `expected_scope` (authenticating host, method,
+/// path, inject mode, runner ID, and class tags), and `revocations`.
 pub fn verify(
     key: *const [KEY_LEN]u8,
     handle: []const u8,
@@ -292,6 +359,9 @@ pub fn verify(
     var scope_hash: [SCOPE_HASH_LEN]u8 = undefined;
     @memcpy(&scope_hash, frame[44..60]);
 
+    if (epoch == 0) {
+        return error.InvalidHandle;
+    }
     if (expires_at <= issued_at) {
         return error.InvalidTimeRange;
     }
@@ -302,13 +372,14 @@ pub fn verify(
         return error.Expired;
     }
 
-    if (revocations.isRevoked(epoch, &capsule_id, "", &.{})) {
-        return error.Revoked;
-    }
-
+    // Authenticate scope (including runner_id and class_tags) before revocation lookup.
     const expected_scope_hash = try computeScopeHash(expected_scope);
     if (!std.crypto.timing_safe.eql([SCOPE_HASH_LEN]u8, expected_scope_hash, scope_hash)) {
         return error.ScopeMismatch;
+    }
+
+    if (revocations.isRevoked(epoch, &capsule_id, expected_scope.runner_id, expected_scope.class_tags)) {
+        return error.Revoked;
     }
 
     var result: VerifiedHandle = .{
@@ -357,11 +428,19 @@ pub fn extractAndVerifyFromHeaders(
     const raw_val = headers[idx].value;
 
     const handle_slice = if (bearer_scheme) blk: {
-        const prefix = "bearer ";
-        if (raw_val.len <= prefix.len or !std.ascii.eqlIgnoreCase(raw_val[0..prefix.len], prefix)) {
+        const scheme = "bearer";
+        if (raw_val.len <= scheme.len + 1 or
+            !std.ascii.eqlIgnoreCase(raw_val[0..scheme.len], scheme) or
+            raw_val[scheme.len] != ' ')
+        {
             return error.InvalidHandle;
         }
-        break :blk raw_val[prefix.len..];
+        var pos: usize = scheme.len + 1;
+        while (pos < raw_val.len and raw_val[pos] == ' ') : (pos += 1) {}
+        if (pos >= raw_val.len) {
+            return error.InvalidHandle;
+        }
+        break :blk raw_val[pos..];
     } else raw_val;
 
     const verified = try verify(key, handle_slice, expected_scope, now_unix, revocations);
@@ -375,11 +454,14 @@ test "mint and verify stateless capability handle with SDK prefixes" {
     const key: [KEY_LEN]u8 = @splat(0x42);
     const capsule_id: revocation.CapsuleId = @splat(0x9a);
     const revocations: revocation.RevocationStore = .{};
+    const tags = [_][]const u8{ "prod", "llm" };
     const scope: Scope = .{
         .host = "api.openai.com",
         .method_mask = .{ .post = true },
         .path_prefix = "/v1/responses",
         .inject_mode = .bearer_header,
+        .runner_id = "runner-openai-1",
+        .class_tags = &tags,
     };
 
     var buf: [MAX_HANDLE_LEN]u8 = undefined;
@@ -395,12 +477,15 @@ test "mint and verify stateless capability handle with SDK prefixes" {
 
     try std.testing.expect(std.mem.startsWith(u8, handle, "sk-csn_cap_v1."));
 
-    // Host comparison is case-insensitive.
+    // Host and class tag comparisons are ASCII case-insensitive.
+    const upper_tags = [_][]const u8{ "PROD", "LLM" };
     const verified = try verify(&key, handle, .{
         .host = "API.OPENAI.COM",
         .method_mask = .{ .post = true },
         .path_prefix = "/v1/responses",
         .inject_mode = .bearer_header,
+        .runner_id = "runner-openai-1",
+        .class_tags = &upper_tags,
     }, 1_700_000_100, &revocations);
 
     try std.testing.expectEqualStrings("sk-", verified.sdkPrefix());
@@ -419,6 +504,7 @@ test "verify rejects tampered MAC, wrong key, and prefix substitution" {
         .method_mask = .{ .get = true, .post = true },
         .path_prefix = "/repos/",
         .inject_mode = .bearer_header,
+        .runner_id = "runner-gh-1",
     };
 
     var buf: [MAX_HANDLE_LEN]u8 = undefined;
@@ -446,15 +532,18 @@ test "verify rejects tampered MAC, wrong key, and prefix substitution" {
     try std.testing.expectError(error.InvalidMac, verify(&key, swapped[0..handle.len], scope, 150, &revocations));
 }
 
-test "verify enforces time window, revocation store, and confused-deputy scope binding" {
+test "verify enforces time window, hierarchical revocations, and confused-deputy scope binding" {
     const key: [KEY_LEN]u8 = @splat(0x55);
     const capsule_id: revocation.CapsuleId = @splat(0x7c);
     var revocations: revocation.RevocationStore = .{};
+    const tags = [_][]const u8{"payments"};
     const scope: Scope = .{
         .host = "api.stripe.com",
         .method_mask = .{ .post = true },
         .path_prefix = "/v1/charges",
         .inject_mode = .bearer_header,
+        .runner_id = "runner-stripe-1",
+        .class_tags = &tags,
     };
 
     var buf: [MAX_HANDLE_LEN]u8 = undefined;
@@ -473,31 +562,65 @@ test "verify enforces time window, revocation store, and confused-deputy scope b
     _ = try verify(&key, handle, scope, 1999, &revocations);
     try std.testing.expectError(error.Expired, verify(&key, handle, scope, 2000, &revocations));
 
-    // Confused-deputy checks: host, method, path, inject mode.
+    // Confused-deputy checks: host, method, path, inject mode, runner_id, class_tags.
     try std.testing.expectError(error.ScopeMismatch, verify(&key, handle, .{
         .host = "evil.example.com",
         .method_mask = scope.method_mask,
         .path_prefix = scope.path_prefix,
         .inject_mode = scope.inject_mode,
+        .runner_id = scope.runner_id,
+        .class_tags = scope.class_tags,
     }, 1500, &revocations));
     try std.testing.expectError(error.ScopeMismatch, verify(&key, handle, .{
         .host = scope.host,
         .method_mask = .{ .delete = true },
         .path_prefix = scope.path_prefix,
         .inject_mode = scope.inject_mode,
+        .runner_id = scope.runner_id,
+        .class_tags = scope.class_tags,
     }, 1500, &revocations));
     try std.testing.expectError(error.ScopeMismatch, verify(&key, handle, .{
         .host = scope.host,
         .method_mask = scope.method_mask,
         .path_prefix = "/v1/refunds",
         .inject_mode = scope.inject_mode,
+        .runner_id = scope.runner_id,
+        .class_tags = scope.class_tags,
     }, 1500, &revocations));
     try std.testing.expectError(error.ScopeMismatch, verify(&key, handle, .{
         .host = scope.host,
         .method_mask = scope.method_mask,
         .path_prefix = scope.path_prefix,
         .inject_mode = .custom_header,
+        .runner_id = scope.runner_id,
+        .class_tags = scope.class_tags,
     }, 1500, &revocations));
+    try std.testing.expectError(error.ScopeMismatch, verify(&key, handle, .{
+        .host = scope.host,
+        .method_mask = scope.method_mask,
+        .path_prefix = scope.path_prefix,
+        .inject_mode = scope.inject_mode,
+        .runner_id = "runner-other",
+        .class_tags = scope.class_tags,
+    }, 1500, &revocations));
+    try std.testing.expectError(error.ScopeMismatch, verify(&key, handle, .{
+        .host = scope.host,
+        .method_mask = scope.method_mask,
+        .path_prefix = scope.path_prefix,
+        .inject_mode = scope.inject_mode,
+        .runner_id = scope.runner_id,
+        .class_tags = &.{},
+    }, 1500, &revocations));
+
+    // Revocation by runner_id.
+    var runner_revocations: revocation.RevocationStore = .{};
+    try runner_revocations.revokeRunner("runner-stripe-1", 0);
+    try std.testing.expectError(error.Revoked, verify(&key, handle, scope, 1500, &runner_revocations));
+
+    // Revocation by class tag (case-insensitive).
+    var tag_revocations: revocation.RevocationStore = .{};
+    try tag_revocations.revokeTag("PAYMENTS", 0);
+    try std.testing.expectError(error.Revoked, verify(&key, handle, scope, 1500, &tag_revocations));
 
     // Revocation by capsule_id.
     try revocations.revokeCapsule(capsule_id, 0);
@@ -509,7 +632,7 @@ test "verify enforces time window, revocation store, and confused-deputy scope b
     try std.testing.expectError(error.Revoked, verify(&key, handle, scope, 1500, &epoch_revocations));
 }
 
-test "extractAndVerifyFromHeaders handles Bearer and custom headers and rejects duplicates" {
+test "extractAndVerifyFromHeaders handles Bearer (1*SP), custom headers, and rejects duplicates" {
     const key: [KEY_LEN]u8 = @splat(0xaa);
     const revocations: revocation.RevocationStore = .{};
     const scope: Scope = .{
@@ -517,6 +640,7 @@ test "extractAndVerifyFromHeaders handles Bearer and custom headers and rejects 
         .method_mask = .{ .post = true },
         .path_prefix = "/v1/messages",
         .inject_mode = .custom_header,
+        .runner_id = "runner-anth-1",
     };
 
     var handle_buf: [MAX_HANDLE_LEN]u8 = undefined;
@@ -529,10 +653,11 @@ test "extractAndVerifyFromHeaders handles Bearer and custom headers and rejects 
         .scope = scope,
     }, &handle_buf);
 
-    var bearer_buf: [MAX_HANDLE_LEN + 7]u8 = undefined;
-    @memcpy(bearer_buf[0..7], "Bearer ");
-    @memcpy(bearer_buf[7 .. 7 + handle.len], handle);
-    const bearer_val = bearer_buf[0 .. 7 + handle.len];
+    // RFC 6750 §2.1 permits 1*SP between Bearer and the token.
+    var bearer_buf: [MAX_HANDLE_LEN + 9]u8 = undefined;
+    @memcpy(bearer_buf[0..9], "Bearer   ");
+    @memcpy(bearer_buf[9 .. 9 + handle.len], handle);
+    const bearer_val = bearer_buf[0 .. 9 + handle.len];
 
     const headers_bearer = [_]broker.Header{
         .{ .name = "Content-Type", .value = "application/json" },
@@ -549,6 +674,15 @@ test "extractAndVerifyFromHeaders handles Bearer and custom headers and rejects 
     );
     try std.testing.expectEqual(@as(usize, 1), extracted.header_index);
     try std.testing.expectEqualStrings("sk-ant-", extracted.verified.sdkPrefix());
+
+    // Empty Bearer token after spaces fails closed.
+    const headers_empty_bearer = [_]broker.Header{
+        .{ .name = "Authorization", .value = "Bearer   " },
+    };
+    try std.testing.expectError(
+        error.InvalidHandle,
+        extractAndVerifyFromHeaders(&key, &headers_empty_bearer, "Authorization", true, scope, 550, &revocations),
+    );
 
     // Custom header without Bearer scheme.
     const headers_custom = [_]broker.Header{
@@ -585,13 +719,14 @@ test "extractAndVerifyFromHeaders handles Bearer and custom headers and rejects 
     );
 }
 
-test "mint rejects invalid prefixes, invalid scopes, bad time ranges, small/overlapping buffers" {
+test "mint rejects invalid prefixes, epoch 0, wildcards, traversal paths, bad time ranges, small/overlapping buffers" {
     const key: [KEY_LEN]u8 = @splat(0x77);
     const valid_scope: Scope = .{
         .host = "api.example.com",
         .method_mask = .{ .get = true },
         .path_prefix = "/v1/",
         .inject_mode = .bearer_header,
+        .runner_id = "runner-1",
     };
     var buf: [MAX_HANDLE_LEN]u8 = undefined;
 
@@ -604,6 +739,14 @@ test "mint rejects invalid prefixes, invalid scopes, bad time ranges, small/over
         .scope = valid_scope,
     }, &buf));
 
+    try std.testing.expectError(error.InvalidHandle, mint(&key, .{
+        .capsule_id = @splat(1),
+        .issued_at = 1,
+        .expires_at = 2,
+        .epoch = 0,
+        .scope = valid_scope,
+    }, &buf));
+
     try std.testing.expectError(error.InvalidTimeRange, mint(&key, .{
         .capsule_id = @splat(1),
         .issued_at = 10,
@@ -612,18 +755,27 @@ test "mint rejects invalid prefixes, invalid scopes, bad time ranges, small/over
         .scope = valid_scope,
     }, &buf));
 
-    try std.testing.expectError(error.InvalidScope, mint(&key, .{
-        .capsule_id = @splat(1),
-        .issued_at = 1,
-        .expires_at = 2,
-        .epoch = 1,
-        .scope = .{
-            .host = "api.example.com",
-            .method_mask = .{},
-            .path_prefix = "/v1/",
-            .inject_mode = .bearer_header,
-        },
-    }, &buf));
+    // Wildcard host, traversal paths, query/fragment, encoded separators, empty runner_id.
+    const bad_scopes = [_]Scope{
+        .{ .host = "*", .method_mask = .{ .get = true }, .path_prefix = "/v1/", .inject_mode = .bearer_header, .runner_id = "runner-1" },
+        .{ .host = "*.example.com", .method_mask = .{ .get = true }, .path_prefix = "/v1/", .inject_mode = .bearer_header, .runner_id = "runner-1" },
+        .{ .host = "api.example.com", .method_mask = .{ .get = true }, .path_prefix = "/v1/../admin", .inject_mode = .bearer_header, .runner_id = "runner-1" },
+        .{ .host = "api.example.com", .method_mask = .{ .get = true }, .path_prefix = "/v1/%2e%2e/admin", .inject_mode = .bearer_header, .runner_id = "runner-1" },
+        .{ .host = "api.example.com", .method_mask = .{ .get = true }, .path_prefix = "/v1/items?a=1", .inject_mode = .bearer_header, .runner_id = "runner-1" },
+        .{ .host = "api.example.com", .method_mask = .{ .get = true }, .path_prefix = "/v1/items#frag", .inject_mode = .bearer_header, .runner_id = "runner-1" },
+        .{ .host = "api.example.com", .method_mask = .{ .get = true }, .path_prefix = "/v1\\admin", .inject_mode = .bearer_header, .runner_id = "runner-1" },
+        .{ .host = "api.example.com", .method_mask = .{}, .path_prefix = "/v1/", .inject_mode = .bearer_header, .runner_id = "runner-1" },
+        .{ .host = "api.example.com", .method_mask = .{ .get = true }, .path_prefix = "/v1/", .inject_mode = .bearer_header, .runner_id = "" },
+    };
+    for (bad_scopes) |bad| {
+        try std.testing.expectError(error.InvalidScope, mint(&key, .{
+            .capsule_id = @splat(1),
+            .issued_at = 1,
+            .expires_at = 2,
+            .epoch = 1,
+            .scope = bad,
+        }, &buf));
+    }
 
     try std.testing.expectError(error.OutputTooSmall, mint(&key, .{
         .capsule_id = @splat(1),
