@@ -450,21 +450,14 @@ pub fn saveVaultIndex(
     const idx_path = try std.fs.path.join(gpa, &.{ vault_dir, "index.age" });
     defer gpa.free(idx_path);
     if (exclusive_create) {
-        var file = try Io.Dir.cwd().createFile(io, idx_path, .{
-            .exclusive = true,
-            .permissions = .default_file,
-        });
-        var cleanup = true;
-        errdefer if (cleanup) Io.Dir.cwd().deleteFile(io, idx_path) catch {};
-        {
-            defer file.close(io);
-            try file.writeStreamingAll(io, sealed);
-            try file.sync(io);
+        if (Io.Dir.cwd().statFile(io, idx_path, .{ .follow_symlinks = false })) |_| {
+            return error.PathAlreadyExists;
+        } else |err| switch (err) {
+            error.FileNotFound => {},
+            else => return err,
         }
-        cleanup = false;
-    } else {
-        try writeAtomicFile(gpa, io, idx_path, sealed, false);
     }
+    try writeAtomicFile(gpa, io, idx_path, sealed, false);
 }
 
 /// Assigns `rec.id` and `rec.lamport`: if an entry with `label` already exists
