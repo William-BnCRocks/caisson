@@ -181,6 +181,7 @@ pub fn build(b: *std.Build) void {
 
     const test_broker_step = b.step("test-broker", "Run sans-IO capability broker tests");
     test_broker_step.dependOn(&addFileTestRun(b, "src/broker.zig", target, optimize).step);
+    test_broker_step.dependOn(&addFileTestRun(b, "src/capability_handle.zig", target, optimize).step);
 
     const cli_tests = b.addTest(.{
         .root_module = cli_exe.root_module,
