@@ -69,6 +69,7 @@ pub const RunArgs = struct {
     identity_path: ?[]const u8 = null,
     bundle_path: []const u8,
     child_argv: []const []const u8,
+    allow_legacy_stanzas: bool = false,
     allow_keys: [MAX_ALLOW_ENV_RULES][]const u8 = @splat(""),
     allow_key_count: usize = 0,
     allow_prefixes: [MAX_ALLOW_ENV_RULES][]const u8 = @splat(""),
@@ -83,9 +84,10 @@ pub const RunArgs = struct {
     }
 };
 
-/// Parses `caisson run [-k <identity-file>] [--allow-key <KEY>] [--allow-prefix <PREFIX>] [--] <bundle.age> -- <cmd> [args...]`.
+/// Parses `caisson run [-k <identity-file>] [--allow-legacy-stanzas] [--allow-key <KEY>] [--allow-prefix <PREFIX>] [--] <bundle.age> -- <cmd> [args...]`.
 pub fn parseRunArgs(args: []const []const u8) !RunArgs {
     var identity_path: ?[]const u8 = null;
+    var allow_legacy_stanzas = false;
     var allow_keys: [MAX_ALLOW_ENV_RULES][]const u8 = @splat("");
     var allow_key_count: usize = 0;
     var allow_prefixes: [MAX_ALLOW_ENV_RULES][]const u8 = @splat("");
@@ -116,6 +118,9 @@ pub fn parseRunArgs(args: []const []const u8) !RunArgs {
             allow_prefixes[allow_prefix_count] = prefix;
             allow_prefix_count += 1;
             i += 2;
+        } else if (std.mem.eql(u8, arg, "--allow-legacy-stanzas")) {
+            allow_legacy_stanzas = true;
+            i += 1;
         } else if (std.mem.eql(u8, arg, "--")) {
             i += 1;
             break;
@@ -139,6 +144,7 @@ pub fn parseRunArgs(args: []const []const u8) !RunArgs {
         .identity_path = identity_path,
         .bundle_path = bundle_path,
         .child_argv = args[i..],
+        .allow_legacy_stanzas = allow_legacy_stanzas,
         .allow_keys = allow_keys,
         .allow_key_count = allow_key_count,
         .allow_prefixes = allow_prefixes,
@@ -476,6 +482,64 @@ fn readInputBytes(gpa: std.mem.Allocator, io: Io, path: ?[]const u8, max_bytes: 
     return readAllBoundedWiping(gpa, io, .stdin(), max_bytes);
 }
 
+fn readHeaderPrefixFromFile(gpa: std.mem.Allocator, io: Io, file: Io.File) ![]u8 {
+    const max_bytes = caisson.stanza.MAX_HEADER_LEN;
+    var chunk: [4096]u8 = undefined;
+    var buf: []u8 = &.{};
+    var len: usize = 0;
+    var footer_start: ?usize = null;
+    errdefer if (buf.len > 0) gpa.free(buf);
+
+    while (true) {
+        if (len >= max_bytes) return error.HeaderTooLarge;
+        const want = @min(chunk.len, max_bytes - len);
+        const n = file.readStreaming(io, &.{chunk[0..want]}) catch |err| switch (err) {
+            error.EndOfStream => break,
+            else => return err,
+        };
+        if (n == 0) continue;
+
+        const prev_len = len;
+        if (len + n > buf.len) {
+            const next_cap = @min(max_bytes, @max(@as(usize, 4096), @max(buf.len * 2, len + n)));
+            const next_buf = try gpa.alloc(u8, next_cap);
+            if (len > 0) @memcpy(next_buf[0..len], buf[0..len]);
+            if (buf.len > 0) gpa.free(buf);
+            buf = next_buf;
+        }
+        @memcpy(buf[len..][0..n], chunk[0..n]);
+        len += n;
+
+        if (footer_start == null) {
+            const scan_from = if (prev_len >= 4) prev_len - 4 else 0;
+            if (std.mem.indexOfPos(u8, buf[0..len], scan_from, "\n--- ")) |idx| {
+                footer_start = idx + 1;
+            }
+        }
+        if (footer_start) |fstart| {
+            if (std.mem.indexOfScalarPos(u8, buf[0..len], fstart, '\n')) |nl| {
+                len = nl + 1;
+                break;
+            }
+        }
+    }
+
+    if (len == buf.len) return buf;
+    const exact = try gpa.alloc(u8, len);
+    if (len > 0) @memcpy(exact, buf[0..len]);
+    if (buf.len > 0) gpa.free(buf);
+    return exact;
+}
+
+fn readHeaderPrefix(gpa: std.mem.Allocator, io: Io, path: ?[]const u8) ![]u8 {
+    if (path) |p| {
+        var file = try Io.Dir.cwd().openFile(io, p, .{});
+        defer file.close(io);
+        return readHeaderPrefixFromFile(gpa, io, file);
+    }
+    return readHeaderPrefixFromFile(gpa, io, .stdin());
+}
+
 fn writeOutputBytes(
     gpa: std.mem.Allocator,
     io: Io,
@@ -755,15 +819,16 @@ pub fn parseInspectArgs(args: []const []const u8) !InspectArgs {
 
 fn runInspect(gpa: std.mem.Allocator, io: Io, args: []const []const u8, stdout: *Io.Writer) !u8 {
     const parsed = try parseInspectArgs(args);
-    const age_blob = try readInputBytes(gpa, io, parsed.in_path, MAX_CLI_INPUT_BYTES + caisson.stanza.MAX_HEADER_LEN);
-    defer gpa.free(age_blob);
+    const age_header = try readHeaderPrefix(gpa, io, parsed.in_path);
+    defer gpa.free(age_header);
 
-    const info = try caisson.stanza.inspectHeader(age_blob);
+    const info = try caisson.stanza.inspectHeader(age_header);
     try stdout.print(
         "posture: {s}\n" ++
             "stanzas: {d}\n" ++
             "pq: {d}\n" ++
             "legacy_tag_v1: {d}\n" ++
+            "passphrase: {d}\n" ++
             "classical: {d}\n" ++
             "unknown: {d}\n" ++
             "payload_offset: {d}\n",
@@ -772,6 +837,7 @@ fn runInspect(gpa: std.mem.Allocator, io: Io, args: []const []const u8, stdout: 
             info.stanza_count,
             info.pq_stanza_count,
             info.legacy_tag_v1_count,
+            info.passphrase_stanza_count,
             info.classical_stanza_count,
             info.unknown_stanza_count,
             info.payload_offset,
@@ -811,10 +877,12 @@ fn runExec(gpa: std.mem.Allocator, io: Io, env_map: *const std.process.Environ.M
         gpa.free(storage_buf);
     }
 
+    const policy: caisson.stanza.PqPolicy = if (parsed_args.allow_legacy_stanzas) .allow_mixed else .strict_pq;
     var entries_buf: [caisson.bundle.MAX_ENTRIES]caisson.bundle.Entry = undefined;
-    const entries = try caisson.bundle.unsealManifestXWing(
+    const entries = try caisson.bundle.unsealManifestXWingWithPolicy(
         age_blob,
         &sk_r,
+        policy,
         pt_scratch,
         &entries_buf,
         storage_buf,
@@ -857,7 +925,7 @@ fn printHelp(stdout: *Io.Writer) !void {
             "  caisson seal -r <recipient> [-r ...] [-R <recipients-file>] [-i <in>] [-o <out>]\n" ++
             "  caisson unseal -k <identity-file> [-i <in>] [-o <out>] [--allow-legacy-stanzas]\n" ++
             "  caisson inspect [-i <in> | <in>] [--strict]\n" ++
-            "  caisson run -k <identity-file> [--allow-key <KEY>] [--allow-prefix <PREFIX>] [--] <bundle.age> -- <cmd> [args...]\n" ++
+            "  caisson run -k <identity-file> [--allow-legacy-stanzas] [--allow-key <KEY>] [--allow-prefix <PREFIX>] [--] <bundle.age> -- <cmd> [args...]\n" ++
             "  caisson vault <init|put|get|list> --dir <vault-dir> ...\n" ++
             "  caisson import --from <bw|op> --ref <id-or-op-uri> --dir <vault-dir> ...\n" ++
             "  caisson grant --broker-recipient <age1pq1...> --runner <id> --host <host> ...\n" ++
@@ -1325,4 +1393,58 @@ test "parseInspectArgs handles positional file, -i flag, --strict, and duplicate
 
     try std.testing.expectError(error.DuplicateInput, parseInspectArgs(&.{ "caisson", "inspect", "-i", "a.age", "b.age" }));
     try std.testing.expectError(error.UnknownFlag, parseInspectArgs(&.{ "caisson", "inspect", "--bogus" }));
+
+    const run_strict = try parseRunArgs(&.{ "caisson", "run", "-k", "id.txt", "env.age", "--", "/bin/true" });
+    try std.testing.expect(!run_strict.allow_legacy_stanzas);
+    const run_legacy = try parseRunArgs(&.{ "caisson", "run", "-k", "id.txt", "--allow-legacy-stanzas", "env.age", "--", "/bin/true" });
+    try std.testing.expect(run_legacy.allow_legacy_stanzas);
+}
+
+test "readHeaderPrefix stops at header footer without reading trailing payload" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const tmp_len = try tmp.dir.realPath(io, &dir_buf);
+    const file_path = try std.fs.path.join(gpa, &.{ dir_buf[0..tmp_len], "big.age" });
+    defer gpa.free(file_path);
+
+    var sk: caisson.wipe.Secret(caisson.hpke.XWing.SECRET_KEY_LEN) = .empty;
+    defer sk.deinit();
+    @memset(sk.asMutSlice(), 0x31);
+    var pk: [caisson.hpke.XWing.PUBLIC_KEY_LEN]u8 = undefined;
+    try caisson.hpke.XWing.derivePublicKey(&sk, &pk);
+
+    var fk: caisson.wipe.Secret(caisson.stanza.FILE_KEY_LEN) = .empty;
+    defer fk.deinit();
+    @memset(fk.asMutSlice(), 0x32);
+    var enc_seed: caisson.wipe.Secret(caisson.hpke.XWing.ENCAPS_SEED_LEN) = .empty;
+    defer enc_seed.deinit();
+    @memset(enc_seed.asMutSlice(), 0x33);
+
+    var stanza_buf: [4096]u8 = undefined;
+    const st = try caisson.stanza.formatMlKem768X25519Stanza(&pk, &fk, &enc_seed, &stanza_buf);
+    var hdr_buf: [4096]u8 = undefined;
+    const hdr = try caisson.stanza.buildHeader(st, &fk, &hdr_buf);
+
+    {
+        var f = try Io.Dir.cwd().createFile(io, file_path, .{});
+        defer f.close(io);
+        try f.writeStreamingAll(io, hdr);
+        // Append 17 MiB of trailing payload (exceeds MAX_CLI_INPUT_BYTES) to prove header-only stop.
+        const zero_block: [64 * 1024]u8 = @splat(0);
+        for (0..272) |_| {
+            try f.writeStreamingAll(io, &zero_block);
+        }
+    }
+
+    const prefix = try readHeaderPrefix(gpa, io, file_path);
+    defer gpa.free(prefix);
+    try std.testing.expectEqual(hdr.len, prefix.len);
+    const info = try caisson.stanza.inspectHeader(prefix);
+    try std.testing.expectEqual(caisson.stanza.PqPosture.pq_only, info.posture);
+    try std.testing.expectEqual(hdr.len, info.payload_offset);
 }

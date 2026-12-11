@@ -116,6 +116,11 @@ test "C2SP CCTV official age test vectors (mlkem768x25519, HMAC, STREAM)" {
                     const info = try caisson.stanza.inspectHeader(meta.age_blob);
                     try std.testing.expectEqual(caisson.stanza.PqPosture.pq_only, info.posture);
                 }
+                if (std.mem.eql(u8, vec.name, "hybrid_extra_argument") or
+                    std.mem.eql(u8, vec.name, "hybrid_short_share"))
+                {
+                    try std.testing.expectError(error.InvalidStanza, caisson.stanza.inspectHeader(meta.age_blob));
+                }
 
                 const res = caisson.bundle.unsealXWing(meta.age_blob, &sk, &pt_buf);
                 switch (meta.expect) {

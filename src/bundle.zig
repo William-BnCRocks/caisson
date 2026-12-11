@@ -42,6 +42,8 @@ pub const Error = error{
     InvalidMac,
     NoMatchingIdentity,
     ClassicalRecipientPresent,
+    LegacyTagV1Present,
+    PassphraseRecipientPresent,
     HpkeFailed,
     InvalidChunkSize,
     EmptyFinalChunk,
@@ -422,12 +424,13 @@ pub fn unsealXWing(
     return unsealXWingWithPolicy(age_blob, sk_r, .strict_pq, out);
 }
 
-/// Unseals an encrypted secret manifest blob using `sk_r` and parses all entries into
+/// Unseals an encrypted secret manifest blob using `sk_r` under `policy` and parses all entries into
 /// `entries_out` and `storage_buf`. Always wipes `plaintext_scratch` before returning
 /// (after rejecting overlapping buffers) and wipes `storage_buf` on non-overlap failure.
-pub fn unsealManifestXWing(
+pub fn unsealManifestXWingWithPolicy(
     age_blob: []const u8,
     sk_r: *const wipe.Secret(hpke.XWing.SECRET_KEY_LEN),
+    policy: stanza.PqPolicy,
     plaintext_scratch: []u8,
     entries_out: []Entry,
     storage_buf: []u8,
@@ -448,8 +451,21 @@ pub fn unsealManifestXWing(
     defer wipe.slice(plaintext_scratch);
     errdefer wipe.slice(storage_buf);
 
-    const plaintext = try unsealXWing(age_blob, sk_r, plaintext_scratch);
+    const plaintext = try unsealXWingWithPolicy(age_blob, sk_r, policy, plaintext_scratch);
     return parseManifest(plaintext, entries_out, storage_buf);
+}
+
+/// Unseals an encrypted secret manifest blob under `.strict_pq` policy using `sk_r` and parses all
+/// entries into `entries_out` and `storage_buf`. Always wipes `plaintext_scratch` before returning
+/// (after rejecting overlapping buffers) and wipes `storage_buf` on non-overlap failure.
+pub fn unsealManifestXWing(
+    age_blob: []const u8,
+    sk_r: *const wipe.Secret(hpke.XWing.SECRET_KEY_LEN),
+    plaintext_scratch: []u8,
+    entries_out: []Entry,
+    storage_buf: []u8,
+) Error![]Entry {
+    return unsealManifestXWingWithPolicy(age_blob, sk_r, .strict_pq, plaintext_scratch, entries_out, storage_buf);
 }
 
 test "manifest format and parse round-trip with quoting, comments, and error wiping" {
