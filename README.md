@@ -6,14 +6,14 @@ Instead of leaving plaintext `.env` files on disk, shelling out to external encr
 
 ## What Caisson Does
 
-- **Post-Quantum Sealing in Pure Zig:** Encrypt and decrypt files to `age1pq1...` and hardware-backed `age1tagpq1...` recipients using Zig's standard library cryptography with zero external runtime dependencies.
+- **Post-Quantum Sealing in Pure Zig (`age` v1.4):** Encrypt and decrypt files to `age1pq1...` (`mlkem768x25519`) and hardware-backed `age1tagpq1...` (`mlkem768p256tagv2`) recipients using Zig's standard library cryptography with zero external runtime dependencies, fail-closed post-quantum unseal enforcement (`--allow-legacy-stanzas` opt-in), and key-free `caisson inspect [--strict]` header auditing.
 - **In-Memory Environment Runner:** Run services and scripts with decrypted secrets injected directly into process memory, leaving no plaintext `.env` files on disk.
 - **Secret-Blind Capability Broker & Blind-Blob Vault:** Store secrets in content-addressed post-quantum `age` blobs and issue scoped, revocable action capsules that inject credentials only on allowlisted outbound hosts and paths (`caisson proxy` enforces revocation when passed `--revocations <file>`).
 - **Verified Against Reference Oracles:** Test every wire framing path against official C2SP `age` test vectors and live `age` decryption round-trips.
 
 ## Status & Requirements
 
-Release `v0.4.1` (post-quantum `age` v1.3 kernel, blind-blob vault, action capsules, sans-IO capability broker, Unified Capability Lease Engine, Argon2id-wrapped ephemeral sessions with zero master-key residency, in-process OpenSSH agent & short-lived cert signer, custody-only OS-ACL `caisson serve` daemon with ephemeral X-Wing sealed `LeaseGrant` & live revocation tether, `caisson exec --daemon`, embeddable multi-recipient blind-blob `sealForRecipients`/`unsealForRecipient`/`rekeyForRecipients` API, pure-Zig sans-IO GitHub App RS256 JWT signer & token codec, optional `-Dhttps=true` Sluice HTTPS transport in `caisson_client`, `caisson serve` GitHub App installation-token minting, and `caisson git-credential --daemon`). Requires **Zig 0.17.1+**.
+Release `v0.4.1` (post-quantum `age` v1.4 kernel, blind-blob vault, action capsules, sans-IO capability broker, Unified Capability Lease Engine, Argon2id-wrapped ephemeral sessions with zero master-key residency, in-process OpenSSH agent & short-lived cert signer, custody-only OS-ACL `caisson serve` daemon with ephemeral X-Wing sealed `LeaseGrant` & live revocation tether, `caisson exec --daemon`, embeddable multi-recipient blind-blob `sealForRecipients`/`unsealForRecipient`/`rekeyForRecipients` API, pure-Zig sans-IO GitHub App RS256 JWT signer & token codec, optional `-Dhttps=true` Sluice HTTPS transport in `caisson_client`, `caisson serve` GitHub App installation-token minting, and `caisson git-credential --daemon`). Requires **Zig 0.17.1+**.
 
 ## Quick Start
 

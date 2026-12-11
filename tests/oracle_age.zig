@@ -158,7 +158,11 @@ test "Sinebar deterministic differential oracle across chunk boundaries and mult
             sealed_buf,
         );
 
-        // Verify both recipients in the mixed-recipient header: mlkem768p256tag + mlkem768x25519.
+        // Verify both recipients in the mixed-recipient header: mlkem768p256tagv2 + mlkem768x25519.
+        const info = try caisson.stanza.inspectHeader(sealed);
+        try std.testing.expectEqual(caisson.stanza.PqPosture.pq_only, info.posture);
+        try std.testing.expectEqual(@as(usize, 2), info.pq_stanza_count);
+        try std.testing.expectEqual(@as(usize, 0), info.classical_stanza_count);
         try verifyTagPqStanza(sealed, &pk_tagpq, &sk_tagpq, &fk);
 
         const dec_buf = try gpa.alloc(u8, size + 64);

@@ -21,6 +21,7 @@ fn forceRefAllDecls(comptime T: type) void {
 
 export fn caisson_freestanding_anchor() usize {
     comptime {
+        @setEvalBranchQuota(10_000);
         forceRefAllDecls(caisson);
     }
     return caisson.versionSlice().len;

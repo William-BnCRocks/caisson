@@ -19,6 +19,7 @@ pub const Command = enum {
     keygen,
     seal,
     unseal,
+    inspect,
     run,
     vault,
     import_secret,
@@ -41,6 +42,7 @@ pub fn parseCommand(args: []const []const u8) Command {
     if (std.mem.eql(u8, first, "keygen")) return .keygen;
     if (std.mem.eql(u8, first, "seal")) return .seal;
     if (std.mem.eql(u8, first, "unseal")) return .unseal;
+    if (std.mem.eql(u8, first, "inspect")) return .inspect;
     if (std.mem.eql(u8, first, "run")) return .run;
     if (std.mem.eql(u8, first, "vault")) return .vault;
     if (std.mem.eql(u8, first, "import")) return .import_secret;
@@ -676,6 +678,7 @@ fn runUnseal(gpa: std.mem.Allocator, io: Io, env_map: *const std.process.Environ
     var identity_path: ?[]const u8 = null;
     var in_path: ?[]const u8 = null;
     var out_path: ?[]const u8 = null;
+    var allow_legacy_stanzas = false;
 
     var i: usize = 2;
     while (i < args.len) {
@@ -692,6 +695,9 @@ fn runUnseal(gpa: std.mem.Allocator, io: Io, env_map: *const std.process.Environ
             if (i + 1 >= args.len) return error.MissingFlagValue;
             out_path = args[i + 1];
             i += 2;
+        } else if (std.mem.eql(u8, arg, "--allow-legacy-stanzas")) {
+            allow_legacy_stanzas = true;
+            i += 1;
         } else {
             return error.UnknownFlag;
         }
@@ -713,8 +719,67 @@ fn runUnseal(gpa: std.mem.Allocator, io: Io, env_map: *const std.process.Environ
         gpa.free(out_buf);
     }
 
-    const plaintext = try caisson.bundle.unsealXWing(age_blob, &sk_r, out_buf);
+    const policy: caisson.stanza.PqPolicy = if (allow_legacy_stanzas) .allow_mixed else .strict_pq;
+    const plaintext = try caisson.bundle.unsealXWingWithPolicy(age_blob, &sk_r, policy, out_buf);
     try writeOutputBytes(gpa, io, out_path, plaintext, true, false);
+}
+
+pub const InspectArgs = struct {
+    in_path: ?[]const u8 = null,
+    strict: bool = false,
+};
+
+pub fn parseInspectArgs(args: []const []const u8) !InspectArgs {
+    var out = InspectArgs{};
+    var i: usize = 2;
+    while (i < args.len) {
+        const arg = args[i];
+        if (std.mem.eql(u8, arg, "-i") or std.mem.eql(u8, arg, "--input")) {
+            if (i + 1 >= args.len) return error.MissingFlagValue;
+            if (out.in_path != null) return error.DuplicateInput;
+            out.in_path = args[i + 1];
+            i += 2;
+        } else if (std.mem.eql(u8, arg, "--strict")) {
+            out.strict = true;
+            i += 1;
+        } else if (std.mem.startsWith(u8, arg, "-")) {
+            return error.UnknownFlag;
+        } else {
+            if (out.in_path != null) return error.DuplicateInput;
+            out.in_path = arg;
+            i += 1;
+        }
+    }
+    return out;
+}
+
+fn runInspect(gpa: std.mem.Allocator, io: Io, args: []const []const u8, stdout: *Io.Writer) !u8 {
+    const parsed = try parseInspectArgs(args);
+    const age_blob = try readInputBytes(gpa, io, parsed.in_path, MAX_CLI_INPUT_BYTES + caisson.stanza.MAX_HEADER_LEN);
+    defer gpa.free(age_blob);
+
+    const info = try caisson.stanza.inspectHeader(age_blob);
+    try stdout.print(
+        "posture: {s}\n" ++
+            "stanzas: {d}\n" ++
+            "pq: {d}\n" ++
+            "legacy_tag_v1: {d}\n" ++
+            "classical: {d}\n" ++
+            "unknown: {d}\n" ++
+            "payload_offset: {d}\n",
+        .{
+            info.posture.name(),
+            info.stanza_count,
+            info.pq_stanza_count,
+            info.legacy_tag_v1_count,
+            info.classical_stanza_count,
+            info.unknown_stanza_count,
+            info.payload_offset,
+        },
+    );
+    try stdout.flush();
+    if (parsed.strict and info.posture != .pq_only) return 2;
+    return 0;
 }
 
 fn runExec(gpa: std.mem.Allocator, io: Io, env_map: *const std.process.Environ.Map, args: []const []const u8) !u8 {
@@ -786,11 +851,12 @@ fn runExec(gpa: std.mem.Allocator, io: Io, env_map: *const std.process.Environ.M
 
 fn printHelp(stdout: *Io.Writer) !void {
     try stdout.print(
-        "caisson {s} — post-quantum age v1.3 sealing kernel & capability vault\n" ++
+        "caisson {s} — post-quantum age v1.4 sealing kernel & capability vault\n" ++
             "usage:\n" ++
             "  caisson keygen [-o <identity-file>]\n" ++
             "  caisson seal -r <recipient> [-r ...] [-R <recipients-file>] [-i <in>] [-o <out>]\n" ++
-            "  caisson unseal -k <identity-file> [-i <in>] [-o <out>]\n" ++
+            "  caisson unseal -k <identity-file> [-i <in>] [-o <out>] [--allow-legacy-stanzas]\n" ++
+            "  caisson inspect [-i <in> | <in>] [--strict]\n" ++
             "  caisson run -k <identity-file> [--allow-key <KEY>] [--allow-prefix <PREFIX>] [--] <bundle.age> -- <cmd> [args...]\n" ++
             "  caisson vault <init|put|get|list> --dir <vault-dir> ...\n" ++
             "  caisson import --from <bw|op> --ref <id-or-op-uri> --dir <vault-dir> ...\n" ++
@@ -844,6 +910,14 @@ pub fn main(init: std.process.Init) !void {
             try stderr.print("caisson unseal: {s}\n", .{@errorName(err)});
             try stderr.flush();
             std.process.exit(1);
+        },
+        .inspect => {
+            const code = runInspect(gpa, io, args, stdout) catch |err| {
+                try stderr.print("caisson inspect: {s}\n", .{@errorName(err)});
+                try stderr.flush();
+                std.process.exit(1);
+            };
+            if (code != 0) std.process.exit(code);
         },
         .run => {
             const code = runExec(gpa, io, init.environ_map, args) catch |err| {
@@ -921,6 +995,7 @@ test "parseCommand recognizes all Stage 1 commands" {
     try std.testing.expectEqual(Command.keygen, parseCommand(&.{ "caisson", "keygen" }));
     try std.testing.expectEqual(Command.seal, parseCommand(&.{ "caisson", "seal" }));
     try std.testing.expectEqual(Command.unseal, parseCommand(&.{ "caisson", "unseal" }));
+    try std.testing.expectEqual(Command.inspect, parseCommand(&.{ "caisson", "inspect" }));
     try std.testing.expectEqual(Command.run, parseCommand(&.{ "caisson", "run" }));
     try std.testing.expectEqual(Command.unknown, parseCommand(&.{ "caisson", "bogus" }));
 }
@@ -1233,4 +1308,21 @@ test "runExec injects ordinary secrets and rejects blocked or out-of-contract ma
             "true",
         }),
     );
+}
+
+test "parseInspectArgs handles positional file, -i flag, --strict, and duplicate input rejection" {
+    const a1 = try parseInspectArgs(&.{ "caisson", "inspect" });
+    try std.testing.expect(a1.in_path == null);
+    try std.testing.expect(!a1.strict);
+
+    const a2 = try parseInspectArgs(&.{ "caisson", "inspect", "--strict", "backup.age" });
+    try std.testing.expectEqualStrings("backup.age", a2.in_path.?);
+    try std.testing.expect(a2.strict);
+
+    const a3 = try parseInspectArgs(&.{ "caisson", "inspect", "-i", "backup.age" });
+    try std.testing.expectEqualStrings("backup.age", a3.in_path.?);
+    try std.testing.expect(!a3.strict);
+
+    try std.testing.expectError(error.DuplicateInput, parseInspectArgs(&.{ "caisson", "inspect", "-i", "a.age", "b.age" }));
+    try std.testing.expectError(error.UnknownFlag, parseInspectArgs(&.{ "caisson", "inspect", "--bogus" }));
 }

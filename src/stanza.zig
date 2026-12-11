@@ -26,10 +26,12 @@ pub const MAX_HEADER_LEN: usize = 256 * 1024;
 pub const MLKEM768_X25519_STANZA_TYPE = "mlkem768x25519";
 pub const MLKEM768_X25519_INFO = "age-encryption.org/mlkem768x25519";
 
-pub const MLKEM768_P256_TAG_STANZA_TYPE = "mlkem768p256tag";
-pub const MLKEM768_P256_TAG_INFO = "age-encryption.org/mlkem768p256tag";
+pub const MLKEM768_P256_TAG_STANZA_TYPE = "mlkem768p256tagv2";
+pub const MLKEM768_P256_TAG_INFO = "age-encryption.org/mlkem768p256tagv2";
+pub const MLKEM768_P256_TAG_V1_STANZA_TYPE = "mlkem768p256tag";
 
 pub const P256_TAG_STANZA_TYPE = "p256tag";
+pub const P256_TAG_V2_STANZA_TYPE = "p256tagv2";
 pub const P256_TAG_INFO = "age-encryption.org/p256tag";
 
 pub const Error = error{
@@ -43,8 +45,71 @@ pub const Error = error{
     InvalidStanza,
     InvalidMac,
     NoMatchingIdentity,
+    ClassicalRecipientPresent,
     HpkeFailed,
 };
+
+pub const PqPosture = enum {
+    pq_only,
+    legacy_tag_v1,
+    mixed_classical_downgrade,
+    classical_only,
+    unknown_only,
+
+    pub fn name(self: PqPosture) []const u8 {
+        return switch (self) {
+            .pq_only => "pq_only",
+            .legacy_tag_v1 => "legacy_tag_v1",
+            .mixed_classical_downgrade => "mixed_classical_downgrade",
+            .classical_only => "classical_only",
+            .unknown_only => "unknown_only",
+        };
+    }
+};
+
+pub const PqPolicy = enum {
+    strict_pq,
+    allow_mixed,
+};
+
+pub const StanzaClass = enum {
+    pq,
+    legacy_pq_tag_v1,
+    classical,
+    unknown,
+};
+
+pub const HeaderInspection = struct {
+    stanza_count: usize = 0,
+    pq_stanza_count: usize = 0,
+    legacy_tag_v1_count: usize = 0,
+    classical_stanza_count: usize = 0,
+    unknown_stanza_count: usize = 0,
+    payload_offset: usize = 0,
+    posture: PqPosture = .unknown_only,
+};
+
+pub fn classifyStanzaType(kind: []const u8) StanzaClass {
+    if (std.mem.eql(u8, kind, MLKEM768_X25519_STANZA_TYPE) or
+        std.mem.eql(u8, kind, MLKEM768_P256_TAG_STANZA_TYPE) or
+        std.mem.eql(u8, kind, "scrypt"))
+    {
+        return .pq;
+    }
+    if (std.mem.eql(u8, kind, MLKEM768_P256_TAG_V1_STANZA_TYPE)) {
+        return .legacy_pq_tag_v1;
+    }
+    if (std.mem.eql(u8, kind, "X25519") or
+        std.mem.eql(u8, kind, "ssh-ed25519") or
+        std.mem.eql(u8, kind, "ssh-rsa") or
+        std.mem.eql(u8, kind, P256_TAG_STANZA_TYPE) or
+        std.mem.eql(u8, kind, P256_TAG_V2_STANZA_TYPE) or
+        std.mem.eql(u8, kind, "piv-p256"))
+    {
+        return .classical;
+    }
+    return .unknown;
+}
 
 fn slicesOverlap(a: []const u8, b: []const u8) bool {
     if (a.len == 0 or b.len == 0) return false;
@@ -390,20 +455,58 @@ pub fn parseHeader(input: []const u8) Error!HeaderView {
     };
 }
 
-/// Computes the 4-byte `mlkem768p256tag` recipient tag per C2SP age v1.1.0:
-/// `HKDF-Extract-SHA-256(salt = "age-encryption.org/mlkem768p256tag", ikm = enc || SHA-256(pk_r[1184..1249])[0..4])[0..4]`.
+/// Classifies recipient stanzas in a parsed age v1 header without requiring any private key.
+pub fn inspectParsedHeader(hdr: HeaderView) Error!HeaderInspection {
+    var out = HeaderInspection{
+        .stanza_count = hdr.stanza_count,
+        .payload_offset = hdr.payload_offset,
+    };
+    var it = hdr.stanzas();
+    while (try it.next()) |stanza| {
+        const kind = stanza.arg(0) orelse return error.InvalidStanza;
+        switch (classifyStanzaType(kind)) {
+            .pq => out.pq_stanza_count += 1,
+            .legacy_pq_tag_v1 => out.legacy_tag_v1_count += 1,
+            .classical => out.classical_stanza_count += 1,
+            .unknown => out.unknown_stanza_count += 1,
+        }
+    }
+    if (out.classical_stanza_count > 0) {
+        out.posture = if (out.pq_stanza_count > 0 or out.legacy_tag_v1_count > 0)
+            .mixed_classical_downgrade
+        else
+            .classical_only;
+    } else if (out.legacy_tag_v1_count > 0) {
+        out.posture = .legacy_tag_v1;
+    } else if (out.pq_stanza_count > 0) {
+        out.posture = .pq_only;
+    } else {
+        out.posture = .unknown_only;
+    }
+    return out;
+}
+
+/// Parses an age v1 header and returns its recipient post-quantum posture without any private key.
+pub fn inspectHeader(input: []const u8) Error!HeaderInspection {
+    const hdr = try parseHeader(input);
+    return inspectParsedHeader(hdr);
+}
+
+/// Computes the 4-byte `mlkem768p256tagv2` recipient tag per age v1.4.0 / C2SP:
+/// `HKDF-Extract-SHA-256(salt = "age-encryption.org/mlkem768p256tagv2", ikm = enc || SHA-256(pk_r[0..1249]))[0..4]`.
 pub fn computeMlKem768P256Tag(
     pk_r: *const [hpke.MlKem768P256.PUBLIC_KEY_LEN]u8,
     enc: *const [hpke.MlKem768P256.ENC_LEN]u8,
     tag_out: *[TAG_LEN]u8,
 ) void {
     var pk_hash: [Sha256.digest_length]u8 = undefined;
-    Sha256.hash(pk_r[1184..], &pk_hash, .{});
+    defer wipe.array(Sha256.digest_length, &pk_hash);
+    Sha256.hash(pk_r, &pk_hash, .{});
 
     var extract = HkdfSha256.extractInit(MLKEM768_P256_TAG_INFO);
     defer wipe.value(HmacSha256, &extract);
     extract.update(enc);
-    extract.update(pk_hash[0..4]);
+    extract.update(&pk_hash);
     var prk: [HkdfSha256.prk_length]u8 = undefined;
     defer wipe.array(HkdfSha256.prk_length, &prk);
     extract.final(&prk);
@@ -507,7 +610,7 @@ pub fn unwrapMlKem768X25519Stanza(
     return true;
 }
 
-/// Formats a `mlkem768p256tag` recipient stanza wrapping `file_key` using `encaps_seed`.
+/// Formats a `mlkem768p256tagv2` recipient stanza wrapping `file_key` using `encaps_seed`.
 /// Callers MUST supply fresh CSPRNG seed material for every seal outside fixed test vectors.
 pub fn formatMlKem768P256TagStanza(
     pk_r: *const [hpke.MlKem768P256.PUBLIC_KEY_LEN]u8,
@@ -604,16 +707,24 @@ pub fn buildHeader(
     return out[0..pos];
 }
 
-/// Parses an age v1 header, unwraps the file key using an X-Wing identity `sk_r`,
+/// Parses an age v1 header, enforces `policy`, unwraps the file key using an X-Wing identity `sk_r`,
 /// and verifies the header MAC before returning the parsed `HeaderView`.
-pub fn unwrapHeaderXWing(
+/// Under `.strict_pq`, any header containing a known classical recipient stanza is rejected
+/// with `error.ClassicalRecipientPresent` before attempting HPKE decryption.
+pub fn unwrapHeaderXWingWithPolicy(
     input: []const u8,
     sk_r: *const wipe.Secret(hpke.XWing.SECRET_KEY_LEN),
+    policy: PqPolicy,
     file_key_out: *wipe.Secret(FILE_KEY_LEN),
 ) Error!HeaderView {
     if (slicesOverlap(input, file_key_out.asSlice())) return error.OverlappingBuffers;
+    file_key_out.deinit();
     errdefer file_key_out.deinit();
     const hdr = try parseHeader(input);
+    if (policy == .strict_pq) {
+        const info = try inspectParsedHeader(hdr);
+        if (info.classical_stanza_count > 0) return error.ClassicalRecipientPresent;
+    }
     var it = hdr.stanzas();
     while (try it.next()) |stanza| {
         if (try unwrapMlKem768X25519Stanza(stanza, sk_r, file_key_out)) {
@@ -622,6 +733,16 @@ pub fn unwrapHeaderXWing(
         }
     }
     return error.NoMatchingIdentity;
+}
+
+/// Parses an age v1 header under `.strict_pq` policy, unwraps the file key using an X-Wing
+/// identity `sk_r`, and verifies the header MAC before returning the parsed `HeaderView`.
+pub fn unwrapHeaderXWing(
+    input: []const u8,
+    sk_r: *const wipe.Secret(hpke.XWing.SECRET_KEY_LEN),
+    file_key_out: *wipe.Secret(FILE_KEY_LEN),
+) Error!HeaderView {
+    return unwrapHeaderXWingWithPolicy(input, sk_r, .strict_pq, file_key_out);
 }
 
 test "canonical unpadded base64 and 64-column wrapped stanza body" {
@@ -797,4 +918,131 @@ test "multi-recipient PQ header round-trip, MAC tamper detection, and stale key 
         "\n" ++
         "--- AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\n";
     try std.testing.expectError(error.InvalidStanza, unwrapHeaderXWing(bad_hdr, &sk_xwing, &recovered));
+}
+
+test "mlkem768p256tagv2 tag calculation and stanza format match age v1.4.0 spec" {
+    const seed_tagpq_raw: [32]u8 = @splat(0x2a);
+    var sk_tagpq: wipe.Secret(32) = .empty;
+    defer sk_tagpq.deinit();
+    sk_tagpq.copyFrom(&seed_tagpq_raw);
+    var pk_tagpq: [hpke.MlKem768P256.PUBLIC_KEY_LEN]u8 = undefined;
+    try hpke.MlKem768P256.derivePublicKey(&sk_tagpq, &pk_tagpq);
+
+    const fk_raw: [FILE_KEY_LEN]u8 = .{ 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0 };
+    var fk: wipe.Secret(FILE_KEY_LEN) = .empty;
+    defer fk.deinit();
+    fk.copyFrom(&fk_raw);
+
+    const enc_seed_raw: [hpke.MlKem768P256.ENCAPS_SEED_LEN]u8 = @splat(0x5c);
+    var enc_seed: wipe.Secret(hpke.MlKem768P256.ENCAPS_SEED_LEN) = .empty;
+    defer enc_seed.deinit();
+    enc_seed.copyFrom(&enc_seed_raw);
+
+    var stanza_buf: [4096]u8 = undefined;
+    const stanza_bytes = try formatMlKem768P256TagStanza(&pk_tagpq, &fk, &enc_seed, &stanza_buf);
+    try std.testing.expect(std.mem.startsWith(u8, stanza_bytes, "-> mlkem768p256tagv2 "));
+
+    var hdr_buf: [4096]u8 = undefined;
+    const hdr_bytes = try buildHeader(stanza_bytes, &fk, &hdr_buf);
+    const info = try inspectHeader(hdr_bytes);
+    try std.testing.expectEqual(PqPosture.pq_only, info.posture);
+    try std.testing.expectEqual(@as(usize, 1), info.pq_stanza_count);
+    try std.testing.expectEqual(@as(usize, 0), info.legacy_tag_v1_count);
+
+    const hdr = try parseHeader(hdr_bytes);
+    var it = hdr.stanzas();
+    const st = (try it.next()).?;
+    try std.testing.expectEqualStrings("mlkem768p256tagv2", st.arg(0).?);
+    var tag: [TAG_LEN]u8 = undefined;
+    _ = try decodeBase64(st.arg(1).?, &tag);
+    var enc: [hpke.MlKem768P256.ENC_LEN]u8 = undefined;
+    _ = try decodeBase64(st.arg(2).?, &enc);
+
+    // Independent reference: HKDF-Extract(salt="age-encryption.org/mlkem768p256tagv2", ikm=enc||SHA256(pk_r))[0..4]
+    var full_pk_hash: [Sha256.digest_length]u8 = undefined;
+    Sha256.hash(&pk_tagpq, &full_pk_hash, .{});
+    var ikm: [hpke.MlKem768P256.ENC_LEN + Sha256.digest_length]u8 = undefined;
+    @memcpy(ikm[0..hpke.MlKem768P256.ENC_LEN], &enc);
+    @memcpy(ikm[hpke.MlKem768P256.ENC_LEN..], &full_pk_hash);
+    const prk = HkdfSha256.extract("age-encryption.org/mlkem768p256tagv2", &ikm);
+    try std.testing.expectEqualSlices(u8, prk[0..TAG_LEN], &tag);
+
+    var wrapped: [WRAPPED_FILE_KEY_LEN + 1]u8 = undefined;
+    const body = try st.decodeBody(&wrapped);
+    var recovered: wipe.Secret(FILE_KEY_LEN) = .empty;
+    defer recovered.deinit();
+    _ = try hpke.MlKem768P256.openBase(&enc, &sk_tagpq, "age-encryption.org/mlkem768p256tagv2", "", body, recovered.asMutSlice());
+    try std.testing.expect(fk.eql(&recovered));
+}
+
+test "inspectHeader posture classification and strict_pq vs allow_mixed unwrap policy" {
+    const seed_xwing_raw: [32]u8 = @splat(0x71);
+    var sk_xwing: wipe.Secret(32) = .empty;
+    defer sk_xwing.deinit();
+    sk_xwing.copyFrom(&seed_xwing_raw);
+    var pk_xwing: [hpke.XWing.PUBLIC_KEY_LEN]u8 = undefined;
+    try hpke.XWing.derivePublicKey(&sk_xwing, &pk_xwing);
+
+    const fk_raw: [FILE_KEY_LEN]u8 = @splat(0x42);
+    var fk: wipe.Secret(FILE_KEY_LEN) = .empty;
+    defer fk.deinit();
+    fk.copyFrom(&fk_raw);
+
+    const enc_seed_raw: [hpke.XWing.ENCAPS_SEED_LEN]u8 = @splat(0x88);
+    var enc_seed: wipe.Secret(hpke.XWing.ENCAPS_SEED_LEN) = .empty;
+    defer enc_seed.deinit();
+    enc_seed.copyFrom(&enc_seed_raw);
+
+    var xwing_buf: [4096]u8 = undefined;
+    const xwing_stanza = try formatMlKem768X25519Stanza(&pk_xwing, &fk, &enc_seed, &xwing_buf);
+
+    // 1. Mixed classical + PQ header must classify as mixed_classical_downgrade and fail closed by default.
+    var stanzas_buf: [8192]u8 = undefined;
+    const classical_stanza = "-> X25519 AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\nAAAA\n";
+    @memcpy(stanzas_buf[0..classical_stanza.len], classical_stanza);
+    @memcpy(stanzas_buf[classical_stanza.len..][0..xwing_stanza.len], xwing_stanza);
+    var mixed_hdr_buf: [8192]u8 = undefined;
+    const mixed_hdr = try buildHeader(stanzas_buf[0 .. classical_stanza.len + xwing_stanza.len], &fk, &mixed_hdr_buf);
+
+    const mixed_info = try inspectHeader(mixed_hdr);
+    try std.testing.expectEqual(PqPosture.mixed_classical_downgrade, mixed_info.posture);
+    try std.testing.expectEqual(@as(usize, 1), mixed_info.pq_stanza_count);
+    try std.testing.expectEqual(@as(usize, 1), mixed_info.classical_stanza_count);
+
+    var recovered: wipe.Secret(FILE_KEY_LEN) = .empty;
+    defer recovered.deinit();
+    recovered.copyFrom(&fk_raw);
+    try std.testing.expectError(error.ClassicalRecipientPresent, unwrapHeaderXWing(mixed_hdr, &sk_xwing, &recovered));
+    try std.testing.expect(wipe.isAllZero(recovered.asSlice()));
+
+    // Explicit allow_mixed escape hatch succeeds.
+    _ = try unwrapHeaderXWingWithPolicy(mixed_hdr, &sk_xwing, .allow_mixed, &recovered);
+    try std.testing.expect(fk.eql(&recovered));
+
+    // 2. GREASE unknown stanza + PQ stanza remains pq_only and unseals under strict_pq.
+    const grease_stanza = "-> grease-abc123 arg1\nAAAA\n";
+    @memcpy(stanzas_buf[0..grease_stanza.len], grease_stanza);
+    @memcpy(stanzas_buf[grease_stanza.len..][0..xwing_stanza.len], xwing_stanza);
+    var grease_hdr_buf: [8192]u8 = undefined;
+    const grease_hdr = try buildHeader(stanzas_buf[0 .. grease_stanza.len + xwing_stanza.len], &fk, &grease_hdr_buf);
+    const grease_info = try inspectHeader(grease_hdr);
+    try std.testing.expectEqual(PqPosture.pq_only, grease_info.posture);
+    try std.testing.expectEqual(@as(usize, 1), grease_info.unknown_stanza_count);
+    _ = try unwrapHeaderXWing(grease_hdr, &sk_xwing, &recovered);
+    try std.testing.expect(fk.eql(&recovered));
+
+    // 3. Legacy mlkem768p256tag v1 classifies as legacy_tag_v1.
+    var v1_hdr_buf: [4096]u8 = undefined;
+    const v1_hdr = try buildHeader("-> mlkem768p256tag AAAA AAAA\nAAAA\n", &fk, &v1_hdr_buf);
+    try std.testing.expectEqual(PqPosture.legacy_tag_v1, (try inspectHeader(v1_hdr)).posture);
+
+    // 4. Classical-only classifies as classical_only.
+    var cls_hdr_buf: [4096]u8 = undefined;
+    const cls_hdr = try buildHeader(classical_stanza, &fk, &cls_hdr_buf);
+    try std.testing.expectEqual(PqPosture.classical_only, (try inspectHeader(cls_hdr)).posture);
+
+    // 5. Unknown-only classifies as unknown_only.
+    var unk_hdr_buf: [4096]u8 = undefined;
+    const unk_hdr = try buildHeader(grease_stanza, &fk, &unk_hdr_buf);
+    try std.testing.expectEqual(PqPosture.unknown_only, (try inspectHeader(unk_hdr)).posture);
 }
