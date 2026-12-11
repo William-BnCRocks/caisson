@@ -228,6 +228,36 @@ pub fn applyAstFunctionMutant(
     return out;
 }
 
+/// Parses the passed-test count emitted by Zig's default test runner on stderr
+/// (`All N tests passed.` or `N passed; ...`). Returns `null` if no recognized
+/// summary line is present.
+pub fn parsePassedTestCount(stderr_text: []const u8) ?usize {
+    var lines = std.mem.splitScalar(u8, stderr_text, '\n');
+    var result: ?usize = null;
+    while (lines.next()) |raw_line| {
+        const line = std.mem.trim(u8, raw_line, " \r\t");
+        if (std.mem.startsWith(u8, line, "All ") and std.mem.endsWith(u8, line, " tests passed.")) {
+            const num_slice = line["All ".len .. line.len - " tests passed.".len];
+            if (std.fmt.parseInt(usize, num_slice, 10)) |n| {
+                result = n;
+            } else |_| {}
+            continue;
+        }
+        if (std.mem.indexOf(u8, line, " passed;")) |idx| {
+            const num_slice = line[0..idx];
+            if (std.fmt.parseInt(usize, num_slice, 10)) |n| {
+                result = n;
+            } else |_| {}
+        }
+    }
+    return result;
+}
+
+const BaselineState = enum {
+    passed,
+    failed,
+};
+
 pub fn main(init: std.process.Init) !void {
     const gpa = init.gpa;
     const io = init.io;
@@ -260,27 +290,54 @@ pub fn main(init: std.process.Init) !void {
         }
     }
 
-    const work_dir = WORK_ROOT ++ "/work";
-    const cache_dir = WORK_ROOT ++ "/cache";
-    const bin_dir = WORK_ROOT ++ "/bin";
-    const build_opts_path = WORK_ROOT ++ "/build_options.zig";
+    var rand_bytes: [16]u8 = undefined;
+    io.random(&rand_bytes);
+    const run_id = std.fmt.bytesToHex(rand_bytes, .lower);
+    const run_root = try std.fmt.allocPrint(gpa, "{s}/run-{s}", .{ WORK_ROOT, run_id });
+    defer gpa.free(run_root);
 
-    Io.Dir.cwd().deleteTree(io, WORK_ROOT) catch {};
-    defer Io.Dir.cwd().deleteTree(io, WORK_ROOT) catch {};
+    const work_dir = try std.fmt.allocPrint(gpa, "{s}/work", .{run_root});
+    defer gpa.free(work_dir);
+    const cache_dir = try std.fmt.allocPrint(gpa, "{s}/cache", .{run_root});
+    defer gpa.free(cache_dir);
+    const bin_dir = try std.fmt.allocPrint(gpa, "{s}/bin", .{run_root});
+    defer gpa.free(bin_dir);
+    const build_opts_path = try std.fmt.allocPrint(gpa, "{s}/build_options.zig", .{run_root});
+    defer gpa.free(build_opts_path);
+
+    defer Io.Dir.cwd().deleteTree(io, run_root) catch {};
 
     try Io.Dir.cwd().createDirPath(io, work_dir);
     try Io.Dir.cwd().createDirPath(io, cache_dir);
     try Io.Dir.cwd().createDirPath(io, bin_dir);
 
-    try copyTree(gpa, io, "src", work_dir ++ "/src");
-    try copyTree(gpa, io, "cmd", work_dir ++ "/cmd");
-    try copyTree(gpa, io, "client", work_dir ++ "/client");
+    const work_src = try std.fmt.allocPrint(gpa, "{s}/src", .{work_dir});
+    defer gpa.free(work_src);
+    const work_cmd = try std.fmt.allocPrint(gpa, "{s}/cmd", .{work_dir});
+    defer gpa.free(work_cmd);
+    const work_client = try std.fmt.allocPrint(gpa, "{s}/client", .{work_dir});
+    defer gpa.free(work_client);
+
+    try copyTree(gpa, io, "src", work_src);
+    try copyTree(gpa, io, "cmd", work_cmd);
+    try copyTree(gpa, io, "client", work_client);
     try writeFileBytes(io, build_opts_path, "pub const enable_https: bool = false;\n");
+
+    var baselines: std.StringHashMap(BaselineState) = .init(gpa);
+    defer {
+        var it = baselines.keyIterator();
+        while (it.next()) |k| gpa.free(k.*);
+        baselines.deinit();
+    }
 
     var total: usize = 0;
     var killed: usize = 0;
     var survived: usize = 0;
     var compile_errors: usize = 0;
+    var baseline_errors: usize = 0;
+    var baseline_seq: usize = 0;
+
+    const exe_ext = if (builtin.os.tag == .windows) ".exe" else "";
 
     for (CURATED_MUTANTS) |spec| {
         if (filter_substr) |flt| {
@@ -291,6 +348,68 @@ pub fn main(init: std.process.Init) !void {
             }
         }
         total += 1;
+
+        const baseline_key = try std.fmt.allocPrint(gpa, "{s}:{s}:{s}", .{
+            @tagName(spec.compile_mode),
+            spec.test_root,
+            spec.test_filter orelse "",
+        });
+        const baseline_state = if (baselines.get(baseline_key)) |existing| blk: {
+            gpa.free(baseline_key);
+            break :blk existing;
+        } else blk: {
+            baseline_seq += 1;
+            const base_bin = try std.fmt.allocPrint(gpa, "{s}/baseline_{d}{s}", .{ bin_dir, baseline_seq, exe_ext });
+            defer gpa.free(base_bin);
+            const base_emit = try std.fmt.allocPrint(gpa, "-femit-bin={s}", .{base_bin});
+            defer gpa.free(base_emit);
+
+            const base_compile = try compileMutant(
+                gpa,
+                io,
+                zig_exe,
+                work_dir,
+                cache_dir,
+                build_opts_path,
+                base_emit,
+                spec,
+            );
+            defer gpa.free(base_compile.stdout);
+            defer gpa.free(base_compile.stderr);
+
+            if (!base_compile.term.success()) {
+                try stderr.print("[BASELINE_ERR]  {s} (compile failed)\n{s}\n", .{
+                    spec.test_root,
+                    base_compile.stderr,
+                });
+                try baselines.put(baseline_key, .failed);
+                break :blk BaselineState.failed;
+            }
+
+            const base_run = try runMutantBinary(gpa, io, base_bin);
+            defer gpa.free(base_run.stdout);
+            defer gpa.free(base_run.stderr);
+
+            const passed_count = parsePassedTestCount(base_run.stderr) orelse 0;
+            if (!base_run.term.success() or passed_count == 0) {
+                try stderr.print("[BASELINE_ERR]  {s} (filter={s}, passed={d})\n{s}\n", .{
+                    spec.test_root,
+                    spec.test_filter orelse "<all>",
+                    passed_count,
+                    base_run.stderr,
+                });
+                try baselines.put(baseline_key, .failed);
+                break :blk BaselineState.failed;
+            }
+
+            try baselines.put(baseline_key, .passed);
+            break :blk BaselineState.passed;
+        };
+
+        if (baseline_state == .failed) {
+            baseline_errors += 1;
+            continue;
+        }
 
         const target_work_path = try std.fmt.allocPrint(gpa, "{s}/{s}", .{ work_dir, spec.file_path });
         defer gpa.free(target_work_path);
@@ -316,7 +435,6 @@ pub fn main(init: std.process.Init) !void {
         try writeFileBytes(io, target_work_path, mutated_z);
         defer writeFileBytes(io, target_work_path, orig_raw) catch {};
 
-        const exe_ext = if (builtin.os.tag == .windows) ".exe" else "";
         const bin_path = try std.fmt.allocPrint(gpa, "{s}/{s}{s}", .{ bin_dir, spec.id, exe_ext });
         defer gpa.free(bin_path);
         const emit_arg = try std.fmt.allocPrint(gpa, "-femit-bin={s}", .{bin_path});
@@ -346,7 +464,7 @@ pub fn main(init: std.process.Init) !void {
             continue;
         }
 
-        const run_res = try runMutantBinary(gpa, io, bin_path, spec.test_filter);
+        const run_res = try runMutantBinary(gpa, io, bin_path);
         defer gpa.free(run_res.stdout);
         defer gpa.free(run_res.stderr);
 
@@ -371,17 +489,18 @@ pub fn main(init: std.process.Init) !void {
         }
     }
 
-    try stdout.print("mutant-audit summary: killed={d}/{d} survived={d} compile_errors={d}\n", .{
+    try stdout.print("mutant-audit summary: killed={d}/{d} survived={d} compile_errors={d} baseline_errors={d}\n", .{
         killed,
         total,
         survived,
         compile_errors,
+        baseline_errors,
     });
     try stdout.flush();
     try stderr.flush();
 
-    if (total == 0 or survived > 0 or compile_errors > 0) {
-        Io.Dir.cwd().deleteTree(io, WORK_ROOT) catch {};
+    if (total == 0 or survived > 0 or compile_errors > 0 or baseline_errors > 0) {
+        Io.Dir.cwd().deleteTree(io, run_root) catch {};
         std.process.exit(1);
     }
 }
@@ -396,20 +515,37 @@ fn compileMutant(
     emit_arg: []const u8,
     spec: MutantSpec,
 ) !std.process.RunResult {
+    var argv_buf: [24][]const u8 = undefined;
+    var argc: usize = 0;
+
     switch (spec.compile_mode) {
         .standalone_file => {
             const root_path = try std.fmt.allocPrint(gpa, "{s}/{s}", .{ work_dir, spec.test_root });
             defer gpa.free(root_path);
+
+            argv_buf[argc] = zig_exe;
+            argc += 1;
+            argv_buf[argc] = "test";
+            argc += 1;
+            argv_buf[argc] = root_path;
+            argc += 1;
+            if (spec.test_filter) |flt| {
+                argv_buf[argc] = "--test-filter";
+                argc += 1;
+                argv_buf[argc] = flt;
+                argc += 1;
+            }
+            argv_buf[argc] = "--test-no-exec";
+            argc += 1;
+            argv_buf[argc] = emit_arg;
+            argc += 1;
+            argv_buf[argc] = "--cache-dir";
+            argc += 1;
+            argv_buf[argc] = cache_dir;
+            argc += 1;
+
             return std.process.run(gpa, io, .{
-                .argv = &.{
-                    zig_exe,
-                    "test",
-                    root_path,
-                    "--test-no-exec",
-                    emit_arg,
-                    "--cache-dir",
-                    cache_dir,
-                },
+                .argv = argv_buf[0..argc],
             });
         },
         .cli_main => {
@@ -421,29 +557,46 @@ fn compileMutant(
             defer gpa.free(m_client);
             const m_opts = try std.fmt.allocPrint(gpa, "-Mbuild_options={s}", .{build_opts_path});
             defer gpa.free(m_opts);
+
+            const base_args = [_][]const u8{
+                zig_exe,
+                "test",
+                "--dep",
+                "caisson",
+                "--dep",
+                "caisson_client",
+                "--dep",
+                "build_options",
+                m_root,
+                m_caisson,
+                "--dep",
+                "caisson",
+                "--dep",
+                "build_options",
+                m_client,
+                m_opts,
+            };
+            for (base_args) |a| {
+                argv_buf[argc] = a;
+                argc += 1;
+            }
+            if (spec.test_filter) |flt| {
+                argv_buf[argc] = "--test-filter";
+                argc += 1;
+                argv_buf[argc] = flt;
+                argc += 1;
+            }
+            argv_buf[argc] = "--test-no-exec";
+            argc += 1;
+            argv_buf[argc] = emit_arg;
+            argc += 1;
+            argv_buf[argc] = "--cache-dir";
+            argc += 1;
+            argv_buf[argc] = cache_dir;
+            argc += 1;
+
             return std.process.run(gpa, io, .{
-                .argv = &.{
-                    zig_exe,
-                    "test",
-                    "--dep",
-                    "caisson",
-                    "--dep",
-                    "caisson_client",
-                    "--dep",
-                    "build_options",
-                    m_root,
-                    m_caisson,
-                    "--dep",
-                    "caisson",
-                    "--dep",
-                    "build_options",
-                    m_client,
-                    m_opts,
-                    "--test-no-exec",
-                    emit_arg,
-                    "--cache-dir",
-                    cache_dir,
-                },
+                .argv = argv_buf[0..argc],
             });
         },
     }
@@ -453,13 +606,7 @@ fn runMutantBinary(
     gpa: std.mem.Allocator,
     io: Io,
     bin_path: []const u8,
-    test_filter: ?[]const u8,
 ) !std.process.RunResult {
-    if (test_filter) |flt| {
-        return std.process.run(gpa, io, .{
-            .argv = &.{ bin_path, "--test-filter", flt },
-        });
-    }
     return std.process.run(gpa, io, .{
         .argv = &.{bin_path},
     });
@@ -546,6 +693,14 @@ test "applyAstFunctionMutant rewrites top-level and struct method bodies and rej
         error.AmbiguousAnchor,
         applyAstFunctionMutant(gpa, dup_sample, "f", "{}"),
     );
+}
+
+test "parsePassedTestCount distinguishes passing, zero-test, and malformed runner output" {
+    try std.testing.expectEqual(@as(?usize, 1), parsePassedTestCount("1/1 t.test.alpha...OK\nAll 1 tests passed.\n"));
+    try std.testing.expectEqual(@as(?usize, 12), parsePassedTestCount("All 12 tests passed.\n"));
+    try std.testing.expectEqual(@as(?usize, 0), parsePassedTestCount("All 0 tests passed.\n"));
+    try std.testing.expectEqual(@as(?usize, 3), parsePassedTestCount("3 passed; 1 skipped; 0 failed.\n"));
+    try std.testing.expectEqual(@as(?usize, null), parsePassedTestCount("error: unrecognized flag\n"));
 }
 
 test "all curated security-boundary and crypto-break mutant anchors resolve uniquely on repo files" {
