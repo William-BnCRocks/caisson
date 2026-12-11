@@ -104,6 +104,7 @@ pub const ChaosIo = struct {
         switch (op) {
             .net_read => |nr| {
                 var cap: ?usize = null;
+                var first_nonempty: usize = 0;
                 var inject_reset = false;
                 {
                     self.mutex.lockUncancelable(self.inner);
@@ -115,17 +116,30 @@ pub const ChaosIo = struct {
                             inject_reset = true;
                         }
                     }
-                    if (!inject_reset and self.max_read_chunk > 0 and nr.data.len > 0 and nr.data[0].len > 1) {
-                        const hi = @min(self.max_read_chunk, nr.data[0].len);
-                        cap = self.prng.random().intRangeAtMost(usize, 1, hi);
-                        self.fragmented_reads += 1;
+                    if (!inject_reset and self.max_read_chunk > 0 and nr.data.len > 0) {
+                        var total_cap: usize = 0;
+                        var found_first = false;
+                        for (nr.data, 0..) |buf, idx| {
+                            if (buf.len > 0) {
+                                if (!found_first) {
+                                    first_nonempty = idx;
+                                    found_first = true;
+                                }
+                                total_cap +|= buf.len;
+                            }
+                        }
+                        if (found_first and total_cap > 1) {
+                            const hi = @min(self.max_read_chunk, nr.data[first_nonempty].len);
+                            cap = self.prng.random().intRangeAtMost(usize, 1, hi);
+                            self.fragmented_reads += 1;
+                        }
                     }
                 }
                 if (inject_reset) {
                     return .{ .net_read = error.ConnectionResetByPeer };
                 }
                 if (cap) |c| {
-                    var small_bufs = [_][]u8{nr.data[0][0..c]};
+                    var small_bufs = [_][]u8{nr.data[first_nonempty][0..c]};
                     return self.inner.vtable.operate(self.inner.userdata, .{
                         .net_read = .{
                             .socket_handle = nr.socket_handle,
@@ -155,7 +169,8 @@ pub const ChaosIo = struct {
                             const hi = @min(self.max_write_chunk, nw.header.len);
                             cap_hdr = self.prng.random().intRangeAtMost(usize, 1, hi);
                             self.fragmented_writes += 1;
-                        } else if (nw.header.len == 0 and nw.data.len > 0 and nw.data[0].len > 1) {
+                        } else if (nw.header.len == 0 and nw.data.len > 0 and nw.data[0].len > 1 and (nw.data.len > 1 or nw.splat > 0)) {
+                            // Never fragment a single-element vector with splat == 0 (0 bytes to write).
                             const hi = @min(self.max_write_chunk, nw.data[0].len);
                             cap_data0 = self.prng.random().intRangeAtMost(usize, 1, hi);
                             self.fragmented_writes += 1;
@@ -171,7 +186,7 @@ pub const ChaosIo = struct {
                             .socket_handle = nw.socket_handle,
                             .header = nw.header[0..c],
                             .data = &.{""},
-                            .splat = 1,
+                            .splat = 0,
                             .control = nw.control,
                         },
                     });
@@ -268,6 +283,60 @@ fn testIsBlockedEnvKey(_: []const u8) bool {
     return false;
 }
 
+fn setTestSocketTimeout(stream: Io.net.Stream, secs: isize) void {
+    if (builtin.os.tag == .windows) return;
+    const tv: std.posix.timeval = .{ .sec = secs, .usec = 0 };
+    const tv_bytes = std.mem.asBytes(&tv);
+    std.posix.setsockopt(stream.socket.handle, std.posix.SOL.SOCKET, std.posix.SO.RCVTIMEO, tv_bytes) catch {};
+    std.posix.setsockopt(stream.socket.handle, std.posix.SOL.SOCKET, std.posix.SO.SNDTIMEO, tv_bytes) catch {};
+}
+
+const JwtPayloadClaims = struct {
+    iss: []const u8,
+    iat: u64,
+    exp: u64,
+};
+
+fn decodeJwtClaims(
+    gpa: std.mem.Allocator,
+    jwt: []const u8,
+    decoded_buf: *[512]u8,
+) !std.json.Parsed(JwtPayloadClaims) {
+    const dot1 = std.mem.indexOfScalar(u8, jwt, '.') orelse return error.InvalidJwt;
+    const dot2 = std.mem.indexOfScalarPos(u8, jwt, dot1 + 1, '.') orelse return error.InvalidJwt;
+    const payload_b64 = jwt[dot1 + 1 .. dot2];
+    const dec_len = try std.base64.url_safe_no_pad.Decoder.calcSizeForSlice(payload_b64);
+    if (dec_len > decoded_buf.len) return error.InvalidJwt;
+    try std.base64.url_safe_no_pad.Decoder.decode(decoded_buf[0..dec_len], payload_b64);
+    return std.json.parseFromSlice(JwtPayloadClaims, gpa, decoded_buf[0..dec_len], .{
+        .ignore_unknown_fields = true,
+    });
+}
+
+fn readResponseUntilEof(
+    io: Io,
+    stream: *Io.net.Stream,
+    out_buf: []u8,
+) ![]const u8 {
+    var rb: [256]u8 = undefined;
+    var r = stream.reader(io, &rb);
+    var total: usize = 0;
+    while (total < out_buf.len) {
+        const n = r.interface.readSliceShort(out_buf[total..]) catch |err| {
+            if (err == error.ReadFailed) {
+                if (r.err) |re| {
+                    if (re == error.ConnectionResetByPeer) break;
+                    return re;
+                }
+            }
+            return err;
+        };
+        if (n == 0) break;
+        total += n;
+    }
+    return out_buf[0..total];
+}
+
 const TEST_RSA_2048_PEM =
     \\-----BEGIN RSA PRIVATE KEY-----
     \\MIIEowIBAAKCAQEA5NGwDYM6tl/trRdGwC4uTpWZsCauC9/Mv2dmLAEUkGv8lRH3
@@ -341,6 +410,7 @@ fn setupDaemonVault(
     try caisson.hpke.XWing.derivePublicKey(&master_sk, &master_pk);
 
     var id_line: [256]u8 = undefined;
+    defer caisson.wipe.array(id_line.len, &id_line);
     const id_str = try caisson.bech32.encodePqIdentity(&master_sk, &id_line);
     try store.writeAtomicFile(gpa, io, id_path, id_str, true);
 
@@ -423,9 +493,11 @@ test "ChaosIo seeded clock-skew DST: github_app JWT skew, session TTL clamping, 
         var jump_during_mint_secs: std.atomic.Value(i64) = .init(0);
         var active_chaos: ?*ChaosIo = null;
         var verified_jwt_count: std.atomic.Value(usize) = .init(0);
+        var last_jwt_iat: std.atomic.Value(u64) = .init(0);
+        var last_jwt_exp: std.atomic.Value(u64) = .init(0);
 
         fn mint(
-            _: std.mem.Allocator,
+            alloc: std.mem.Allocator,
             io: Io,
             _: []const u8,
             _: u16,
@@ -435,18 +507,23 @@ test "ChaosIo seeded clock-skew DST: github_app JWT skew, session TTL clamping, 
             _: u32,
             out_token: *caisson.github_app.InstallationTokenResponse,
         ) anyerror!void {
-            // Decode and verify JWT payload iat/exp against ChaosIo's skewed clock.
-            const dot1 = std.mem.indexOfScalar(u8, app_jwt, '.') orelse return error.InvalidJwt;
-            const dot2 = std.mem.indexOfScalarPos(u8, app_jwt, dot1 + 1, '.') orelse return error.InvalidJwt;
-            const payload_b64 = app_jwt[dot1 + 1 .. dot2];
-            var decoded_buf: [256]u8 = undefined;
-            const dec_len = try std.base64.url_safe_no_pad.Decoder.calcSizeForSlice(payload_b64);
-            try std.base64.url_safe_no_pad.Decoder.decode(decoded_buf[0..dec_len], payload_b64);
-            const payload = decoded_buf[0..dec_len];
-            if (std.mem.indexOf(u8, payload, "\"iss\":\"123456\"") == null) return error.InvalidJwt;
+            // Decode and verify JWT payload iss, iat, and exp against ChaosIo's skewed clock.
+            const now_u = store.nowUnix(io);
+            var decoded_buf: [512]u8 = undefined;
+            const parsed = try decodeJwtClaims(alloc, app_jwt, &decoded_buf);
+            defer parsed.deinit();
+            const claims = parsed.value;
+            if (!std.mem.eql(u8, claims.iss, "123456")) return error.InvalidJwt;
+            if (claims.exp <= claims.iat or claims.exp - claims.iat != 360) return error.InvalidJwt;
+            const expected_iat: i128 = @as(i128, now_u -| 60);
+            const actual_iat: i128 = @as(i128, claims.iat);
+            const diff: i128 = if (actual_iat >= expected_iat) actual_iat - expected_iat else expected_iat - actual_iat;
+            if (diff > 2) return error.InvalidJwt;
+
+            last_jwt_iat.store(claims.iat, .release);
+            last_jwt_exp.store(claims.exp, .release);
             _ = verified_jwt_count.fetchAdd(1, .acq_rel);
 
-            const now_u = store.nowUnix(io);
             const delta = token_ttl_delta_secs.load(.acquire);
             const exp_u: u64 = if (delta >= 0)
                 now_u +| @as(u64, @intCast(delta))
@@ -474,34 +551,15 @@ test "ChaosIo seeded clock-skew DST: github_app JWT skew, session TTL clamping, 
     };
     MintCtrl.active_chaos = &chaos;
     MintCtrl.verified_jwt_count.store(0, .release);
+    MintCtrl.last_jwt_iat.store(0, .release);
+    MintCtrl.last_jwt_exp.store(0, .release);
     daemon.github_token_minter = &MintCtrl.mint;
 
     const sock_path = daemon.endpointSlice().?;
     const ep = try caisson_client.parseDaemonEndpoint(sock_path);
-
-    // 1. Open a live /v1/tether stream before clock-skew chaos begins.
     const tether_addr = try Io.net.UnixAddress.init(sock_path);
-    var tether_stream = try tether_addr.connect(real_io);
-    defer tether_stream.close(real_io);
-    {
-        var twbuf: [256]u8 = undefined;
-        var tw = tether_stream.writer(real_io, &twbuf);
-        try tw.interface.writeAll("GET /v1/tether?runner=r-clock HTTP/1.1\r\nHost: localhost\r\n\r\n");
-        try tw.interface.flush();
-    }
-    var trbuf: [512]u8 = undefined;
-    var tr = tether_stream.reader(real_io, &trbuf);
-    var saw_tethered = false;
-    while (true) {
-        const line = try tr.interface.takeDelimiterInclusive('\n');
-        if (std.mem.startsWith(u8, line, "status=tethered")) {
-            saw_tethered = true;
-            break;
-        }
-    }
-    try std.testing.expect(saw_tethered);
 
-    // 2a. Backward clock step before session.created_at (-90s) must fail closed without minting.
+    // 1. Backward clock step before session.created_at (-90s) must fail closed without minting.
     chaos.setClockOffset(-90);
     {
         const bad_grant = try gpa.create(caisson.grant.LeaseGrant);
@@ -524,9 +582,34 @@ test "ChaosIo seeded clock-skew DST: github_app JWT skew, session TTL clamping, 
         try std.testing.expectEqual(@as(usize, 0), MintCtrl.verified_jwt_count.load(.acquire));
     }
 
-    // 2b. Non-monotonic backward step inside session window (+120s -> +30s) + short installation token (120s):
-    //     must mint cleanly, clamp entry expiry to token expiry (<= session_expires_at), and never export PEM.
+    // 2a. Forward step (+120s) inside session window: mint must succeed with JWT iat shifted +120s.
     chaos.setClockOffset(120);
+    MintCtrl.token_ttl_delta_secs.store(180, .release);
+    MintCtrl.jump_during_mint_secs.store(0, .release);
+    var iat_at_120: u64 = 0;
+    {
+        const grant = try gpa.create(caisson.grant.LeaseGrant);
+        grant.* = .{};
+        defer {
+            grant.deinit();
+            gpa.destroy(grant);
+        }
+        try caisson_client.requestSealedGrant(
+            gpa,
+            real_io,
+            ep,
+            null,
+            "runner=r-clock\nlease ephemeral_token git:github.com env=GH_TOK ttl=500\n",
+            grant,
+        );
+        try std.testing.expectEqual(@as(usize, 1), grant.entry_count);
+        try std.testing.expectEqualStrings("ghs_chaos_clock_skew_tok", grant.entrySlice()[0].secretSlice());
+        iat_at_120 = MintCtrl.last_jwt_iat.load(.acquire);
+        try std.testing.expect(iat_at_120 > 0);
+    }
+
+    // 2b. Non-monotonic backward step inside session window (+120s -> +30s) + short installation token (120s):
+    //     JWT iat must move backward, entry expiry must clamp to token expiry (<= session_expires_at).
     chaos.setClockOffset(30);
     MintCtrl.token_ttl_delta_secs.store(120, .release);
     MintCtrl.jump_during_mint_secs.store(0, .release);
@@ -547,6 +630,8 @@ test "ChaosIo seeded clock-skew DST: github_app JWT skew, session TTL clamping, 
         );
         try std.testing.expectEqual(@as(usize, 1), grant.entry_count);
         try std.testing.expectEqualStrings("ghs_chaos_clock_skew_tok", grant.entrySlice()[0].secretSlice());
+        const iat_at_30 = MintCtrl.last_jwt_iat.load(.acquire);
+        try std.testing.expect(iat_at_30 + 60 < iat_at_120);
         try std.testing.expect(grant.expires_at <= session_expires_at);
         try std.testing.expect(grant.entrySlice()[0].expires_at <= grant.expires_at);
         const skewed_now = store.nowUnix(chaos.io());
@@ -579,31 +664,93 @@ test "ChaosIo seeded clock-skew DST: github_app JWT skew, session TTL clamping, 
     }
 
     // 4. Mid-mint NTP forward jump (+200s) while token TTL is only +60s:
-    //    after-mint clock check must reject the already-expired token fail-closed (502).
+    //    after-mint clock check must reject the already-expired token fail-closed (HTTP 502 invalid_minted_token).
     chaos.setClockOffset(100);
     MintCtrl.token_ttl_delta_secs.store(60, .release);
     MintCtrl.jump_during_mint_secs.store(200, .release);
     {
+        const before_mints = MintCtrl.verified_jwt_count.load(.acquire);
         const grant = try gpa.create(caisson.grant.LeaseGrant);
         grant.* = .{};
         defer {
             grant.deinit();
             gpa.destroy(grant);
         }
-        const res = caisson_client.requestSealedGrant(
-            gpa,
-            real_io,
-            ep,
-            null,
-            "runner=r-clock\nlease ephemeral_token git:github.com env=GH_TOK ttl=300\n",
-            grant,
+        try std.testing.expectError(
+            error.ServerError,
+            caisson_client.requestSealedGrant(
+                gpa,
+                real_io,
+                ep,
+                null,
+                "runner=r-clock\nlease ephemeral_token git:github.com env=GH_TOK ttl=300\n",
+                grant,
+            ),
         );
-        try std.testing.expectError(if (res) |_| error.UnexpectedSuccess else |e| e, res);
+        try std.testing.expectEqual(before_mints + 1, MintCtrl.verified_jwt_count.load(.acquire));
+    }
+    // Verify the exact HTTP 502 status line and invalid_minted_token body on the wire.
+    chaos.setClockOffset(100);
+    MintCtrl.token_ttl_delta_secs.store(60, .release);
+    MintCtrl.jump_during_mint_secs.store(200, .release);
+    {
+        var eph_sk: caisson.wipe.Secret(caisson.hpke.XWing.SECRET_KEY_LEN) = .empty;
+        defer eph_sk.deinit();
+        @memset(eph_sk.asMutSlice(), 0x33);
+        var eph_pk: [caisson.hpke.XWing.PUBLIC_KEY_LEN]u8 = undefined;
+        try caisson.hpke.XWing.derivePublicKey(&eph_sk, &eph_pk);
+        var recip_buf: [2048]u8 = undefined;
+        const recip_str = try caisson.bech32.encodePqRecipient(&eph_pk, &recip_buf);
+        const body = "runner=r-clock\nlease ephemeral_token git:github.com env=GH_TOK ttl=300\n";
+
+        var conn = try tether_addr.connect(real_io);
+        defer conn.close(real_io);
+        setTestSocketTimeout(conn, 5);
+        var wb: [2560]u8 = undefined;
+        var w = conn.writer(real_io, &wb);
+        var req_hdr_buf: [2560]u8 = undefined;
+        const req_wire = try std.fmt.bufPrint(
+            &req_hdr_buf,
+            "POST /v1/grant HTTP/1.1\r\nHost: localhost\r\nX-Caisson-Recipient: {s}\r\nContent-Length: {d}\r\n\r\n{s}",
+            .{ recip_str, body.len, body },
+        );
+        try w.interface.writeAll(req_wire);
+        try w.interface.flush();
+        try conn.shutdown(real_io, .send);
+
+        var resp_buf: [512]u8 = undefined;
+        const resp = try readResponseUntilEof(real_io, &conn, &resp_buf);
+        try std.testing.expect(std.mem.startsWith(u8, resp, "HTTP/1.1 502 "));
+        try std.testing.expect(std.mem.indexOf(u8, resp, "invalid_minted_token") != null);
     }
 
-    // 5. Clock jump past session_expires_at (+700s):
-    //    /v1/grant must fail closed (session_locked) and the live /v1/tether must sever with EOF.
+    // 5. Open and confirm a fresh live /v1/tether stream right before the +700s expiry jump,
+    //    so teardown is strictly caused by session expiry rather than an earlier backward step.
     MintCtrl.jump_during_mint_secs.store(0, .release);
+    chaos.setClockOffset(100);
+    var tether_stream = try tether_addr.connect(real_io);
+    defer tether_stream.close(real_io);
+    setTestSocketTimeout(tether_stream, 5);
+    {
+        var twbuf: [256]u8 = undefined;
+        var tw = tether_stream.writer(real_io, &twbuf);
+        try tw.interface.writeAll("GET /v1/tether?runner=r-clock HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        try tw.interface.flush();
+    }
+    var trbuf: [512]u8 = undefined;
+    var tr = tether_stream.reader(real_io, &trbuf);
+    var saw_tethered = false;
+    while (true) {
+        const line = try tr.interface.takeDelimiterInclusive('\n');
+        if (std.mem.startsWith(u8, line, "status=tethered")) {
+            saw_tethered = true;
+            break;
+        }
+    }
+    try std.testing.expect(saw_tethered);
+
+    // 6. Clock jump past session_expires_at (+700s):
+    //    /v1/grant must fail closed with error.SessionLocked and the fresh /v1/tether must sever with clean EOF.
     chaos.setClockOffset(700);
     {
         const grant = try gpa.create(caisson.grant.LeaseGrant);
@@ -612,34 +759,30 @@ test "ChaosIo seeded clock-skew DST: github_app JWT skew, session TTL clamping, 
             grant.deinit();
             gpa.destroy(grant);
         }
-        const res = caisson_client.requestSealedGrant(
-            gpa,
-            real_io,
-            ep,
-            null,
-            "runner=r-clock\nlease ephemeral_token api-key env=API ttl=60\n",
-            grant,
+        try std.testing.expectError(
+            error.SessionLocked,
+            caisson_client.requestSealedGrant(
+                gpa,
+                real_io,
+                ep,
+                null,
+                "runner=r-clock\nlease ephemeral_token api-key env=API ttl=60\n",
+                grant,
+            ),
         );
-        try std.testing.expectError(if (res) |_| error.UnexpectedSuccess else |e| e, res);
     }
 
-    // The live /v1/tether stream must observe clean EOF from daemon expiry teardown.
     var eof_buf: [64]u8 = undefined;
     var saw_eof = false;
     for (0..16) |_| {
-        const read_res = tr.interface.readSliceShort(&eof_buf);
-        if (read_res) |n| {
-            if (n == 0) {
-                saw_eof = true;
-                break;
-            }
-        } else |_| {
+        const n = try tr.interface.readSliceShort(&eof_buf);
+        if (n == 0) {
             saw_eof = true;
             break;
         }
     }
     try std.testing.expect(saw_eof);
-    try std.testing.expect(MintCtrl.verified_jwt_count.load(.acquire) >= 3);
+    try std.testing.expectEqual(@as(usize, 5), MintCtrl.verified_jwt_count.load(.acquire));
 }
 
 test "ChaosIo IPC fragmentation, mid-frame EOF, and half-closed socket chaos on ServeDaemon" {
@@ -705,27 +848,31 @@ test "ChaosIo IPC fragmentation, mid-frame EOF, and half-closed socket chaos on 
     try std.testing.expect(stats.fragmented_writes >= 4);
 
     // 2. Hostile mid-frame EOF and half-closed (shutdown .send) requests on AF_UNIX:
-    //    must fail closed without wedging the daemon accept loop.
+    //    must fail closed (never HTTP 200; truncated Content-Length must return HTTP 400 truncated_body).
     const hostile_frames = [_][]const u8{
         "",
         "GET /heal",
         "POST /v1/grant HTTP/1.1\r\nHost: localhost\r\nContent-Length: 100\r\n\r\npartial-body",
         "POST /v1/grant HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nabc",
     };
-    for (hostile_frames) |frame| {
+    for (hostile_frames, 0..) |frame, idx| {
         var conn = try uaddr.connect(real_io);
         defer conn.close(real_io);
+        setTestSocketTimeout(conn, 5);
         if (frame.len > 0) {
             var wb: [256]u8 = undefined;
             var w = conn.writer(real_io, &wb);
-            w.interface.writeAll(frame) catch {};
-            w.interface.flush() catch {};
+            try w.interface.writeAll(frame);
+            try w.interface.flush();
         }
-        conn.shutdown(real_io, .send) catch {};
-        var rb: [256]u8 = undefined;
-        var out_buf: [256]u8 = undefined;
-        var r = conn.reader(real_io, &rb);
-        _ = r.interface.readSliceShort(&out_buf) catch {};
+        try conn.shutdown(real_io, .send);
+        var out_buf: [512]u8 = undefined;
+        const resp = try readResponseUntilEof(real_io, &conn, &out_buf);
+        try std.testing.expect(std.mem.indexOf(u8, resp, "HTTP/1.1 200") == null);
+        if (idx == 2) {
+            try std.testing.expect(std.mem.startsWith(u8, resp, "HTTP/1.1 400 "));
+            try std.testing.expect(std.mem.indexOf(u8, resp, "truncated_body") != null);
+        }
     }
 
     // 3. Inject ConnectionResetByPeer on the 2nd net_read of a valid request, then verify daemon recovers.
@@ -745,7 +892,11 @@ test "ChaosIo IPC fragmentation, mid-frame EOF, and half-closed socket chaos on 
             "runner=r-reset\nlease ephemeral_token api-key env=API ttl=60\n",
             grant,
         );
-        try std.testing.expectError(if (res) |_| error.UnexpectedSuccess else |e| e, res);
+        if (res) |_| {
+            return error.TestUnexpectedResult;
+        } else |err| {
+            try std.testing.expect(err == error.TransportError or err == error.ProtocolError);
+        }
     }
     try std.testing.expect(chaos.snapshotStats().injected_read_faults >= 1);
 
@@ -770,7 +921,8 @@ test "ChaosIo IPC fragmentation, mid-frame EOF, and half-closed socket chaos on 
     }
 }
 
-test "seeded DST: github_app JWT clock skew and installation-token expiry clamping" {
+test "seeded DST: github_app JWT clock skew and production installation-token expiry clamping" {
+    const gpa = std.testing.allocator;
     var rsa_key: caisson.github_app.RsaPrivateKey = .{};
     defer rsa_key.deinit();
     try caisson.github_app.parsePem(TEST_RSA_2048_PEM, &rsa_key);
@@ -783,10 +935,8 @@ test "seeded DST: github_app JWT clock skew and installation-token expiry clampi
 
     var valid_mints: usize = 0;
     var rejected_skew_or_ttl: usize = 0;
-    var clamped_to_session: usize = 0;
-    var clamped_to_token: usize = 0;
-    var rejected_expired_token: usize = 0;
 
+    // 1. Seeded JWT timestamp skew matrix: verify decoded iss/iat/exp claims on every valid mint.
     for (0..128) |step| {
         const base_now: u64 = 1_796_781_600 + rng.intRangeAtMost(u64, 0, 86_400);
         const backdate: u64 = switch (step % 5) {
@@ -812,6 +962,12 @@ test "seeded DST: github_app JWT clock skew and installation-token expiry clampi
         if (expect_ok) {
             const jwt = try res;
             try std.testing.expect(std.mem.startsWith(u8, jwt, "eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9."));
+            var decoded_buf: [512]u8 = undefined;
+            const parsed = try decodeJwtClaims(gpa, jwt, &decoded_buf);
+            defer parsed.deinit();
+            try std.testing.expectEqualStrings("123456", parsed.value.iss);
+            try std.testing.expectEqual(iat_unix, parsed.value.iat);
+            try std.testing.expectEqual(exp_unix, parsed.value.exp);
             valid_mints += 1;
         } else {
             if (res) |_| {
@@ -821,56 +977,175 @@ test "seeded DST: github_app JWT clock skew and installation-token expiry clampi
                 rejected_skew_or_ttl += 1;
             }
         }
+    }
+    try std.testing.expect(valid_mints > 20);
+    try std.testing.expect(rejected_skew_or_ttl > 20);
 
-        const tok_base_now: u64 = 1_796_781_600 + rng.intRangeAtMost(u64, 0, 240);
-        const clock_jump: i64 = rng.intRangeAtMost(i64, -180, 900);
-        const commit_now: u64 = if (clock_jump >= 0)
-            tok_base_now +| @as(u64, @intCast(clock_jump))
-        else
-            tok_base_now -| @as(u64, @intCast(-clock_jump));
+    // 2. Seeded production expiry-clamping matrix against live ServeDaemon + ChaosIo:
+    //    exercises MAX_GRANT_TTL_SECS (900s), session_expires_at, token expiry, and fail-closed rejections.
+    if (builtin.os.tag == .windows) return;
+    const real_io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root_path = try tmp.dir.realPathFileAlloc(real_io, ".", gpa);
+    defer gpa.free(root_path);
 
-        const session_ttl: u64 = rng.intRangeAtMost(u64, 60, 1200);
-        const session_expires_at = tok_base_now + session_ttl;
+    const setup = try setupDaemonVault(gpa, real_io, root_path);
+    defer {
+        gpa.free(setup.vault_dir);
+        gpa.free(setup.id_path);
+    }
 
-        const tok_ts_str = switch (step % 3) {
-            0 => "2026-12-09T02:05:00Z",
-            1 => "2026-12-09T03:00:00Z",
-            else => "2026-12-10T02:00:00Z",
+    var chaos = ChaosIo.init(real_io, 0xca15_50a0_c1ab_0006);
+    var env_map: std.process.Environ.Map = .init(gpa);
+    defer env_map.deinit();
+
+    const daemon = try cmd_serve.ServeDaemon.start(
+        gpa,
+        chaos.io(),
+        &env_map,
+        .{
+            .vault_dir = setup.vault_dir,
+            .transport = .unix_socket,
+            .identity_path = setup.id_path,
+            .ttl_secs = 1800,
+        },
+        &testIsBlockedEnvKey,
+    );
+    defer daemon.stopAndDestroy();
+
+    const ClampMint = struct {
+        var token_ttl_delta_secs: std.atomic.Value(i64) = .init(180);
+
+        fn mint(
+            _: std.mem.Allocator,
+            io: Io,
+            _: []const u8,
+            _: u16,
+            _: []const u8,
+            _: []const u8,
+            _: []const u8,
+            _: u32,
+            out_token: *caisson.github_app.InstallationTokenResponse,
+        ) anyerror!void {
+            const now_u = store.nowUnix(io);
+            const delta = token_ttl_delta_secs.load(.acquire);
+            const exp_u: u64 = if (delta >= 0)
+                now_u +| @as(u64, @intCast(delta))
+            else
+                now_u -| @as(u64, @intCast(-delta));
+            var ts_buf: [32]u8 = undefined;
+            const ts_str = formatRfc3339Utc(exp_u, &ts_buf);
+            var json_buf: [256]u8 = undefined;
+            const json_body = try std.fmt.bufPrint(
+                &json_buf,
+                "{{\"token\":\"ghs_clamp_tok\",\"expires_at\":\"{s}\"}}",
+                .{ts_str},
+            );
+            try caisson.github_app.parseInstallationTokenResponseJson(json_body, out_token);
+        }
+    };
+    daemon.github_token_minter = &ClampMint.mint;
+
+    const ep = try caisson_client.parseDaemonEndpoint(daemon.endpointSlice().?);
+    const session_expires_at = daemon.session.expires_at;
+
+    var clamped_to_max_grant_ttl: usize = 0;
+    var clamped_to_session: usize = 0;
+    var clamped_to_token: usize = 0;
+    var rejected_expired_token: usize = 0;
+    var rejected_expired_session: usize = 0;
+
+    // 20 deterministic seeded cases covering all clamping ceilings and fail-closed branches.
+    // Note: keep expired-session case last so the daemon session stays valid for earlier cases.
+    for (0..20) |step| {
+        const clock_offset: i64 = switch (step) {
+            19 => 1900, // past 1800s session_expires_at
+            else => switch (step % 4) {
+                0 => rng.intRangeAtMost(i64, 10, 120), // plenty of session remaining -> MAX_GRANT_TTL_SECS can bind
+                1 => rng.intRangeAtMost(i64, 1500, 1740), // near session_expires_at -> session_expires_at binds
+                2 => rng.intRangeAtMost(i64, 100, 600), // mid-session -> short token can bind
+                else => rng.intRangeAtMost(i64, 50, 400),
+            },
         };
-        var json_buf: [256]u8 = undefined;
-        const json_body = try std.fmt.bufPrint(
-            &json_buf,
-            "{{\"token\":\"ghs_dst_token_{d}\",\"expires_at\":\"{s}\"}}",
-            .{ step, tok_ts_str },
-        );
-        var tok_resp: caisson.github_app.InstallationTokenResponse = .{};
-        defer tok_resp.deinit();
-        try caisson.github_app.parseInstallationTokenResponseJson(json_body, &tok_resp);
+        const req_ttl: u64 = switch (step % 4) {
+            0 => rng.intRangeAtMost(u64, 1000, 3600), // > MAX_GRANT_TTL_SECS (900)
+            1 => rng.intRangeAtMost(u64, 600, 1500),
+            2 => rng.intRangeAtMost(u64, 300, 900),
+            else => rng.intRangeAtMost(u64, 60, 1200),
+        };
+        const tok_delta: i64 = switch (step % 4) {
+            0 => 3600, // longer than MAX_GRANT_TTL_SECS -> 900s cap binds
+            1 => 3600, // longer than remaining session -> session_expires_at binds
+            2 => rng.intRangeAtMost(i64, 30, 180), // shorter than req_ttl & session -> token expiry binds
+            else => -rng.intRangeAtMost(i64, 5, 120), // already expired token -> 502 fail closed
+        };
 
-        if (tok_resp.expires_at_unix <= commit_now or session_expires_at <= commit_now) {
+        chaos.setClockOffset(clock_offset);
+        ClampMint.token_ttl_delta_secs.store(tok_delta, .release);
+
+        var manifest_buf: [160]u8 = undefined;
+        const manifest = try std.fmt.bufPrint(
+            &manifest_buf,
+            "runner=r-clamp-{d}\nlease ephemeral_token git:github.com env=GH_TOK ttl={d}\n",
+            .{ step, req_ttl },
+        );
+
+        const grant = try gpa.create(caisson.grant.LeaseGrant);
+        grant.* = .{};
+        defer {
+            grant.deinit();
+            gpa.destroy(grant);
+        }
+
+        const before_now = store.nowUnix(chaos.io());
+        const res = caisson_client.requestSealedGrant(gpa, real_io, ep, null, manifest, grant);
+        const after_now = store.nowUnix(chaos.io());
+
+        if (before_now >= session_expires_at) {
+            try std.testing.expectError(error.SessionLocked, res);
+            rejected_expired_session += 1;
+            continue;
+        }
+        if (tok_delta <= 0) {
+            try std.testing.expectError(error.ServerError, res);
             rejected_expired_token += 1;
             continue;
         }
 
-        const req_ttl: u64 = rng.intRangeAtMost(u64, 30, 3600);
-        const grant_exp = @min(commit_now +| req_ttl, session_expires_at);
-        const max_grant_ttl = grant_exp - commit_now;
-        const tok_rem = tok_resp.expires_at_unix - commit_now;
-        const effective_ttl = @min(@min(req_ttl, max_grant_ttl), tok_rem);
-        const effective_exp = commit_now + effective_ttl;
+        try res;
+        try std.testing.expectEqual(@as(usize, 1), grant.entry_count);
+        const entry_exp = grant.entrySlice()[0].expires_at;
+        const capped_req = @min(req_ttl, caisson.grant.MAX_GRANT_TTL_SECS);
+        const expected_grant_exp_lo = @min(before_now +| capped_req, session_expires_at);
+        const expected_grant_exp_hi = @min(after_now +| capped_req, session_expires_at);
+        const expected_tok_exp_lo = before_now +| @as(u64, @intCast(tok_delta));
+        const expected_tok_exp_hi = after_now +| @as(u64, @intCast(tok_delta));
+        const expected_entry_exp_lo = @min(expected_grant_exp_lo, expected_tok_exp_lo);
+        const expected_entry_exp_hi = @min(expected_grant_exp_hi, expected_tok_exp_hi);
 
-        try std.testing.expect(effective_exp <= session_expires_at);
-        try std.testing.expect(effective_exp <= tok_resp.expires_at_unix);
-        try std.testing.expect(effective_exp <= commit_now +| req_ttl);
-        if (effective_exp == session_expires_at) clamped_to_session += 1;
-        if (effective_exp == tok_resp.expires_at_unix) clamped_to_token += 1;
+        try std.testing.expect(grant.expires_at >= expected_grant_exp_lo and grant.expires_at <= expected_grant_exp_hi + 2);
+        try std.testing.expect(grant.expires_at <= session_expires_at);
+        try std.testing.expect(grant.expires_at - grant.issued_at <= caisson.grant.MAX_GRANT_TTL_SECS);
+        try std.testing.expect(entry_exp >= expected_entry_exp_lo and entry_exp <= expected_entry_exp_hi + 2);
+        try std.testing.expect(entry_exp <= grant.expires_at);
+
+        if (req_ttl > caisson.grant.MAX_GRANT_TTL_SECS and grant.expires_at - grant.issued_at == caisson.grant.MAX_GRANT_TTL_SECS) {
+            clamped_to_max_grant_ttl += 1;
+        }
+        if (grant.expires_at == session_expires_at) {
+            clamped_to_session += 1;
+        }
+        if (entry_exp < grant.expires_at) {
+            clamped_to_token += 1;
+        }
     }
 
-    try std.testing.expect(valid_mints > 20);
-    try std.testing.expect(rejected_skew_or_ttl > 20);
+    try std.testing.expect(clamped_to_max_grant_ttl > 0);
     try std.testing.expect(clamped_to_session > 0);
     try std.testing.expect(clamped_to_token > 0);
     try std.testing.expect(rejected_expired_token > 0);
+    try std.testing.expect(rejected_expired_session > 0);
 }
 
 test "seeded DST: broker request rewrite under truncation, origin-mismatch, and clock-skew expiry" {
@@ -914,12 +1189,15 @@ test "seeded DST: broker request rewrite under truncation, origin-mismatch, and 
 
     // 1. Every truncated prefix of a valid broker request must fail closed without leaking the secret.
     var out_buf: [1024]u8 = undefined;
+    defer caisson.wipe.array(out_buf.len, &out_buf);
     for (0..valid_req.len) |cut| {
+        @memset(&out_buf, 0);
         const res = cmd_exec.rewriteBrokeredHttpRequest(valid_req[0..cut], leases, secrets, base_now + 10, &out_buf);
-        if (res) |rw| {
-            _ = rw;
+        if (res) |_| {
             return error.TestUnexpectedResult;
-        } else |_| {}
+        } else |_| {
+            try std.testing.expect(std.mem.indexOf(u8, &out_buf, "real_broker_secret_xyz") == null);
+        }
     }
 
     // 2. Seeded clock-skew & origin-binding matrix: active window substitutes cleanly; expired or mismatched fails closed.
@@ -984,33 +1262,35 @@ test "ChaosIo fragmented reads/writes and mid-frame EOF chaos on SshAgentListene
 
     const uaddr = try Io.net.UnixAddress.init(listener.authSockValue());
 
-    // 1. Mid-length-prefix EOF, mid-payload EOF, oversized frame length, and half-closed peers.
+    // 1. Mid-length-prefix EOF, mid-payload EOF, oversized frame length, and half-closed peers:
+    //    must close fail-closed with zero reply bytes (never SSH_AGENT_IDENTITIES_ANSWER).
     const bad_frames = [_][]const u8{
         "",
         &.{ 0x00, 0x00 }, // truncated 4-byte length prefix
         &.{ 0x00, 0x00, 0x00, 0x10, 0x0b, 0x01 }, // truncated body
-        &.{ 0x7f, 0xff, 0xff, 0xff, 0x0b }, // oversized length
+        &.{ 0x7f, 0xff, 0xff, 0xff }, // oversized length prefix
     };
     for (bad_frames) |frame| {
         var c = try uaddr.connect(real_io);
         defer c.close(real_io);
+        setTestSocketTimeout(c, 5);
         if (frame.len > 0) {
             var wb: [64]u8 = undefined;
             var w = c.writer(real_io, &wb);
-            w.interface.writeAll(frame) catch {};
-            w.interface.flush() catch {};
+            try w.interface.writeAll(frame);
+            try w.interface.flush();
         }
-        c.shutdown(real_io, .send) catch {};
-        var rb: [64]u8 = undefined;
+        try c.shutdown(real_io, .send);
         var out_buf: [64]u8 = undefined;
-        var r = c.reader(real_io, &rb);
-        _ = r.interface.readSliceShort(&out_buf) catch {};
+        const resp = try readResponseUntilEof(real_io, &c, &out_buf);
+        try std.testing.expectEqual(@as(usize, 0), resp.len);
     }
 
     // 2. Valid SSH_AGENTC_REQUEST_IDENTITIES (type 11) under 1-to-3 byte ChaosIo fragmentation.
     {
         var c = try uaddr.connect(real_io);
         defer c.close(real_io);
+        setTestSocketTimeout(c, 5);
         var wb: [64]u8 = undefined;
         var w = c.writer(real_io, &wb);
         const req = [_]u8{ 0, 0, 0, 1, 11 };
