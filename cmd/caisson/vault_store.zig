@@ -130,6 +130,57 @@ pub fn writeAtomicFile(
     }
 }
 
+pub fn writeAtomicFileExclusive(
+    gpa: std.mem.Allocator,
+    io: Io,
+    path: []const u8,
+    data: []const u8,
+    secret_mode: bool,
+) !void {
+    var rand_bytes: [8]u8 = undefined;
+    try io.randomSecure(&rand_bytes);
+    const hex = std.fmt.bytesToHex(rand_bytes, .lower);
+    const dir_name = std.fs.path.dirname(path);
+    const tmp_path = if (dir_name) |d|
+        try std.fmt.allocPrint(gpa, "{s}/.caisson.tmp.{s}", .{ d, hex })
+    else
+        try std.fmt.allocPrint(gpa, ".caisson.tmp.{s}", .{hex});
+    defer gpa.free(tmp_path);
+
+    var file = try Io.Dir.cwd().createFile(io, tmp_path, .{
+        .exclusive = true,
+        .permissions = if (secret_mode) secretPerms() else .default_file,
+    });
+    var cleanup_tmp = true;
+    errdefer if (cleanup_tmp) Io.Dir.cwd().deleteFile(io, tmp_path) catch {};
+
+    {
+        defer file.close(io);
+        try file.writeStreamingAll(io, data);
+        try file.sync(io);
+    }
+
+    if (builtin.os.tag != .windows) {
+        try Io.Dir.cwd().hardLink(tmp_path, Io.Dir.cwd(), path, io, .{});
+        cleanup_tmp = false;
+        Io.Dir.cwd().deleteFile(io, tmp_path) catch {};
+
+        var parent_dir = try Io.Dir.cwd().openDir(io, dir_name orelse ".", .{ .iterate = true });
+        defer parent_dir.close(io);
+        const dir_file: Io.File = .{ .handle = parent_dir.handle, .flags = .{ .nonblocking = false } };
+        try dir_file.sync(io);
+    } else {
+        if (Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false })) |_| {
+            return error.PathAlreadyExists;
+        } else |err| switch (err) {
+            error.FileNotFound => {},
+            else => return err,
+        }
+        try Io.Dir.cwd().rename(tmp_path, Io.Dir.cwd(), path, io);
+        cleanup_tmp = false;
+    }
+}
+
 /// Appends a complete NDJSON audit record to `path` under an exclusive file lock
 /// without loading the existing history into memory.
 pub fn appendAuditLine(io: Io, path: []const u8, ndjson: []const u8) !void {
@@ -450,14 +501,10 @@ pub fn saveVaultIndex(
     const idx_path = try std.fs.path.join(gpa, &.{ vault_dir, "index.age" });
     defer gpa.free(idx_path);
     if (exclusive_create) {
-        if (Io.Dir.cwd().statFile(io, idx_path, .{ .follow_symlinks = false })) |_| {
-            return error.PathAlreadyExists;
-        } else |err| switch (err) {
-            error.FileNotFound => {},
-            else => return err,
-        }
+        try writeAtomicFileExclusive(gpa, io, idx_path, sealed, false);
+    } else {
+        try writeAtomicFile(gpa, io, idx_path, sealed, false);
     }
-    try writeAtomicFile(gpa, io, idx_path, sealed, false);
 }
 
 /// Assigns `rec.id` and `rec.lamport`: if an entry with `label` already exists

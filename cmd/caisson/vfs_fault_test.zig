@@ -19,6 +19,8 @@ pub const FaultingIo = struct {
     fault_at: ?usize = null,
     fault_mode: FaultMode = .none,
     fault_triggered: bool = false,
+    torn_bytes_written: usize = 0,
+    connect_count: usize = 0,
 
     pub fn init(inner: Io, fault_at: ?usize, fault_mode: FaultMode) FaultingIo {
         return .{
@@ -71,7 +73,9 @@ pub const FaultingIo = struct {
                         torn.header = fws.header[0 .. fws.header.len / 2];
                         torn.data = &.{};
                         torn.splat = 0;
-                        _ = self.inner.vtable.operate(self.inner.userdata, .{ .file_write_streaming = torn }) catch {};
+                        if (self.inner.vtable.operate(self.inner.userdata, .{ .file_write_streaming = torn })) |res| {
+                            if (res.file_write_streaming) |n| self.torn_bytes_written += n else |_| {}
+                        } else |_| {}
                     } else if (fws.data.len > 0 and fws.data[0].len > 1) {
                         const first = fws.data[0];
                         const partial_slice = [_][]const u8{first[0 .. first.len / 2]};
@@ -79,7 +83,9 @@ pub const FaultingIo = struct {
                         torn.header = &.{};
                         torn.data = &partial_slice;
                         torn.splat = 1;
-                        _ = self.inner.vtable.operate(self.inner.userdata, .{ .file_write_streaming = torn }) catch {};
+                        if (self.inner.vtable.operate(self.inner.userdata, .{ .file_write_streaming = torn })) |res| {
+                            if (res.file_write_streaming) |n| self.torn_bytes_written += n else |_| {}
+                        } else |_| {}
                     }
                 }
                 return .{ .file_write_streaming = error.NoSpaceLeft };
@@ -127,6 +133,31 @@ pub const FaultingIo = struct {
         return self.inner.vtable.dirRename(self.inner.userdata, old_dir, old_sub_path, new_dir, new_sub_path);
     }
 
+    fn dirHardLinkHook(
+        userdata: ?*anyopaque,
+        old_dir: Io.Dir,
+        old_sub_path: []const u8,
+        new_dir: Io.Dir,
+        new_sub_path: []const u8,
+        options: Io.Dir.HardLinkOptions,
+    ) Io.Dir.HardLinkError!void {
+        const self = fromUserdata(userdata);
+        if (self.shouldFault()) {
+            return error.NoSpaceLeft;
+        }
+        return self.inner.vtable.dirHardLink(self.inner.userdata, old_dir, old_sub_path, new_dir, new_sub_path, options);
+    }
+
+    fn netConnectIpHook(
+        userdata: ?*anyopaque,
+        address: *const Io.net.IpAddress,
+        options: Io.net.IpAddress.ConnectOptions,
+    ) Io.net.IpAddress.ConnectError!Io.net.Socket {
+        const self = fromUserdata(userdata);
+        self.connect_count += 1;
+        return self.inner.vtable.netConnectIp(self.inner.userdata, address, options);
+    }
+
     fn fileWritePositionalHook(
         userdata: ?*anyopaque,
         file: Io.File,
@@ -139,24 +170,28 @@ pub const FaultingIo = struct {
         if (self.shouldFault()) {
             if (self.fault_mode == .torn_write_leave_tmp) {
                 if (header.len > 1) {
-                    _ = self.inner.vtable.fileWritePositional(
+                    if (self.inner.vtable.fileWritePositional(
                         self.inner.userdata,
                         file,
                         header[0 .. header.len / 2],
                         &.{},
                         0,
                         offset,
-                    ) catch {};
+                    )) |n| {
+                        self.torn_bytes_written += n;
+                    } else |_| {}
                 } else if (data.len > 0 and data[0].len > 1) {
                     const partial_slice = [_][]const u8{data[0][0 .. data[0].len / 2]};
-                    _ = self.inner.vtable.fileWritePositional(
+                    if (self.inner.vtable.fileWritePositional(
                         self.inner.userdata,
                         file,
                         &.{},
                         &partial_slice,
                         1,
                         offset,
-                    ) catch {};
+                    )) |n| {
+                        self.torn_bytes_written += n;
+                    } else |_| {}
                 }
             }
             return error.NoSpaceLeft;
@@ -227,6 +262,7 @@ pub const FaultingIo = struct {
     }
 
     const vtable: Io.VTable = blk: {
+        @setEvalBranchQuota(4000);
         var vt: Io.VTable = undefined;
         for (@typeInfo(Io.VTable).@"struct".field_names) |field_name| {
             if (std.mem.eql(u8, field_name, "operate")) {
@@ -237,6 +273,10 @@ pub const FaultingIo = struct {
                 @field(vt, field_name) = &dirDeleteFileHook;
             } else if (std.mem.eql(u8, field_name, "dirRename")) {
                 @field(vt, field_name) = &dirRenameHook;
+            } else if (std.mem.eql(u8, field_name, "dirHardLink")) {
+                @field(vt, field_name) = &dirHardLinkHook;
+            } else if (std.mem.eql(u8, field_name, "netConnectIp")) {
+                @field(vt, field_name) = &netConnectIpHook;
             } else if (std.mem.eql(u8, field_name, "fileWritePositional")) {
                 @field(vt, field_name) = &fileWritePositionalHook;
             } else if (std.mem.eql(u8, field_name, "fileSync")) {
@@ -366,24 +406,62 @@ test "FaultingIo exhaustive cut-points on writeAtomicFile never leave torn targe
     const total_ops = discover.op_count;
     try std.testing.expect(total_ops >= 4);
 
+    var verified_torn_staged_file = false;
     for ([_]FaultMode{ .enospc_or_io, .torn_write_leave_tmp }) |mode| {
         for (1..total_ops + 1) |cut| {
-            try store.writeAtomicFile(gpa, real_io, target, "original-v1-payload", true);
+            var cut_tmp = std.testing.tmpDir(.{});
+            defer cut_tmp.cleanup();
+            var cut_buf: [std.fs.max_path_bytes]u8 = undefined;
+            const cut_path = cut_buf[0..try cut_tmp.dir.realPath(real_io, &cut_buf)];
+            const cut_target = try std.fs.path.join(gpa, &.{ cut_path, "secret.age" });
+            defer gpa.free(cut_target);
+
+            try store.writeAtomicFile(gpa, real_io, cut_target, "original-v1-payload", true);
             var fio = FaultingIo.init(real_io, cut, mode);
-            const res = store.writeAtomicFile(gpa, fio.io(), target, "updated-v2-payload-longer", true);
+            const res = store.writeAtomicFile(gpa, fio.io(), cut_target, "updated-v2-payload-longer", true);
             try std.testing.expect(fio.fault_triggered);
             try std.testing.expectError(
                 if (res) |_| error.UnexpectedSuccess else |e| e,
                 res,
             );
 
-            const on_disk = try Io.Dir.cwd().readFileAlloc(real_io, target, gpa, .limited(4096));
+            const on_disk = try Io.Dir.cwd().readFileAlloc(real_io, cut_target, gpa, .limited(4096));
             defer gpa.free(on_disk);
             const is_v1 = std.mem.eql(u8, on_disk, "original-v1-payload");
             const is_v2 = std.mem.eql(u8, on_disk, "updated-v2-payload-longer");
             try std.testing.expect(is_v1 or is_v2);
+
+            if (mode == .torn_write_leave_tmp and fio.torn_bytes_written > 0) {
+                // At the torn-write cut, target must remain v1 and the staged .caisson.tmp.* must hold the exact prefix.
+                try std.testing.expect(is_v1);
+                var d = try Io.Dir.cwd().openDir(real_io, cut_path, .{ .iterate = true });
+                defer d.close(real_io);
+                var it = d.iterate();
+                var found_prefix = false;
+                while (try it.next(real_io)) |entry| {
+                    if (!std.mem.startsWith(u8, entry.name, ".caisson.tmp.")) continue;
+                    const staged_bytes = try d.readFileAlloc(real_io, entry.name, gpa, .limited(4096));
+                    defer gpa.free(staged_bytes);
+                    try std.testing.expectEqual(fio.torn_bytes_written, staged_bytes.len);
+                    try std.testing.expect(std.mem.startsWith(u8, "updated-v2-payload-longer", staged_bytes));
+                    found_prefix = true;
+                }
+                try std.testing.expect(found_prefix);
+                verified_torn_staged_file = true;
+            }
         }
     }
+    try std.testing.expect(verified_torn_staged_file);
+
+    // writeAtomicFileExclusive must refuse to replace an existing destination and leave it untouched.
+    try store.writeAtomicFile(gpa, real_io, target, "keep-existing", true);
+    try std.testing.expectError(
+        error.PathAlreadyExists,
+        store.writeAtomicFileExclusive(gpa, real_io, target, "should-not-overwrite", true),
+    );
+    const preserved = try Io.Dir.cwd().readFileAlloc(real_io, target, gpa, .limited(4096));
+    defer gpa.free(preserved);
+    try std.testing.expectEqualStrings("keep-existing", preserved);
 }
 
 test "FaultingIo exhaustive cut-points across vault put, gc, and rekey preserve recoverability" {
@@ -557,6 +635,14 @@ test "FaultingIo exhaustive cut-points across vault put, gc, and rekey preserve 
             const db_b = try readVaultRecord(gpa, real_io, s.vault_dir, s.id_b_path, "db");
             defer gpa.free(db_b);
             try std.testing.expectEqualStrings("db-steady\n", db_b);
+            // Post-commit vault must be immediately writable under B (recipients.txt matches index.age).
+            out_writer = Io.Writer.fixed(&out_buf);
+            try cmd_vault.runVault(gpa, real_io, &env_map, &.{
+                "caisson", "vault", "put", "--dir", s.vault_dir, "-k", s.id_b_path, "--name", "api", "-i", s.sec2_path,
+            }, &out_writer);
+            const updated_b = try readVaultRecord(gpa, real_io, s.vault_dir, s.id_b_path, "api");
+            defer gpa.free(updated_b);
+            try std.testing.expectEqualStrings("secret-v2\n", updated_b);
         } else |_| {
             const api_a = try readVaultRecord(gpa, real_io, s.vault_dir, s.id_a_path, "api");
             defer gpa.free(api_a);
@@ -565,14 +651,18 @@ test "FaultingIo exhaustive cut-points across vault put, gc, and rekey preserve 
             defer gpa.free(db_a);
             try std.testing.expectEqualStrings("db-steady\n", db_a);
 
-            // Clean retry of rekey completes transition to B.
+            // Clean retry of rekey completes transition to B and restores normal writes under B.
             out_writer = Io.Writer.fixed(&out_buf);
             try cmd_vault.runRekey(gpa, real_io, &env_map, &.{
                 "caisson", "rekey", "--dir", s.vault_dir, "-k", s.id_a_path, "-r", s.rec_b_str,
             }, &out_writer);
+            out_writer = Io.Writer.fixed(&out_buf);
+            try cmd_vault.runVault(gpa, real_io, &env_map, &.{
+                "caisson", "vault", "put", "--dir", s.vault_dir, "-k", s.id_b_path, "--name", "api", "-i", s.sec2_path,
+            }, &out_writer);
             const final_b = try readVaultRecord(gpa, real_io, s.vault_dir, s.id_b_path, "api");
             defer gpa.free(final_b);
-            try std.testing.expectEqualStrings("secret-v1\n", final_b);
+            try std.testing.expectEqualStrings("secret-v2\n", final_b);
         }
     }
 }
@@ -646,9 +736,11 @@ test "FaultingIo exhaustive cut-points on PopReplayCache persistence never corru
         srv: *Io.net.Server,
         io: Io,
         stop: std.atomic.Value(bool) = .init(false),
+        exited: std.atomic.Value(bool) = .init(false),
         handled: std.atomic.Value(usize) = .init(0),
 
         fn run(ctx: *@This()) void {
+            defer ctx.exited.store(true, .release);
             while (!ctx.stop.load(.acquire)) {
                 const conn = ctx.srv.accept(ctx.io) catch return;
                 defer conn.close(ctx.io);
@@ -671,13 +763,14 @@ test "FaultingIo exhaustive cut-points on PopReplayCache persistence never corru
     var srv_thread = try std.Thread.spawn(.{}, ServerCtx.run, .{&sctx});
     defer {
         sctx.stop.store(true, .release);
-        if (listen_addr.connect(real_io, .{ .mode = .stream })) |wake| {
-            wake.close(real_io);
-        } else |_| {}
         const wake_addr: Io.net.IpAddress = .{ .ip4 = .loopback(port) };
-        if (wake_addr.connect(real_io, .{ .mode = .stream })) |wake| {
-            wake.close(real_io);
-        } else |_| {}
+        var attempts: usize = 0;
+        while (!sctx.exited.load(.acquire) and attempts < 64) : (attempts += 1) {
+            if (wake_addr.connect(real_io, .{ .mode = .stream })) |wake| {
+                wake.close(real_io);
+            } else |_| {}
+            std.atomic.spinLoopHint();
+        }
         srv_thread.join();
     }
 
@@ -762,11 +855,18 @@ test "FaultingIo exhaustive cut-points on PopReplayCache persistence never corru
     }, &out_writer);
     const proxy_ops = disc.op_count;
     try std.testing.expect(proxy_ops >= 4);
+    try std.testing.expectEqual(@as(usize, 1), disc.connect_count);
 
     // 3. Exhaustively fault every storage op during proof #2 persistence.
     for (1..proxy_ops + 1) |cut| {
         try store.writeAtomicFile(gpa, real_io, replay_path, baseline_replay, true);
         const handled_before = sctx.handled.load(.acquire);
+
+        const cut_now = store.nowUnix(real_io);
+        var cut_ts_buf: [32]u8 = undefined;
+        const cut_ts_str = try std.fmt.bufPrint(&cut_ts_buf, "{d}", .{cut_now});
+        const cut_sig1_hex = signProof(pop_kp, &hdr.capsule_id, port, cut_now, nonce1);
+        const cut_sig2_hex = signProof(pop_kp, &hdr.capsule_id, port, cut_now, nonce2);
 
         var fio = FaultingIo.init(real_io, cut, .torn_write_leave_tmp);
         out_writer = Io.Writer.fixed(&out_buf);
@@ -779,14 +879,15 @@ test "FaultingIo exhaustive cut-points on PopReplayCache persistence never corru
             "--allow-loopback",          "--allow-http",
             "--allow-non-default-ports", "--pop-nonce",
             &nonce2_hex,                 "--pop-ts",
-            ts_str,                      "--pop-sig",
-            &sig2_hex,                   "--pop-replay",
+            cut_ts_str,                  "--pop-sig",
+            &cut_sig2_hex,               "--pop-replay",
             replay_path,
         }, &out_writer);
         try std.testing.expect(fio.fault_triggered);
         try std.testing.expectError(if (res) |_| error.UnexpectedSuccess else |e| e, res);
 
-        // Must fail closed before forwarding the HTTP request!
+        // Must fail closed before any upstream TCP connect attempt (observed synchronously on proxy side).
+        try std.testing.expectEqual(@as(usize, 0), fio.connect_count);
         try std.testing.expectEqual(handled_before, sctx.handled.load(.acquire));
 
         // Persisted replay cache on disk must remain valid and still reject proof #1.
@@ -813,8 +914,8 @@ test "FaultingIo exhaustive cut-points on PopReplayCache persistence never corru
                 "--allow-loopback",          "--allow-http",
                 "--allow-non-default-ports", "--pop-nonce",
                 &nonce1_hex,                 "--pop-ts",
-                ts_str,                      "--pop-sig",
-                &sig1_hex,                   "--pop-replay",
+                cut_ts_str,                  "--pop-sig",
+                &cut_sig1_hex,               "--pop-replay",
                 replay_path,
             }, &out_writer),
         );
@@ -835,6 +936,14 @@ test "FaultingIo exhaustive cut-points on vault init never leave torn index or m
     const id_str = try caisson.bech32.encodePqIdentity(&sk, &id_buf);
     var rec_buf: [2048]u8 = undefined;
     const rec_str = try caisson.bech32.encodePqRecipient(&pk, &rec_buf);
+
+    var sk_other: caisson.wipe.Secret(caisson.bech32.PQ_IDENTITY_SEED_LEN) = .empty;
+    defer sk_other.deinit();
+    @memset(sk_other.asMutSlice(), 0x82);
+    var pk_other: [caisson.hpke.XWing.PUBLIC_KEY_LEN]u8 = undefined;
+    try caisson.hpke.XWing.derivePublicKey(&sk_other, &pk_other);
+    var rec_other_buf: [2048]u8 = undefined;
+    const rec_other_str = try caisson.bech32.encodePqRecipient(&pk_other, &rec_other_buf);
 
     var env_map: std.process.Environ.Map = .init(gpa);
     defer env_map.deinit();
@@ -881,22 +990,32 @@ test "FaultingIo exhaustive cut-points on vault init never leave torn index or m
         const rec_path = try std.fs.path.join(gpa, &.{ vdir, "recipients.txt" });
         defer gpa.free(rec_path);
 
+        const sec_path = try std.fs.path.join(gpa, &.{ base, "sec.txt" });
+        defer gpa.free(sec_path);
+        try store.writeAtomicFile(gpa, real_io, sec_path, "init-check-secret\n", true);
+
         const has_index = if (Io.Dir.cwd().statFile(real_io, idx_path, .{ .follow_symlinks = false })) |_| true else |_| false;
         if (has_index) {
-            // Committed: index.age must be valid and recipients.txt must already exist.
-            _ = try Io.Dir.cwd().statFile(real_io, rec_path, .{ .follow_symlinks = false });
+            // Committed: recipients.txt must match index.age (validated by a real vault put).
+            const rec_before = try Io.Dir.cwd().readFileAlloc(real_io, rec_path, gpa, .limited(store.MAX_RECIPIENTS_FILE_BYTES));
+            defer gpa.free(rec_before);
+
             out_w = Io.Writer.fixed(&out_buf);
             try cmd_vault.runVault(gpa, real_io, &env_map, &.{
-                "caisson", "vault", "list", "--dir", vdir, "-k", id_path,
+                "caisson", "vault", "put", "--dir", vdir, "-k", id_path, "--name", "smoke", "-i", sec_path,
             }, &out_w);
-            // Re-running init on an already-initialized vault must still fail closed.
+
+            // Re-running init with a DIFFERENT recipient must fail closed and leave recipients.txt unchanged.
             out_w = Io.Writer.fixed(&out_buf);
             try std.testing.expectError(
                 error.PathAlreadyExists,
                 cmd_vault.runVault(gpa, real_io, &env_map, &.{
-                    "caisson", "vault", "init", "--dir", vdir, "-r", rec_str,
+                    "caisson", "vault", "init", "--dir", vdir, "-r", rec_other_str,
                 }, &out_w),
             );
+            const rec_after = try Io.Dir.cwd().readFileAlloc(real_io, rec_path, gpa, .limited(store.MAX_RECIPIENTS_FILE_BYTES));
+            defer gpa.free(rec_after);
+            try std.testing.expectEqualStrings(rec_before, rec_after);
         } else {
             // Uncommitted: retrying vault init must succeed cleanly without wedging.
             out_w = Io.Writer.fixed(&out_buf);
