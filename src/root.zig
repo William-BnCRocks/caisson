@@ -12,6 +12,7 @@ pub const capsule = @import("capsule.zig");
 pub const oauth = @import("oauth.zig");
 pub const audit_log = @import("audit_log.zig");
 pub const broker = @import("broker.zig");
+pub const capability_handle = @import("capability_handle.zig");
 pub const session = @import("session.zig");
 pub const lease = @import("lease.zig");
 pub const ssh_agent = @import("ssh_agent.zig");
@@ -53,6 +54,10 @@ pub const limits = struct {
     pub const ENVELOPE_DIGEST_LEN: usize = envelope.DIGEST_LEN;
     pub const ENVELOPE_HEADER_LEN: usize = envelope.ENVELOPE_HEADER_LEN;
     pub const ENVELOPE_MAX_APP_ID_LEN: usize = envelope.MAX_APP_ID_LEN;
+    pub const CAP_HANDLE_KEY_LEN: usize = capability_handle.KEY_LEN;
+    pub const CAP_HANDLE_MAX_LEN: usize = capability_handle.MAX_HANDLE_LEN;
+    pub const CAP_HANDLE_SCOPE_HASH_LEN: usize = capability_handle.SCOPE_HASH_LEN;
+    pub const CAP_HANDLE_MAC_LEN: usize = capability_handle.MAC_LEN;
 };
 
 pub const version = "0.4.1";
@@ -79,6 +84,7 @@ test "caisson root compiles and exposes version" {
     _ = oauth;
     _ = audit_log;
     _ = broker;
+    _ = capability_handle;
     _ = session;
     _ = lease;
     _ = ssh_agent;
@@ -111,4 +117,8 @@ test "caisson.limits re-exports match submodule constants" {
     try std.testing.expectEqual(envelope.DIGEST_LEN, limits.ENVELOPE_DIGEST_LEN);
     try std.testing.expectEqual(envelope.ENVELOPE_HEADER_LEN, limits.ENVELOPE_HEADER_LEN);
     try std.testing.expectEqual(envelope.MAX_APP_ID_LEN, limits.ENVELOPE_MAX_APP_ID_LEN);
+    try std.testing.expectEqual(capability_handle.KEY_LEN, limits.CAP_HANDLE_KEY_LEN);
+    try std.testing.expectEqual(capability_handle.MAX_HANDLE_LEN, limits.CAP_HANDLE_MAX_LEN);
+    try std.testing.expectEqual(capability_handle.SCOPE_HASH_LEN, limits.CAP_HANDLE_SCOPE_HASH_LEN);
+    try std.testing.expectEqual(capability_handle.MAC_LEN, limits.CAP_HANDLE_MAC_LEN);
 }
