@@ -50,7 +50,7 @@ zig build audit -j2 --summary all
 zig build test
 ```
 
-See [the standalone Zig consumer](examples/consumer_smoke/) for a working build using both public modules. From a source checkout run `zig build consumer-smoke`.
+See [the standalone Zig consumer](https://github.com/William-BnCRocks/caisson/tree/v0.5.0/examples/consumer_smoke) for a working build using both public modules. From a source checkout run `zig build consumer-smoke`.
 
 CI checks the reviewed package manifests and resolved Zig package IDs in clean builds. The default library, CLI and consumer require no external packages. The optional HTTPS build adds Sluice, ztls and AWS-LC. The optional differential test uses Sinebar. When changing a manifest, review its full dependency graph and update the digest in `tools/public_deps.py` with SHA-256 of the LF checkout. Keep UI dependencies out of headless targets.
 

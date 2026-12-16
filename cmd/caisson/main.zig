@@ -950,9 +950,12 @@ fn checkInstall(io: Io, args: []const []const u8, out: *Io.Writer) !void {
     const https = @import("caisson_client").httpsEnabled();
     if (args.len != 2 and !(args.len == 3 and std.mem.eql(u8, args[2], "--require-https")))
         return error.InvalidCheckArguments;
+    const transport = if (https) "enabled" else "disabled (build with -Dhttps=true to enable)";
     try out.print("caisson {s} ({s}-{s})\nHTTPS client: {s}\n", .{
-        caisson.versionSlice(),                                                   @tagName(builtin.cpu.arch), @tagName(builtin.os.tag),
-        if (https) "enabled" else "disabled (build with -Dhttps=true to enable)",
+        caisson.versionSlice(),
+        @tagName(builtin.cpu.arch),
+        @tagName(builtin.os.tag),
+        transport,
     });
     try out.flush();
     if (args.len == 3 and !https) return error.HttpsDisabled;

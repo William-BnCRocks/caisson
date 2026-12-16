@@ -1,7 +1,7 @@
 """Build a distributable archive from zig-out, then test the extracted copy."""
 import hashlib
-import os
 from pathlib import Path
+import platform
 import re
 import shutil
 import subprocess
@@ -10,8 +10,14 @@ import tempfile
 
 
 def package(target):
-    version = re.search(r'\.version = "([0-9.]+)"', Path("build.zig.zon").read_text())[1]
-    windows = os.name == "nt"
+    manifest = Path("build.zig.zon").read_text(encoding="utf-8")
+    version = re.search(r'\.version = "([0-9.]+)"', manifest)[1]
+    system = {"linux": "linux", "darwin": "macos", "win32": "windows"}.get(sys.platform)
+    machine = platform.machine().lower()
+    arch = {"amd64": "x86_64", "arm64": "aarch64"}.get(machine, machine)
+    if system is None or target != f"{arch}-{system}":
+        raise SystemExit(f"Native smoke test requires {target}, got {machine} on {sys.platform}")
+    windows = system == "windows"
     exe = "caisson.exe" if windows else "caisson"
     folder = f"caisson-v{version}-{target}"
     dist = Path("dist").resolve()
@@ -20,7 +26,7 @@ def package(target):
         stage = Path(tmp, folder)
         stage.mkdir()
         shutil.copy2(Path("zig-out/bin", exe), stage)
-        for source in ("LICENSE", "README.md", "examples/quickstart.py"):
+        for source in ("LICENSE", "README.md", "SECURITY.md", "examples/quickstart.py"):
             shutil.copy2(source, stage)
         archive = Path(shutil.make_archive(
             str(dist / folder), "zip" if windows else "gztar", tmp, folder,
