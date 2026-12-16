@@ -16,6 +16,7 @@ const MAX_IDENTITY_FILE_BYTES: usize = 64 * 1024;
 const MAX_RECIPIENTS_FILE_BYTES: usize = 256 * 1024;
 
 pub const Command = enum {
+    check,
     keygen,
     seal,
     unseal,
@@ -39,6 +40,7 @@ pub const Command = enum {
 pub fn parseCommand(args: []const []const u8) Command {
     if (args.len <= 1) return .help;
     const first = args[1];
+    if (std.mem.eql(u8, first, "check")) return .check;
     if (std.mem.eql(u8, first, "keygen")) return .keygen;
     if (std.mem.eql(u8, first, "seal")) return .seal;
     if (std.mem.eql(u8, first, "unseal")) return .unseal;
@@ -921,6 +923,7 @@ fn printHelp(stdout: *Io.Writer) !void {
     try stdout.print(
         "caisson {s} — post-quantum age v1.4 sealing kernel & capability vault\n" ++
             "usage:\n" ++
+            "  caisson check [--require-https]  (offline installation self-test)\n" ++
             "  caisson keygen [-o <identity-file>]\n" ++
             "  caisson seal -r <recipient> [-r ...] [-R <recipients-file>] [-i <in>] [-o <out>]\n" ++
             "  caisson unseal -k <identity-file> [-i <in>] [-o <out>] [--allow-legacy-stanzas]\n" ++
@@ -942,6 +945,41 @@ fn printHelp(stdout: *Io.Writer) !void {
     try stdout.flush();
 }
 
+/// In-memory preflight. Never opens a vault, identity file or network connection.
+fn checkInstall(io: Io, args: []const []const u8, out: *Io.Writer) !void {
+    const https = @import("caisson_client").httpsEnabled();
+    if (args.len != 2 and !(args.len == 3 and std.mem.eql(u8, args[2], "--require-https")))
+        return error.InvalidCheckArguments;
+    const transport = if (https) "enabled" else "disabled (build with -Dhttps=true to enable)";
+    try out.print("caisson {s} ({s}-{s})\nHTTPS client: {s}\n", .{
+        caisson.versionSlice(),
+        @tagName(builtin.cpu.arch),
+        @tagName(builtin.os.tag),
+        transport,
+    });
+    try out.flush();
+    if (args.len == 3 and !https) return error.HttpsDisabled;
+
+    const suite = caisson.hpke.XWing;
+    var seed: caisson.wipe.Secret(suite.SECRET_KEY_LEN) = .empty;
+    defer seed.deinit();
+    var coins: caisson.wipe.Secret(suite.ENCAPS_SEED_LEN) = .empty;
+    defer coins.deinit();
+    try io.randomSecure(seed.asMutSlice());
+    try io.randomSecure(coins.asMutSlice());
+    var pk: [suite.PUBLIC_KEY_LEN]u8 = undefined;
+    try suite.derivePublicKey(&seed, &pk);
+    const sample = "caisson check";
+    var enc: [suite.ENC_LEN]u8 = undefined;
+    var ciphertext: [sample.len + caisson.hpke.TAG_LEN]u8 = undefined;
+    var plaintext: [sample.len]u8 = undefined;
+    const ct = try suite.sealBaseDeterministic(&pk, sample, "", sample, &coins, &enc, &ciphertext);
+    const opened = try suite.openBase(&enc, &seed, sample, "", ct, &plaintext);
+    if (!std.mem.eql(u8, sample, opened)) return error.RoundTripFailed;
+    try out.writeAll("Secure randomness: OK\nX-Wing round trip: OK\n");
+    try out.flush();
+}
+
 pub fn main(init: std.process.Init) !void {
     const arena = init.arena.allocator();
     const gpa = init.gpa;
@@ -959,6 +997,11 @@ pub fn main(init: std.process.Init) !void {
     const stderr = &stderr_fw.interface;
 
     switch (parseCommand(args)) {
+        .check => checkInstall(io, args, stdout) catch |err| {
+            try stderr.print("caisson check: {s} (usage: caisson check [--require-https])\n", .{@errorName(err)});
+            try stderr.flush();
+            std.process.exit(1);
+        },
         .version => {
             try stdout.print("caisson {s}\n", .{caisson.versionSlice()});
             try stdout.flush();
@@ -1057,6 +1100,7 @@ pub fn main(init: std.process.Init) !void {
 }
 
 test "parseCommand recognizes all Stage 1 commands" {
+    try std.testing.expectEqual(Command.check, parseCommand(&.{ "caisson", "check" }));
     try std.testing.expectEqual(Command.help, parseCommand(&.{"caisson"}));
     try std.testing.expectEqual(Command.help, parseCommand(&.{ "caisson", "--help" }));
     try std.testing.expectEqual(Command.version, parseCommand(&.{ "caisson", "--version" }));

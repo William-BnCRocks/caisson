@@ -22,6 +22,8 @@
         "cmd",
         "client",
         "tests",
+        "tools",
+        "examples",
         "LICENSE",
         "README.md",
     },
