@@ -13,10 +13,59 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: mlugg/setup-zig@v2
         with:
           version: 0.17.1
-      - name: Run full verification gate
-        run: zig build audit -j2 --summary all
+          # Zig materializes cached optional dependencies even for default builds.
+          use-cache: false
+      - name: Verify public manifests and dependency-free default build
+        run: |
+          python3 tools/public_deps.py default
+          python3 -B tools/test_public_deps.py
+          zig build audit -j2 --summary all
+          python3 tools/public_deps.py default
       - name: Verify optional Sluice HTTPS transport (-Dhttps=true)
-        run: zig build -Dhttps=true test-client test-cli -j2 --summary all
+        run: |
+          zig build -Dhttps=true test-client test-cli -j2 --summary all
+          python3 tools/public_deps.py https
+          zig build -Dhttps=true -j2
+          ./zig-out/bin/caisson check --require-https
+      - name: Check optional test dependency without running the external oracle
+        run: |
+          zig build -Doracle=true --help > /dev/null
+          python3 tools/public_deps.py all
+
+  packages:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: ubuntu-latest, target: x86_64-linux, triple: x86_64-linux-musl }
+          - { runner: ubuntu-24.04-arm, target: aarch64-linux, triple: aarch64-linux-musl }
+          - { runner: windows-latest, target: x86_64-windows, triple: x86_64-windows-gnu }
+          - { runner: macos-15, target: aarch64-macos, triple: aarch64-macos }
+          - { runner: macos-15-intel, target: x86_64-macos, triple: x86_64-macos }
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+          use-cache: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Build baseline CPU binary and smoke-test the extracted archive
+        run: |
+          zig build -Dtarget=${{ matrix.triple }} -Dcpu=baseline -Doptimize=ReleaseSafe -j2
+          python tools/public_deps.py default
+          python tools/package_cli.py ${{ matrix.target }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: caisson-${{ matrix.target }}
+          path: dist/caisson-*
+          if-no-files-found: error

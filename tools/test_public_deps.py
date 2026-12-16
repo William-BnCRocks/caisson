@@ -1,0 +1,45 @@
+"""Run on a clean checkout before Zig resolves any optional packages."""
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+
+import public_deps as gate
+
+
+class PackagePolicy(unittest.TestCase):
+    def setUp(self):
+        folder = TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.root = Path(folder.name)
+        for name in gate.MANIFESTS:
+            dest = self.root / name
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(Path(name).read_bytes())
+
+    def test_changed_manifest(self):
+        gate.verify(self.root, "default")
+        manifest = self.root / "build.zig.zon"
+        manifest.write_bytes(manifest.read_bytes().replace(b"/sluice/", b"/burin/"))
+        with self.assertRaisesRegex(SystemExit, "manifest"):
+            gate.verify(self.root, "default")
+
+    def test_unreviewed_example(self):
+        folder = self.root / "examples" / "another"
+        folder.mkdir()
+        (folder / "build.zig.zon").touch()
+        with self.assertRaisesRegex(SystemExit, "manifest"):
+            gate.verify(self.root, "default")
+
+    def test_unexpected_transitive_package(self):
+        for package in gate.PROFILES["https"]:
+            (self.root / "zig-pkg" / package).mkdir(parents=True)
+        gate.verify(self.root, "https")
+        with self.assertRaisesRegex(SystemExit, "graph difference"):
+            gate.verify(self.root, "default")
+        (self.root / "zig-pkg" / gate.SLUICE / "zig-pkg" / "unreviewed").mkdir(parents=True)
+        with self.assertRaisesRegex(SystemExit, "unreviewed"):
+            gate.verify(self.root, "https")
+
+
+if __name__ == "__main__":
+    unittest.main()

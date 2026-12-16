@@ -17,14 +17,44 @@ Release `v0.5.0` (post-quantum `age` v1.4 kernel, blind-blob vault, action capsu
 
 ## Quick Start
 
+Download the archive matching your system from [Caisson releases](https://github.com/William-BnCRocks/caisson/releases). Compare its SHA-256 with the entry in `SHA256SUMS` before extracting it. For example, on Linux use `sha256sum <archive>`, on macOS use `shasum -a 256 <archive>`, or in PowerShell use `Get-FileHash <archive> -Algorithm SHA256`.
+
+| System | Architecture | Archive suffix |
+|---|---|---|
+| Linux | Intel/AMD 64-bit or ARM64 | `x86_64-linux.tar.gz` or `aarch64-linux.tar.gz` |
+| macOS | Apple silicon or Intel | `aarch64-macos.tar.gz` or `x86_64-macos.tar.gz` |
+| Windows | Intel/AMD 64-bit | `x86_64-windows.zip` |
+
+From the extracted folder, run the offline preflight. The optional Python 3 example uses only the standard library, generates a disposable identity in a temporary directory, seals a sample, inspects its header and checks the recovered bytes.
+
+```sh
+./caisson check
+python3 quickstart.py ./caisson
+```
+
+On Windows use `.\caisson.exe check` and `py quickstart.py .\caisson.exe`. Expect `X-Wing round trip: OK` and `Round trip OK`. Neither command needs a running daemon or an existing vault.
+
+The preflight checks OS randomness and an in-memory X-Wing round trip. It reports the platform, version and HTTPS client capability. It does not contact external services or check your vault. Prebuilt binaries omit the optional HTTPS client. Use `zig build -Dhttps=true` from source if needed, then run `zig-out/bin/caisson check --require-https`. A failed check exits nonzero.
+
+**Upgrading from v0.4.1:** `unseal` and `run` now enforce strict post-quantum policy by default. Inspect existing inputs with `caisson inspect --strict file.age` before upgrading automated jobs. Header inspection alone does not authenticate ciphertext. The explicit `--allow-legacy-stanzas` option permits mixed inputs with a supported recipient. It does not implement unsupported recipient types.
+
+### Build from source
+
 ```sh
 git clone https://github.com/William-BnCRocks/caisson.git
 cd caisson
+zig build
+./zig-out/bin/caisson check
+python3 examples/quickstart.py ./zig-out/bin/caisson
 zig build audit -j2 --summary all
 zig build test
 ```
 
-Embed Caisson in a Zig project:
+See [the standalone Zig consumer](examples/consumer_smoke/) for a working build using both public modules. From a source checkout run `zig build consumer-smoke`.
+
+CI checks the reviewed package manifests and resolved Zig package IDs in clean builds. The default library, CLI and consumer require no external packages. The optional HTTPS build adds Sluice, ztls and AWS-LC. The optional differential test uses Sinebar. When changing a manifest, review its full dependency graph and update the digest in `tools/public_deps.py` with SHA-256 of the LF checkout. Keep UI dependencies out of headless targets.
+
+### Embed Caisson in a Zig project
 
 ```zig
 const caisson = @import("caisson");
