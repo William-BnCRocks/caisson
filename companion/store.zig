@@ -55,6 +55,7 @@ const State = struct {
     }
 };
 const Snapshot = records.Signed(State, "snapshot");
+const Archive = records.Signed(Request, "closed-request");
 
 pub fn now(io: Io) !u64 {
     const t = Io.Clock.real.now(io).toSeconds();
@@ -176,14 +177,63 @@ pub const Store = struct {
         }
     }
 
-    pub fn propose(self: *Store, minutes: u16, ttl: u16) !u64 {
+    fn archiveName(self: *Store, id: u64) ![]const u8 {
+        return std.fmt.allocPrint(self.a, "closed-{d}.json", .{id});
+    }
+
+    fn archived(self: *Store, id: u64) !?Request {
+        const raw = self.dir.readFileAlloc(self.io, try self.archiveName(id), self.a, .limited(32768)) catch |err| {
+            if (err == error.FileNotFound) return null;
+            return err;
+        };
+        const entry = try records.parse(Archive, self.a, raw);
+        try entry.verify(self.a, self.key.public_key);
+        if (entry.payload.intent.request != id) return error.InvalidArchive;
+        return entry.payload;
+    }
+
+    // Historical records are only available for status and receipt export.
+    // Mutating operations always use the active signed snapshot.
+    pub fn inspect(self: *Store, id: u64) !Request {
+        if (try self.archived(id)) |r| return r;
+        return (try self.state.find(id)).*;
+    }
+
+    pub fn compact(self: *Store) !usize {
+        const t = try now(self.io);
+        const before = self.state.requests.len;
+        var kept: usize = 0;
+        for (self.state.requests) |r| {
+            const closed = if (r.receipts) |bundle| bundle.outcome != null else r.denied or t >= r.intent.deadline;
+            if (!closed) {
+                self.state.requests[kept] = r;
+                kept += 1;
+                continue;
+            }
+            // Publish and sync each immutable record before dropping its live
+            // copy. A crash can leave two copies of the same terminal record.
+            const name = try self.archiveName(r.intent.request);
+            const bytes = try records.encode(self.a, try Archive.sign(self.a, &self.key, r));
+            self.dir.deleteFile(self.io, "archiving") catch |err| if (err != error.FileNotFound) return err;
+            try writeNew(self.dir, self.io, "archiving", bytes);
+            try self.dir.rename("archiving", self.dir, name, self.io);
+            try syncDirectory(self.dir, self.io);
+        }
+        self.state.requests = self.state.requests[0..kept];
+        if (kept != before) try self.save();
+        return before - kept;
+    }
+
+    pub fn propose(self: *Store, minutes: u16, ttl: u16, remote: bool) !u64 {
         if (ttl == 0 or ttl > 600 or minutes == 0) return error.InvalidArguments;
-        if (self.state.requests.len >= 128) return error.StoreFull;
+        // Keep the final 32 active slots available to the local owner.
+        if (self.state.requests.len >= 128 or (remote and self.state.requests.len >= 96)) return error.StoreFull;
         var id: u64 = undefined;
         try self.io.randomSecure(std.mem.asBytes(&id));
         // Keep IDs lossless for a future JSON client using binary64 numbers.
         id &= std.math.maxInt(u53);
         if (id == 0) return error.InvalidRequestId;
+        if (try self.archived(id) != null) return error.DuplicateRequest;
         for (self.state.requests) |old| {
             if (old.intent.request == id) return error.DuplicateRequest;
         }

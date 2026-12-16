@@ -232,6 +232,30 @@ class Remote(unittest.TestCase):
         challenge, _ = self.http("/mcp", "{}", {"Content-Type": "application/json"}, 401)
         self.assertIn("resource_metadata", challenge["WWW-Authenticate"])
 
+    def test_rotation_and_stateless_consent(self):
+        from gateway_auth import OAuth
+        auth = OAuth(self.issuer, CALLBACK)
+        params, _ = self.begin("project.read")
+        for _ in range(300):
+            self.assertIn("Connect", auth.begin(params))
+        self.assertFalse(auth.codes or auth.tokens)
+        old = self.cli(sys.executable, GATEWAY, "pair")
+        current = self.cli(sys.executable, GATEWAY, "pair")
+        _, page = self.http("/authorize?" + urlencode(params))
+        nonce = re.search('name="nonce" value="([^"]+)"', page)[1]
+        for form, code, status in ((nonce, old, 400), ("invalid", current, 400), (nonce, current, 303)):
+            self.http("/authorize", urlencode(dict(nonce=form, pair=code, decision="allow")),
+                      {**FORM, "Origin": self.issuer}, status)
+
+    def test_status_tracks_returned_receipts_during_reconciliation(self):
+        from gateway_tools import Tools
+        from gateway_auth import Login
+        from unittest.mock import Mock
+        tools = Tools(EXE)
+        tools.cli = Mock(side_effect=["uncertain request=42", '{"outcome":{"signature":[]}}'])
+        data = tools.call(Login(frozenset({"draft.write"}), {"42"}), {}, "get_status", {"request":"42"})
+        self.assertEqual("confirmed", data["status"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

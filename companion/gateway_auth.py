@@ -1,8 +1,12 @@
 """Single-owner authorization-code pilot. No dynamic registration or refresh tokens."""
 import base64
+from contextlib import contextmanager
 from dataclasses import dataclass, field
+import fcntl
 import hashlib
+import hmac
 import html
+import json
 import os
 from pathlib import Path
 import re
@@ -36,20 +40,30 @@ def digest(value):
     return hashlib.sha256(value.encode()).digest()
 
 
+@contextmanager
+def pairing_lock():
+    # Rotation and consumption run in separate processes. Keep a stable lock
+    # inode distinct from the replaceable pairing record.
+    with PAIR.with_name("pairing.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
 def pair():
     """Only the local owner can create a pairing code. Replace any older code."""
     code = secrets.token_urlsafe(32)
     tmp = PAIR.with_name("pairing-" + secrets.token_hex(8))
     with os.fdopen(os.open(tmp, os.O_CREAT | os.O_WRONLY | os.O_EXCL, 0o600), "wb") as f:
         f.write(digest(code))
-    tmp.replace(PAIR)
-    print(code)
+    with pairing_lock():
+        tmp.replace(PAIR)
+        print(code, flush=True)
 
 
 def consume_pair(code):
     require(re.fullmatch(r"[\w-]{43}", code, re.ASCII))
     try:
-        with PAIR.open("rb") as f:
+        with pairing_lock(), PAIR.open("rb") as f:
             require(0 <= time.time() - os.fstat(f.fileno()).st_mtime < 600)
             require(secrets.compare_digest(f.read(), digest(code)))
             PAIR.unlink()
@@ -69,7 +83,8 @@ class OAuth:
         self.resource = issuer + "/mcp"
         self.callback = callback
         self.lock = Lock()
-        self.pending, self.codes, self.tokens = {}, {}, {}
+        self.form_key = secrets.token_bytes(32)
+        self.codes, self.tokens = {}, {}
 
     def metadata(self):
         return dict(issuer=self.issuer, authorization_endpoint=self.issuer + "/authorize",
@@ -83,7 +98,7 @@ class OAuth:
 
     def prune(self):
         now = time.monotonic()
-        for table in (self.pending, self.codes, self.tokens):
+        for table in (self.codes, self.tokens):
             for key in list(table):
                 if table[key][0] <= now:
                     del table[key]
@@ -96,11 +111,11 @@ class OAuth:
         require(0 < len(p.get("state", "")) <= 1024)
         scopes = frozenset(p.get("scope", "project.read").split())
         require(scopes and scopes.issubset(SCOPES))
-        nonce = secrets.token_urlsafe(32)
-        with self.lock:
-            self.prune()
-            require(len(self.pending) < 256)
-            self.pending[nonce] = (time.monotonic() + 600, p, scopes)
+        # Unpaired browsers hold their own authenticated consent state.
+        # Only a successful owner pairing reserves server-side capacity.
+        payload = json.dumps([time.monotonic() + 600, p["state"], p["code_challenge"],
+                              sorted(scopes)]).encode()
+        nonce = base64.urlsafe_b64encode(hmac.digest(self.form_key, payload, "sha256") + payload).decode()
         actions = []
         if "project.read" in scopes:
             actions.append("Read kiwi project status")
@@ -117,17 +132,18 @@ class OAuth:
     def consent(self, p):
         with self.lock:
             self.prune()
-            entry = self.pending.pop(p.get("nonce"), None)
-            require(entry)
-            _, request, scopes = entry
-            reply = dict(state=request["state"], iss=self.issuer)
+            raw = base64.b64decode(p.get("nonce", ""), altchars=b"-_", validate=True)
+            require(hmac.compare_digest(raw[:32], hmac.digest(self.form_key, raw[32:], "sha256")))
+            expires, state, challenge, scopes = json.loads(raw[32:])
+            require(time.monotonic() < expires)
+            reply = dict(state=state, iss=self.issuer)
             if p.get("decision") == "deny":
                 reply["error"] = "access_denied"
             else:
                 require(p.get("decision") == "allow")
                 consume_pair(p.get("pair", ""))
                 reply["code"] = secrets.token_urlsafe(32)
-                self.codes[digest(reply["code"])] = (time.monotonic() + 60, request["code_challenge"], scopes)
+                self.codes[digest(reply["code"])] = (time.monotonic() + 60, challenge, frozenset(scopes))
             return self.callback + "?" + urlencode(reply)
 
     def exchange(self, p):

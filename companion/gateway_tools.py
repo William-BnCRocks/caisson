@@ -86,7 +86,7 @@ class Tools:
         if name == "project_status":
             return {"project": "kiwi", "status": self.cli("read", "B")}
         if name == "propose_effect":
-            rid = self.cli("propose", str(args["estimate_minutes"])).removeprefix("request=")
+            rid = self.cli("propose-remote", str(args["estimate_minutes"])).removeprefix("request=")
             login.requests.add(rid)
             return {"request": rid, "status": "needs_approval"}
         rid = args["request"]
@@ -98,6 +98,7 @@ class Tools:
         data = {"request": rid, "status": status}
         if status in {"confirmed", "uncertain"}:
             data["receipts"] = json.loads(self.cli("receipts", rid))
+            data["status"] = "confirmed" if data["receipts"]["outcome"] is not None else "uncertain"
         return data
 
     def rpc(self, login, msg):

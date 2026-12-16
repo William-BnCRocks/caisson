@@ -2,8 +2,9 @@
 import argparse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import socket
 import ssl
-from threading import BoundedSemaphore
+from threading import BoundedSemaphore, Timer
 from urllib.parse import urlsplit
 
 from gateway_auth import Invalid, OAuth, fields, pair, require
@@ -32,13 +33,27 @@ class Gateway(ThreadingHTTPServer):
     def process_request_thread(self, request, client_address):
         try:
             request.settimeout(15)
-            with self.context.wrap_socket(request, server_side=True) as stream:
-                self.finish_request(stream, client_address)
+            with self.context.wrap_socket(request, server_side=True, do_handshake_on_connect=False) as stream:
+                # Cover handshake, headers and body with a single wall-clock budget.
+                deadline = Timer(15, self.expire, (stream,))
+                deadline.start()
+                try:
+                    stream.do_handshake()
+                    self.finish_request(stream, client_address)
+                finally:
+                    deadline.cancel()
         except OSError:
             pass
         finally:
             self.shutdown_request(request)
             self.capacity.release()
+
+    @staticmethod
+    def expire(stream):
+        try:
+            stream.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass  # The request finished concurrently.
 
 
 class Handler(BaseHTTPRequestHandler):

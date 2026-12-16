@@ -131,6 +131,29 @@ class Restart(unittest.TestCase):
         self.assertEqual(5, sum(r.returncode == 1 and "Consumed" in r.stderr for r in results))
         self.assertEqual(1, len(list(self.state.glob("draft-*"))))
 
+    def test_owner_reclaims_capacity_without_losing_receipts_or_revocations(self):
+        done, pending, denied = (self.propose() for _ in range(3))
+        self.approve(done)
+        self.cli("commit", done)
+        receipts = self.cli("receipts", done)
+        self.approve(pending)
+        self.cli("commit", pending, "--lose-ack")
+        self.cli("review", denied, answer="deny\n")
+        self.cli("grant", "revoke", "B")
+        for _ in range(93):
+            self.cli("propose-remote", "30")
+        self.cli("propose-remote", "30", error="StoreFull")
+        local = self.propose()
+        self.assertEqual("archived=2", self.cli("compact"))
+        self.cli("propose-remote", "30")
+        self.assertEqual(receipts, self.cli("receipts", done))
+        self.assertIn("confirmed", self.cli("status", done))
+        self.cli("commit", done, error="UnknownRequest")
+        self.assertIn("denied", self.cli("status", denied))
+        self.assertIn("needs_approval", self.cli("status", local))
+        self.assertIn("confirmed", self.cli("reconcile", pending))
+        self.cli("read", "B", error="Revoked")
+
     def test_dispatch_failure_persists_consumption(self):
         rid = self.propose()
         self.approve(rid)

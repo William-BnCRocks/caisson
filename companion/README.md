@@ -50,6 +50,13 @@ The staged commit and new proposals stop. `./caisson read B` still returns
 `green`. Each command starts a fresh process. Revocation has no effect on
 the recorded outcome of an earlier commitment.
 
+Run `./caisson compact` locally to move denied, expired uncommitted and
+confirmed records to signed, read-only archives. They retain their request IDs
+and remain available for status and receipt export. Uncertain writes stay in
+the active ledger for reconciliation. The gateway stops accepting proposals
+at 96 active records, reserving the last 32 slots for the local owner. Archives
+use disk space until the owner retires this pilot directory.
+
 ## Persistence and receipt boundary
 
 - The owner controls the working directory and all programs running as that

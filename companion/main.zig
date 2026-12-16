@@ -143,26 +143,33 @@ fn run(a: Allocator, io: Io, args: Args, out: *Io.Writer) !void {
         const t = try db.now(io);
         try s.check(grant, db.Grant.B.intent(0, t + 1, 0), t);
         try out.writeAll("green\n");
-    } else if (eq(u8, cmd, "propose") and (args.len == 2 or args.len == 3)) {
+    } else if (eq(u8, cmd, "compact") and args.len == 1) {
+        try out.print("archived={d}\n", .{try s.compact()});
+    } else if ((eq(u8, cmd, "propose") or eq(u8, cmd, "propose-remote")) and (args.len == 2 or args.len == 3)) {
         const ttl = if (args.len == 3) try std.fmt.parseInt(u16, args[2], 10) else 300;
-        const id = try s.propose(try std.fmt.parseInt(u16, args[1], 10), ttl);
+        const id = try s.propose(try std.fmt.parseInt(u16, args[1], 10), ttl, eq(u8, cmd, "propose-remote"));
         try out.print("request={d}\n", .{id});
     } else if (args.len == 2 or (args.len == 3 and eq(u8, cmd, "commit") and eq(u8, args[2], "--lose-ack"))) {
         const id = try std.fmt.parseInt(u64, args[1], 10);
-        const r = try s.state.find(id);
+        if (eq(u8, cmd, "status")) {
+            var record = try s.inspect(id);
+            return out.print("{s} request={d}\n", .{ try status(&s, &record), id });
+        }
         if (eq(u8, cmd, "receipts")) {
-            const bundle = r.receipts orelse return error.NotCommitted;
+            const bundle = (try s.inspect(id)).receipts orelse return error.NotCommitted;
             try bundle.verify(a, s.key.public_key);
             try out.print("{s}\n", .{try records.encode(a, bundle)});
             return;
-        } else if (eq(u8, cmd, "commit")) {
+        }
+        const r = try s.state.find(id);
+        if (eq(u8, cmd, "commit")) {
             commit(&s, r, args.len == 3) catch |err| {
                 if (r.receipts != null and err != error.Consumed) return error.UncertainCheckStatus;
                 return err;
             };
         } else if (eq(u8, cmd, "reconcile")) {
             try confirm(&s, r);
-        } else if (!eq(u8, cmd, "status")) return error.InvalidArguments;
+        } else return error.InvalidArguments;
         try out.print("{s} request={d}\n", .{ try status(&s, r), id });
     } else return error.InvalidArguments;
 }
