@@ -9,6 +9,22 @@ permissions:
   contents: read
 
 jobs:
+  companion:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+          use-cache: false
+      - name: Check the offline companion independently of optional packages
+        run: |
+          zig fmt --check companion
+          zig test --dep caisson -Mroot=companion/conformance.zig -Mcaisson=src/root.zig
+          python3 tools/public_deps.py default
+
   audit:
     runs-on: ubuntu-latest
     steps:
