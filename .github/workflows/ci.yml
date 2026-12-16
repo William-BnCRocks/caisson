@@ -59,13 +59,40 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - name: Build baseline CPU binary and smoke-test the extracted archive
-        run: |
-          zig build -Dtarget=${{ matrix.triple }} -Dcpu=baseline -Doptimize=ReleaseSafe -j2
-          python tools/public_deps.py default
-          python tools/package_cli.py ${{ matrix.target }}
+      - name: Build baseline CPU binary
+        run: zig build -Dtarget=${{ matrix.triple }} -Dcpu=baseline -Doptimize=ReleaseSafe -j2
+      - name: Verify the default package graph
+        run: python tools/public_deps.py default
+      - name: Smoke-test the extracted archive
+        run: python tools/package_cli.py ${{ matrix.target }}
       - uses: actions/upload-artifact@v4
         with:
           name: caisson-${{ matrix.target }}
           path: dist/caisson-*
+          if-no-files-found: error
+
+  release-assets:
+    needs: [audit, packages]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: caisson-*
+          merge-multiple: true
+          path: dist
+      - name: Check the exact set of tested archives and record their digests
+        working-directory: dist
+        run: |
+          set -euo pipefail
+          linux=(caisson-v*-x86_64-linux.tar.gz)
+          [[ "${linux[0]}" =~ ^caisson-(v[0-9]+\.[0-9]+\.[0-9]+)-x86_64-linux\.tar\.gz$ ]]
+          tag="${BASH_REMATCH[1]}"
+          archives=(caisson-"$tag"-{aarch64,x86_64}-{linux,macos}.tar.gz caisson-"$tag"-x86_64-windows.zip)
+          test "$(find . -mindepth 1 | wc -l)" -eq "${#archives[@]}"
+          sha256sum "${archives[@]}" > SHA256SUMS
+          sha256sum --check SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-assets
+          path: dist/
           if-no-files-found: error

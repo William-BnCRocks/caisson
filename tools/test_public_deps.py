@@ -2,6 +2,8 @@
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
+import os
 
 import public_deps as gate
 
@@ -29,6 +31,20 @@ class PackagePolicy(unittest.TestCase):
         (folder / "build.zig.zon").touch()
         with self.assertRaisesRegex(SystemExit, "manifest"):
             gate.verify(self.root, "default")
+
+    def test_unreadable_subtree_fails_closed(self):
+        blocked = self.root / "examples" / "unreadable"
+        (blocked / "zig-pkg" / "unreviewed").mkdir(parents=True)
+        scan = os.scandir
+
+        def scan_or_error(path):
+            if path == blocked:
+                raise PermissionError(path)
+            return scan(path)
+
+        with patch.object(os, "scandir", scan_or_error):
+            with self.assertRaises(PermissionError):
+                gate.verify(self.root, "default")
 
     def test_unexpected_transitive_package(self):
         for package in gate.PROFILES["https"]:

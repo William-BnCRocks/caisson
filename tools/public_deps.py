@@ -1,6 +1,7 @@
 """Fail closed on changes to the reviewed Zig package graph (Python 3.9+)."""
 import argparse
 import hashlib
+import os
 from pathlib import Path
 
 
@@ -24,23 +25,35 @@ PROFILES = {
 }
 
 
+def entries(root):
+    # scandir and stat propagate permission and I/O errors. Never follow links
+    # outside the checkout or accept an ambiguous package directory.
+    with os.scandir(root) as children:
+        for child in children:
+            if child.name in {".git", ".zig-cache", "zig-out"}:
+                continue
+            path = Path(child.path)
+            if child.is_symlink():
+                raise SystemExit(f"Unexpected source symlink: {path}")
+            yield path
+            if child.is_dir(follow_symlinks=False):
+                yield from entries(path)
+
+
 def verify(root, profile):
     manifests = {}
     resolved = set()
-    for path in root.rglob("build.zig.zon"):
+    for path in entries(root):
         relative = path.relative_to(root)
-        if not set(relative.parts).intersection({"zig-pkg", ".zig-cache", "zig-out", ".git"}):
+        if path.name == "build.zig.zon" and "zig-pkg" not in relative.parts:
             manifests[relative.as_posix()] = hashlib.sha256(path.read_bytes()).hexdigest()
+        if path.parent.name == "zig-pkg":
+            if not path.is_dir():
+                raise SystemExit(f"Unexpected package entry: {path}")
+            resolved.add(path.name)
     for name in sorted(set(MANIFESTS) | set(manifests)):
         if manifests.get(name) != MANIFESTS.get(name):
             raise SystemExit(f"Unreviewed or missing package manifest: {name}")
-    for directory in root.rglob("zig-pkg"):
-        if directory.is_symlink():
-            raise SystemExit(f"Unexpected package symlink: {directory}")
-        for package in directory.iterdir():
-            if package.is_symlink() or not package.is_dir():
-                raise SystemExit(f"Unexpected package entry: {package}")
-            resolved.add(package.name)
     if resolved != PROFILES[profile]:
         raise SystemExit(f"Unexpected {profile} package graph difference: {sorted(resolved ^ PROFILES[profile])}")
     print(f"Reviewed {profile} graph: {len(manifests)} manifests, {len(resolved)} external packages")
