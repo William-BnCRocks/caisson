@@ -67,16 +67,15 @@ pub const Authority = struct {
     permitted: bool = true,
 };
 
-/// One trusted host-owned slot per proposal. Only the host can approve it.
-/// This in-memory fixture is single-threaded and has no recovery guarantees.
+/// One trusted host-owned slot per proposal. The host serializes access and
+/// must persist consumption before handing the intent to an external executor.
 pub const Proposal = struct {
     original: Intent,
     approved: bool = false,
     consumed: bool = false,
 
-    pub fn commit(self: *Proposal, actual: Intent, now: u64, authority: Authority, executor: anytype) Result {
-        if (self.consumed) return .{ .decision = .consumed };
-        if (now >= self.original.deadline) return .{ .decision = .expired };
+    pub fn checkGrant(actual: Intent, now: u64, authority: Authority) ?Result {
+        if (now >= actual.deadline) return .{ .decision = .expired };
         if (!authority.permitted) return .{ .decision = .denied };
         const current = authority.current orelse return .{ .decision = .paused };
         const verified = cap.verify(&authority.key, authority.handle, actual.scope(), now, current) catch |err| {
@@ -87,12 +86,23 @@ pub const Proposal = struct {
             } };
         };
         if (!std.meta.eql(verified.claims.capsule_id, actual.grant) or
-            verified.claims.flags != cap.FLAG_STRICT_PATH or
-            !std.meta.eql(self.original, actual)) return .{ .decision = .denied };
+            verified.claims.flags != cap.FLAG_STRICT_PATH) return .{ .decision = .denied };
+        return null;
+    }
+
+    pub fn authorize(self: *Proposal, actual: Intent, now: u64, authority: Authority) ?Result {
+        if (self.consumed) return .{ .decision = .consumed };
+        if (!std.meta.eql(self.original, actual)) return .{ .decision = .denied };
+        if (checkGrant(actual, now, authority)) |failure| return failure;
         if (actual.call.action == .draft_issue) {
             if (!self.approved) return .{ .decision = .denied };
             self.consumed = true;
         }
+        return null;
+    }
+
+    pub fn commit(self: *Proposal, actual: Intent, now: u64, authority: Authority, executor: anytype) Result {
+        if (self.authorize(actual, now, authority)) |result| return result;
         const output = executor.dispatch(actual) orelse return .{ .decision = .uncertain };
         const matches = switch (actual.call.action) {
             .project_status => output == .status,

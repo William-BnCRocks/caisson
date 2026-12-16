@@ -23,6 +23,8 @@ jobs:
         run: |
           zig fmt --check companion
           zig test --dep caisson -Mroot=companion/conformance.zig -Mcaisson=src/root.zig
+          zig build-exe --dep caisson -Mroot=companion/main.zig -Mcaisson=src/root.zig -OReleaseSafe -femit-bin="$RUNNER_TEMP/caisson"
+          python3 companion/test_restart.py "$RUNNER_TEMP/caisson"
           python3 tools/public_deps.py default
 
   audit:

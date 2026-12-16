@@ -1,4 +1,5 @@
 .zig-cache/
+pilot-state/
 zig-out/
 zig-pkg/
 *.o
