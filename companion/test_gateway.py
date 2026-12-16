@@ -1,0 +1,237 @@
+"""Black-box HTTPS checks. Each run creates its own test certificate and authority."""
+import base64
+import hashlib
+from http.client import HTTPSConnection
+import json
+from pathlib import Path
+import re
+import secrets
+import select
+import socket
+import ssl
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from urllib.parse import parse_qs, urlencode, urlsplit
+
+EXE = Path(sys.argv.pop(1)).resolve() if __name__ == "__main__" else None
+GATEWAY = Path(__file__).resolve().with_name("gateway.py")
+CALLBACK = "https://client.example/callback"
+VERSION = "2025-11-25"
+FORM = {"Content-Type": "application/x-www-form-urlencoded"}
+DRAFT = {"project": "kiwi", "title": "Review", "estimate_minutes": 30}
+
+
+class Remote(unittest.TestCase):
+    def cli(self, *args, answer=""):
+        return subprocess.run(args, input=answer, cwd=self.root, capture_output=True,
+                              check=True, text=True, timeout=12).stdout.strip()
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.key = self.cli(EXE, "init").split("=")[1]
+        self.cli("openssl", "req", "-x509", "-nodes", "-newkey", "ec", "-pkeyopt",
+                 "ec_paramgen_curve:prime256v1", "-days", "1", "-subj", "/CN=localhost",
+                 "-addext", "subjectAltName=IP:127.0.0.1", "-out", "cert.pem", "-keyout", "key.pem")
+        self.context = ssl.create_default_context(cafile=str(self.root / "cert.pem"))
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            self.port = sock.getsockname()[1]
+        self.issuer = f"https://127.0.0.1:{self.port}"
+        self.start()
+
+    def start(self):
+        self.server = subprocess.Popen([sys.executable, GATEWAY, "serve",
+                                       "--issuer", self.issuer, "--callback", CALLBACK,
+                                       "--binary", EXE, "--cert", "cert.pem", "--key", "key.pem"],
+                                      cwd=self.root, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        self.addCleanup(self.stop, self.server)
+        self.assertTrue(select.select([self.server.stdout], [], [], 10)[0])
+        self.assertIn("Serving", self.server.stdout.readline())
+
+    def stop(self, server):
+        if server.poll() is None:
+            server.terminate()
+        _, err = server.communicate(timeout=5)
+        self.assertEqual(err, "")
+
+    def http(self, path, body=None, headers=None, status=200):
+        c = HTTPSConnection("127.0.0.1", self.port, context=self.context, timeout=12)
+        try:
+            c.request("POST" if body is not None else "GET", path, body=body, headers=headers or {})
+            response = c.getresponse()
+            data = response.read().decode()
+            self.assertEqual(status, response.status, path.split("?")[0])
+            return response.headers, data
+        finally:
+            c.close()
+
+    def begin(self, scopes, **overrides):
+        verifier = secrets.token_urlsafe(48)
+        challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).decode().rstrip("=")
+        params = dict(response_type="code", client_id="caisson-pilot", redirect_uri=CALLBACK,
+                      code_challenge=challenge, code_challenge_method="S256", state=secrets.token_urlsafe(),
+                      resource=self.issuer + "/mcp", scope=scopes)
+        params.update(overrides)
+        return params, verifier
+
+    def consent(self, scopes, decision="allow"):
+        params, verifier = self.begin(scopes)
+        _, page = self.http("/authorize?" + urlencode(params))
+        nonce = re.search('name="nonce" value="([^"]+)"', page)[1]
+        pairing = self.cli(sys.executable, GATEWAY, "pair") if decision == "allow" else ""
+        headers, _ = self.http("/authorize", urlencode(dict(nonce=nonce, pair=pairing, decision=decision)),
+                               {**FORM, "Origin": self.issuer}, 303)
+        self.assertTrue(headers["Location"].startswith(CALLBACK + "?"))
+        fields = parse_qs(urlsplit(headers["Location"]).query)
+        self.assertEqual([params["state"]], fields["state"])
+        if decision == "deny":
+            self.assertEqual(["access_denied"], fields["error"])
+            self.assertNotIn("code", fields)
+            return
+        return dict(grant_type="authorization_code", client_id=params["client_id"], resource=params["resource"],
+                    redirect_uri=CALLBACK, code=fields["code"][0], code_verifier=verifier)
+
+    def login(self, scopes="project.read draft.write"):
+        exchange = self.consent(scopes)
+        token = json.loads(self.http("/token", urlencode(exchange), FORM)[1])["access_token"]
+        self.http("/token", urlencode(exchange), FORM, 400)
+        init = self.rpc(token, "initialize", {"protocolVersion": VERSION, "capabilities": {},
+                                              "clientInfo": {"name": "fixture", "version": "1"}})
+        self.assertEqual(VERSION, init["result"]["protocolVersion"])
+        self.rpc(token, "notifications/initialized", status=202)
+        return token
+
+    def rpc(self, token, method, params=None, status=200, **headers):
+        msg = {"jsonrpc": "2.0", "method": method, "params": params or {}}
+        if not method.startswith("notifications/"):
+            msg["id"] = 7
+        h = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream",
+             "Authorization": "Bearer " + token, "MCP-Protocol-Version": VERSION, **headers}
+        _, raw = self.http("/mcp", json.dumps(msg), h, status)
+        return json.loads(raw) if raw else None
+
+    def call(self, token, name, **args):
+        return self.rpc(token, "tools/call", {"name": name, "arguments": args})
+
+    def data(self, token, name, **args):
+        result = self.call(token, name, **args)["result"]
+        self.assertFalse(result["isError"], result)
+        return result["structuredContent"]
+
+    def tools(self, token):
+        return {tool["name"] for tool in self.rpc(token, "tools/list")["result"]["tools"]}
+
+    def test_end_to_end(self):
+        start = time.monotonic()
+        challenge = self.http("/mcp", status=401)[0]["WWW-Authenticate"]
+        metadata = re.search('resource_metadata="([^"]+)"', challenge)[1]
+        resource = json.loads(self.http(urlsplit(metadata).path)[1])
+        self.assertEqual(self.issuer + "/mcp", resource["resource"])
+        self.assertEqual([self.issuer], resource["authorization_servers"])
+        auth = json.loads(self.http("/.well-known/oauth-authorization-server")[1])
+        self.assertEqual(["S256"], auth["code_challenge_methods_supported"])
+        token = self.login()
+        self.assertEqual({"project_status", "propose_effect", "commit_effect", "get_status",
+                          "list_capabilities"}, self.tools(token))
+        self.assertEqual("green", self.data(token, "project_status", project="kiwi")["status"])
+        print(f"Automated discovery to first authorized read: {time.monotonic()-start:.2f}s", flush=True)
+        rid = self.data(token, "propose_effect", **DRAFT)["request"]
+        self.assertEqual("needs_approval", self.data(token, "get_status", request=rid)["status"])
+        self.assertTrue(self.call(token, "commit_effect", request=rid)["result"]["isError"])
+        preview = self.cli(EXE, "review", rid, answer="approve once\n")
+        self.assertIn("estimate=30 minutes", preview)
+        self.assertEqual("approved", self.data(token, "get_status", request=rid)["status"])
+        result = self.data(token, "commit_effect", request=rid)
+        self.assertEqual("confirmed", result["status"])
+        self.assertEqual(result, self.data(token, "get_status", request=rid))
+        evidence = result["receipts"]["outcome"]["payload"]["evidence"]
+        self.assertEqual(1800, evidence["estimate_seconds"])
+        bundle = self.root / "bundle"
+        bundle.write_text(json.dumps(result["receipts"], separators=(",", ":")))
+        self.assertIn("verified confirmed", self.cli(EXE, "verify", self.key, bundle))
+        self.assertTrue(self.call(token, "commit_effect", request=rid)["result"]["isError"])
+        self.assertEqual(1, len(list((self.root / "pilot-state").glob("draft-*"))))
+
+    def test_scope_session_revocation(self):
+        read = self.login("project.read")
+        self.assertEqual({"project_status", "list_capabilities"}, self.tools(read))
+        self.assertIn("error", self.call(read, "propose_effect", **DRAFT))
+        writer, other = self.login(), self.login("draft.write")
+        self.assertNotIn("project_status", self.tools(other))
+        rid = self.data(writer, "propose_effect", **DRAFT)["request"]
+        self.cli(EXE, "review", rid, answer="approve once\n")
+        for name in ("get_status", "commit_effect"):
+            self.assertTrue(self.call(other, name, request=rid)["result"]["isError"])
+        self.cli(EXE, "grant", "revoke", "A")
+        self.assertEqual(self.tools(read), self.tools(writer))
+        self.assertIn("error", self.call(writer, "commit_effect", request=rid))
+        self.assertEqual("green", self.data(writer, "project_status", project="kiwi")["status"])
+        self.assertFalse(list((self.root / "pilot-state").glob("draft-*")))
+        self.server.terminate()
+        self.server.wait(timeout=5)
+        self.start()
+        self.rpc(writer, "tools/list", status=401)
+        self.assertEqual({"project_status", "list_capabilities"}, self.tools(self.login()))
+
+    def test_transport_and_oauth_contract(self):
+        self.consent("project.read", decision="deny")
+        for changed in ({"redirect_uri": CALLBACK + "2"}, {"code_challenge_method": "plain"},
+                        {"resource": self.issuer}, {"scope": "admin"}):
+            params, _ = self.begin("project.read", **changed)
+            self.http("/authorize?" + urlencode(params), status=400)
+        exchange = self.consent("project.read")
+        self.http("/token", urlencode(dict(exchange, code_verifier="z"*48)), FORM, 400)
+        self.http("/token", urlencode(exchange), FORM, 400)
+        token = self.login()
+        self.http("/mcp", headers={"Authorization": "Bearer " + token}, status=405)
+        self.rpc(token, "tools/list", status=403, Origin="https://different.example")
+        self.rpc(token, "tools/list", status=400, **{"MCP-Protocol-Version": "wrong"})
+        self.assertIn("error", self.call(token, "propose_effect", **DRAFT, caller="jay"))
+        self.assertIn("error", self.call(token, "project_status", project="lime"))
+        self.assertIn("error", self.call(token, "grant_revoke", grant="A"))
+
+    def test_authority_loss_and_reconciliation(self):
+        token = self.login()
+        rid = self.data(token, "propose_effect", **DRAFT)["request"]
+        self.cli(EXE, "review", rid, answer="approve once\n")
+        ledger = self.root / "pilot-state" / "authority.json"
+        saved = ledger.with_suffix(".offline")
+        ledger.rename(saved)
+        self.assertIn("error", self.rpc(token, "tools/list"))
+        self.assertTrue(self.call(token, "commit_effect", request=rid)["result"]["isError"])
+        self.assertFalse(list(ledger.parent.glob("draft-*")))
+        saved.rename(ledger)
+        # Simulate a lost upstream acknowledgment through the mock executor.
+        self.cli(EXE, "commit", rid, "--lose-ack")
+        pending = self.data(token, "get_status", request=rid)
+        self.assertEqual("uncertain", pending["status"])
+        self.assertIsNone(pending["receipts"]["outcome"])
+        self.assertTrue(self.call(token, "commit_effect", request=rid)["result"]["isError"])
+        self.cli(EXE, "reconcile", rid)
+        final = self.data(token, "get_status", request=rid)
+        self.assertEqual("confirmed", final["status"])
+        self.assertEqual(pending["receipts"]["commitment"], final["receipts"]["commitment"])
+        self.assertEqual(1, len(list(ledger.parent.glob("draft-*"))))
+
+    def test_owner_consent_and_token_resource(self):
+        params, _ = self.begin("project.read")
+        pairing = self.cli(sys.executable, GATEWAY, "pair")
+        for code, status in (("x"*43, 400), (pairing, 303), (pairing, 400)):
+            _, page = self.http("/authorize?" + urlencode(params))
+            nonce = re.search('name="nonce" value="([^"]+)"', page)[1]
+            self.http("/authorize", urlencode(dict(nonce=nonce, pair=code, decision="allow")),
+                      {**FORM, "Origin": self.issuer}, status)
+        exchange = self.consent("project.read")
+        self.http("/token", urlencode(dict(exchange, resource=self.issuer)), FORM, 400)
+        self.http("/token", urlencode(dict(exchange, redirect_uri=CALLBACK + "/other")), FORM, 400)
+        challenge, _ = self.http("/mcp", "{}", {"Content-Type": "application/json"}, 401)
+        self.assertIn("resource_metadata", challenge["WWW-Authenticate"])
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

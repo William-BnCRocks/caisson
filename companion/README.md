@@ -2,8 +2,9 @@
 
 The companion has its own version in `VERSION`. The standalone Linux owner
 CLI uses the public Zig capability module, a local authority and a mock project
-tracker. The core CLI and library have no dependency on the companion. This
-pilot opens no sockets. OAuth and remote MCP are still pending.
+tracker. The optional [HTTPS gateway](GATEWAY.md) connects MCP clients to
+that same authority through a pre-registered OAuth client. The core CLI and
+library have no dependency on the companion.
 
 ## Run a local approval
 
@@ -15,6 +16,7 @@ of `caisson`. The published v0.5.0 CLI does not provide these commands.
 demo=$(mktemp -d)
 zig build-exe --dep caisson -Mroot=companion/main.zig -Mcaisson=src/root.zig -OReleaseSafe -femit-bin="$demo/caisson"
 python3 companion/test_restart.py "$demo/caisson"
+python3 companion/test_gateway.py "$demo/caisson"
 cd "$demo"
 ./caisson init
 ./caisson read B
