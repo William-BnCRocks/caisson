@@ -25,13 +25,14 @@ PROFILES = {
 }
 
 
+MANIFEST_EXCLUSIONS = {".git", ".zig-cache", "zig-out", "zig-pkg"}
+
+
 def entries(root):
     # scandir and stat propagate permission and I/O errors. Never follow links
     # outside the checkout or accept an ambiguous package directory.
     with os.scandir(root) as children:
         for child in children:
-            if child.name in {".git", ".zig-cache", "zig-out"}:
-                continue
             path = Path(child.path)
             if child.is_symlink():
                 raise SystemExit(f"Unexpected source symlink: {path}")
@@ -45,8 +46,11 @@ def verify(root, profile):
     resolved = set()
     for path in entries(root):
         relative = path.relative_to(root)
-        if path.name == "build.zig.zon" and "zig-pkg" not in relative.parts:
+        # Exclusions apply only to manifests. Inspect package trees everywhere.
+        if path.name == "build.zig.zon" and MANIFEST_EXCLUSIONS.isdisjoint(relative.parts):
             manifests[relative.as_posix()] = hashlib.sha256(path.read_bytes()).hexdigest()
+        if path.name == "zig-pkg" and not path.is_dir():
+            raise SystemExit(f"Expected package directory: {path}")
         if path.parent.name == "zig-pkg":
             if not path.is_dir():
                 raise SystemExit(f"Unexpected package entry: {path}")

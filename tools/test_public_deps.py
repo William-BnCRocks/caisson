@@ -46,6 +46,24 @@ class PackagePolicy(unittest.TestCase):
             with self.assertRaises(PermissionError):
                 gate.verify(self.root, "default")
 
+    def test_manifest_exclusions_do_not_hide_packages(self):
+        for name in (".git", ".zig-cache", "zig-out"):
+            with self.subTest(name=name):
+                folder = self.root / "examples" / "another" / name
+                folder.mkdir(parents=True)
+                (folder / "build.zig.zon").touch()
+                gate.verify(self.root, "default")
+                package = folder / "zig-pkg" / "unreviewed"
+                package.mkdir(parents=True)
+                with self.assertRaisesRegex(SystemExit, "unreviewed"):
+                    gate.verify(self.root, "default")
+                package.rmdir()
+
+    def test_package_container_must_be_directory(self):
+        (self.root / "zig-pkg").touch()
+        with self.assertRaisesRegex(SystemExit, "Expected package directory"):
+            gate.verify(self.root, "default")
+
     def test_unexpected_transitive_package(self):
         for package in gate.PROFILES["https"]:
             (self.root / "zig-pkg" / package).mkdir(parents=True)
