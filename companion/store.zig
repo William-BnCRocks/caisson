@@ -178,13 +178,15 @@ pub const Store = struct {
     }
 
     /// Explicit local owner operation. Never called by the gateway or on boot.
-    pub fn extendRead(self: *Store) !u64 {
+    pub fn setReadLifetime(self: *Store, until_revoked: bool) !u64 {
         const grant = Grant.B;
         const access = &self.state.grants[@backingInt(grant)];
         if (access.revoked) return error.Revoked;
         const t = try now(self.io);
         try self.check(grant, grant.intent(0, t + 1, 0), t);
-        const expires = t + 90 * 86400;
+        // The wire format has a mandatory u64 deadline. Its maximum is
+        // beyond every representable host clock value. Revocation still wins.
+        const expires = if (until_revoked) std.math.maxInt(u64) else t + 90 * 86400;
         _ = try cap.mint(&self.capability_key, .{
             .capsule_id = grant.id(),
             .issued_at = t,

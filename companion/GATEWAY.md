@@ -92,20 +92,41 @@ consent page for the renewal duration. The first exchange returns a bearer
 token for at most 15 minutes and a single-use refresh token. The absolute
 default session limit is 24 hours from exchange. This does not extend tracker grants.
 
-For a dedicated read-only connection, the owner can run
-`caisson grant extend-read-90d B` once in the existing private directory.
-It replaces only the active synthetic status grant, prints its Unix expiry and
-refuses expired or revoked grants. Never run this command automatically on boot.
-Record `caisson grant expiry B` before the change and run it again after
-any interruption. It verifies the active grant and syncs the visible snapshot
-directory without moving the deadline. Do not blindly repeat the extension.
-Start the gateway with `--read-only-90d` in addition to both flags above.
-This limits discovery, registration and consent to `project.read`. Changing
-profiles or serving without renewal invalidates previous renewable sessions.
-Re-enabling renewal requires fresh consent.
-The session has a fixed 90-day maximum and reads stop at the earlier of the
-grant or session deadline. Refreshes never move either deadline. Plan owner
-renewal before the grant expires. The default draft grant is unchanged.
+### Dedicated read-only connections
+
+Use a separate private state directory for this service. The local owner
+runs `caisson grant until-revoked B` once to give the service ongoing
+authority to read the synthetic project. This changes grant B for **all**
+readers of that directory, including other gateway versions. It cannot
+restore an expired or revoked grant. Grant A is unchanged. Never run this
+command automatically at startup. Check `caisson grant expiry B` before
+the change and after any interruption. It verifies the active grant and
+syncs the visible snapshot directory without changing the deadline.
+
+Start with `--dynamic-registration --renewable --read-only`. Discovery,
+registration and consent allow only `project.read`. The gateway checks
+the service grant at startup and refuses a mismatched configuration.
+New renewable connections default to **until revoked**. To limit all new
+connections on this listener, add `--duration 6h`, for example.
+Static and authorization-code-only clients receive a single token lasting
+the shorter of 15 minutes and the listener limit.
+
+At pairing, leave the optional duration empty to accept the displayed
+policy or enter a shorter duration for this login. Use a positive whole
+number followed by `s`, `m`, `h` or `d`. Examples include `6h`, `24h`,
+`30d` and `90d`. A typed duration begins at consent. A listener default
+begins at token exchange. Refresh and restart never move the deadline.
+An open-ended session reports `"expires": null` and still rotates tokens.
+Revoke a single login locally or use `caisson grant revoke B` to stop all
+reads from that directory. Revoking B does not erase OAuth session files.
+
+Changing the listener policy or serving without renewal retires old
+renewable sessions and requires fresh consent. The legacy
+`--read-only-90d` and `caisson grant extend-read-90d B` retain their
+original independent deadlines. Switching the listener back does not
+shorten a previously extended service grant.
+
+### Refresh and recovery
 
 POST a form to `/token` with `grant_type=refresh_token`, the current
 `refresh_token` and the same client authentication. Public clients supply
@@ -130,8 +151,14 @@ rotation. Only the owner can reconcile the old proposals locally.
 Upgrading from a gateway without markers requires fresh consent. The
 private `renewal.profile` changes on profile or registration context
 changes. Never overlap gateway instances on the same state directory.
-Before rolling back, stop the gateway, retire the registration key and
-invalidate all renewable logins. Older readers cannot enforce markers.
+Before rolling back, stop the gateway. Use the **current** gateway CLI
+to revoke every session by ID, including inactive records. Inspect the
+private directory for IDs in both `session-<id>.json` and
+`session-<id>.pending` filenames. The sessions command omits expired
+and fenced logins. Verify that neither type of file remains, then retire the
+registration key. Stop if cleanup fails. Older versions cannot inventory
+null deadlines or reliably reclaim their slots. Retiring a key or revoking
+the service grant alone leaves these files in place.
 
 The initial exchange consumes the authorization code even on a storage
 failure and reports `invalid_grant`. If the
@@ -143,7 +170,10 @@ different login and cannot recover earlier proposal associations.
 
 Run `python3 "$COMPANION/gateway.py" sessions` in the owner directory to
 inspect session IDs, Unix timestamps, scopes and rotation counters. Generation
-zero is the original exchange. A successful project read attempts to update
+and timestamp fields are omitted for unreadable or malformed records,
+which report only the session ID and `"unavailable": true`. They cannot
+authorize requests and occupy one slot each until repaired or revoked.
+Generation zero is the original exchange. A successful project read attempts to update
 `last_read` and `read_generation`. These markers are best effort, not a
 complete audit log. Run `python3 "$COMPANION/gateway.py" revoke SESSION_ID`
 to invalidate that session for subsequent requests. Already admitted requests
