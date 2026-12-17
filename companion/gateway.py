@@ -1,0 +1,185 @@
+"""Linux pilot HTTPS gateway. Run with Python 3.11+ in the owner's working directory."""
+import argparse
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import socket
+import ssl
+from threading import BoundedSemaphore, Timer
+from urllib.parse import urlsplit
+
+from gateway_auth import Invalid, OAuth, fields, pair, require
+from gateway_tools import PROTOCOLS, Tools
+
+
+def unique(pairs):
+    require(len(dict(pairs)) == len(pairs))
+    return dict(pairs)
+
+
+class Gateway(ThreadingHTTPServer):
+    def __init__(self, address, context, issuer, callback, binary):
+        self.context = context
+        self.auth = OAuth(issuer, callback)
+        self.tools = Tools(binary)
+        self.capacity = BoundedSemaphore(16)
+        super().__init__(address, Handler)
+
+    def process_request(self, request, client_address):
+        if not self.capacity.acquire(blocking=False):
+            self.shutdown_request(request)
+            return
+        super().process_request(request, client_address)
+
+    def process_request_thread(self, request, client_address):
+        try:
+            request.settimeout(15)
+            with self.context.wrap_socket(request, server_side=True, do_handshake_on_connect=False) as stream:
+                # Cover handshake, headers and body with a single wall-clock budget.
+                deadline = Timer(15, self.expire, (stream,))
+                deadline.start()
+                try:
+                    stream.do_handshake()
+                    self.finish_request(stream, client_address)
+                finally:
+                    deadline.cancel()
+        except OSError:
+            pass
+        finally:
+            self.shutdown_request(request)
+            self.capacity.release()
+
+    @staticmethod
+    def expire(stream):
+        try:
+            stream.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass  # The request finished concurrently.
+
+
+class Handler(BaseHTTPRequestHandler):
+    # Authorization query parameters, headers and request bodies are never logged.
+    def log_message(self, *args):
+        pass
+
+    def reply(self, code, data=None, headers=None):
+        raw = b""
+        self.send_response(code)
+        if data is not None:
+            html = isinstance(data, str)
+            raw = (data if html else json.dumps(data, allow_nan=False)).encode()
+            self.send_header("Content-Type", "text/html; charset=utf-8" if html else "application/json")
+        self.send_header("Cache-Control", "no-store")
+        # Preserve the browser's Origin on the same-origin consent POST.
+        self.send_header("Referrer-Policy", "same-origin")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'; base-uri 'none'")
+        self.send_header("Content-Length", str(len(raw)))
+        for k, v in (headers or {}).items():
+            self.send_header(k, v)
+        self.end_headers()
+        if raw:
+            self.wfile.write(raw)
+
+    def body(self, media):
+        require(self.headers.get_content_type() == media and self.payload)
+        return self.payload.decode("utf-8")
+
+    def handle_route(self):
+        auth = self.server.auth
+        post = self.command == "POST"
+        if any(len(self.headers.get_all(h, [])) > 1 for h in
+               ("Host", "Origin", "Authorization", "Content-Length", "Content-Type", "MCP-Protocol-Version")):
+            return self.reply(400)
+        # Drain a bounded body before sending even an early error. Closing an
+        # unread TLS request can discard the 401 discovery challenge.
+        try:
+            url = urlsplit(self.path)
+            if post:
+                size = int(self.headers.get("Content-Length", "0"))
+                if "Transfer-Encoding" in self.headers or not 0 <= size <= 65536:
+                    return self.reply(413)
+                self.payload = self.rfile.read(size)
+                require(len(self.payload) == size)
+        except (Invalid, ValueError):
+            return self.reply(400)
+        if (self.headers.get("Host") != urlsplit(auth.issuer).netloc or
+                self.headers.get("Origin", auth.issuer) != auth.issuer):
+            return self.reply(403)
+        try:
+            if not post and url.path == "/.well-known/oauth-authorization-server":
+                return self.reply(200, auth.metadata())
+            if not post and url.path in ("/.well-known/oauth-protected-resource/mcp",
+                                         "/.well-known/oauth-protected-resource"):
+                return self.reply(200, auth.resource_metadata())
+            if url.path == "/authorize":
+                if not post:
+                    return self.reply(200, auth.begin(fields(url.query)))
+                require(self.headers.get("Origin") == auth.issuer)
+                location = auth.consent(fields(self.body("application/x-www-form-urlencoded")))
+                return self.reply(303, headers={"Location": location})
+            if url.path == "/token" and post:
+                require("Authorization" not in self.headers)
+                return self.reply(200, auth.exchange(fields(self.body("application/x-www-form-urlencoded"))))
+            if url.path != "/mcp" or url.query:
+                return self.reply(404)
+            login = auth.login(self.headers.get("Authorization", ""))
+            if not login:
+                challenge = f'Bearer resource_metadata="{auth.issuer}/.well-known/oauth-protected-resource/mcp"'
+                return self.reply(401, headers={"WWW-Authenticate": challenge})
+            if not post:
+                return self.reply(405, headers={"Allow": "POST"})
+            if self.headers.get("MCP-Protocol-Version", "2025-03-26") not in PROTOCOLS:
+                return self.reply(400)
+            accepts = {item.split(";")[0].strip() for item in self.headers.get("Accept", "").split(",")}
+            if not {"application/json", "text/event-stream"} <= accepts:
+                return self.reply(406)
+            raw = self.body("application/json")
+            try:
+                msg = json.loads(raw, object_pairs_hook=unique, parse_constant=lambda x: require(False))
+            except (ValueError, Invalid, RecursionError):
+                return self.reply(400, {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Parse error"}})
+            require(isinstance(msg, dict) and msg.get("jsonrpc") == "2.0")
+            if "method" not in msg:
+                require("id" in msg and ("result" in msg) != ("error" in msg))
+                return self.reply(202)
+            require(isinstance(msg["method"], str) and "result" not in msg and "error" not in msg)
+            if "id" not in msg:
+                return self.reply(202)
+            require(type(msg["id"]) in (str, int))
+            response = self.server.tools.rpc(login, msg)
+            return self.reply(200, {"jsonrpc": "2.0", "id": msg["id"], **response})
+        except (Invalid, ValueError, RecursionError):
+            return self.reply(400, {"error": "invalid_grant" if url.path == "/token" else "invalid_request"})
+
+    do_GET = do_POST = handle_route
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("pair", help="Print a single-use owner pairing code valid for ten minutes")
+    serve = commands.add_parser("serve")
+    serve.add_argument("--listen", default="127.0.0.1")
+    for name in ("issuer", "callback", "cert", "key", "binary"):
+        serve.add_argument("--" + name, required=True)
+    args = parser.parse_args()
+    if args.command == "pair":
+        return pair()
+    issuer, callback = urlsplit(args.issuer), urlsplit(args.callback)
+    for url in (issuer, callback):
+        if not url.hostname or url.username is not None or url.query or url.fragment or url.scheme != "https":
+            parser.error("Use HTTPS URLs without credentials, query or fragment")
+    if (issuer.path or not callback.path or args.callback != callback.geturl() or args.issuer != issuer.geturl()
+            or any(ch.isspace() or ch in '"\\' for ch in args.issuer + args.callback)
+            or not (args.issuer + args.callback).isascii()):
+        parser.error("Use a bare issuer origin and an exact callback with a path")
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.minimum_version = ssl.TLSVersion.TLSv1_2
+    context.load_cert_chain(args.cert, args.key)
+    with Gateway((args.listen, issuer.port or 443), context, args.issuer, args.callback, args.binary) as server:
+        print(f"Serving {args.issuer}/mcp", flush=True)
+        server.serve_forever()
+
+
+if __name__ == "__main__":
+    main()

@@ -1,4 +1,6 @@
 .zig-cache/
+pilot-state/
+__pycache__/
 zig-out/
 zig-pkg/
 *.o
