@@ -7,7 +7,7 @@ import ssl
 from threading import BoundedSemaphore, Timer
 from urllib.parse import urlsplit
 
-from gateway_auth import Invalid, OAuth, fields, pair, require
+from gateway_auth import Invalid, OAuth, fields, list_sessions, pair, record_read, require, revoke_session
 from gateway_registration import ClientError, RegistrationError
 from gateway_tools import PROTOCOLS, Tools
 
@@ -18,9 +18,9 @@ def unique(pairs):
 
 
 class Gateway(ThreadingHTTPServer):
-    def __init__(self, address, context, issuer, callback, binary, dynamic=False):
+    def __init__(self, address, context, issuer, callback, binary, dynamic=False, renewable=False):
         self.context = context
-        self.auth = OAuth(issuer, callback, dynamic)
+        self.auth = OAuth(issuer, callback, dynamic, renewable)
         self.tools = Tools(binary)
         self.capacity = BoundedSemaphore(16)
         super().__init__(address, Handler)
@@ -158,7 +158,13 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(202)
             require(type(msg["id"]) in (str, int))
             response = self.server.tools.rpc(login, msg)
+            if (msg["method"] == "tools/call" and "result" in response
+                    and msg["params"].get("name") == "project_status"
+                    and not response["result"].get("isError")):
+                record_read(login)
             return self.reply(200, {"jsonrpc": "2.0", "id": msg["id"], **response})
+        except OSError:
+            return self.reply(503, {"error": "temporarily_unavailable"})
         except RegistrationError as exc:
             return self.reply(400, {"error": str(exc)})
         except ClientError:
@@ -177,8 +183,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("pair", help="Print a single-use owner pairing code valid for ten minutes")
+    commands.add_parser("sessions", help="List renewable session IDs and timestamps without tokens")
+    commands.add_parser("revoke", help="Revoke a renewable session").add_argument("session_id")
     serve = commands.add_parser("serve")
     serve.add_argument("--listen", default="127.0.0.1")
+    serve.add_argument("--renewable", action="store_true", help="Allow explicit rotating refresh grants")
     serve.add_argument("--dynamic-registration", action="store_true",
                        help="Enable OAuth registration for the exact configured HTTPS callback")
     for name in ("issuer", "callback", "cert", "key", "binary"):
@@ -186,6 +195,14 @@ def main():
     args = parser.parse_args()
     if args.command == "pair":
         return pair()
+    if args.command == "sessions":
+        return print(json.dumps(list_sessions()))
+    if args.command == "revoke":
+        if not revoke_session(args.session_id):
+            parser.error("No active session with that ID")
+        return
+    if args.renewable and not args.dynamic_registration:
+        parser.error("--renewable requires --dynamic-registration")
     issuer, callback = urlsplit(args.issuer), urlsplit(args.callback)
     for url in (issuer, callback):
         if not url.hostname or url.username is not None or url.query or url.fragment or url.scheme != "https":
@@ -198,7 +215,7 @@ def main():
     context.minimum_version = ssl.TLSVersion.TLSv1_2
     context.load_cert_chain(args.cert, args.key)
     with Gateway((args.listen, issuer.port or 443), context, args.issuer, args.callback,
-                 args.binary, args.dynamic_registration) as server:
+                 args.binary, args.dynamic_registration, args.renewable) as server:
         print(f"Serving {args.issuer}/mcp", flush=True)
         server.serve_forever()
 

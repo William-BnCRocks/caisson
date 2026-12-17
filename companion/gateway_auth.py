@@ -21,6 +21,8 @@ CLIENT = "caisson-pilot"
 SCOPES = ("project.read", "draft.write")
 PAIR = Path("pilot-state/pairing")
 TTL = 900
+SESSION_TTL = 86400
+SESSION_LIMIT = 128
 
 
 class Invalid(Exception):
@@ -112,14 +114,121 @@ def consume_pair(code):
 class Login:
     scopes: frozenset
     requests: set = field(default_factory=set)
+    session: str = ""
+    generation: int = 0
+
+
+@contextmanager
+def sessions(write=False):
+    """Serialize server and owner CLI operations. Publish before returning tokens."""
+    path = PAIR.with_name("sessions.json")
+    with pairing_lock():
+        try:
+            records = json.loads(path.read_bytes())
+        except FileNotFoundError:
+            records = {}
+        except ValueError as exc:
+            raise OSError("Invalid session store") from exc
+        if not isinstance(records, dict) or len(records) > SESSION_LIMIT:
+            raise OSError("Invalid session store")
+        now = int(time.time())
+        try:
+            live = {sid: r for sid, r in records.items() if now < r["expires"]}
+        except (KeyError, TypeError) as exc:
+            raise OSError("Invalid session record") from exc
+        yield live, now
+        if write:
+            publish(path, json.dumps(live, separators=(",", ":")).encode())
+
+
+def list_sessions():
+    with sessions() as (records, _):
+        public = ("created", "expires", "generation", "refreshed", "access_expires",
+                  "last_read", "read_generation", "scopes")
+        return [dict(id=sid, **{key: r[key] for key in public}) for sid, r in records.items()]
+
+
+def revoke_session(sid):
+    with sessions(write=True) as (records, _):
+        return records.pop(sid, None) is not None
+
+
+def record_read(login):
+    if login.session:
+        with sessions(write=True) as (records, now):
+            row = records.get(login.session)
+            if row and row["generation"] == login.generation:
+                row.update(last_read=now, read_generation=login.generation)
+
+
+class Renewal:
+    """One current access digest and one rotating refresh generation per consent."""
+
+    def __init__(self, registration):
+        self.registration = registration
+
+    def binding(self, client):
+        return self.registration.mac(b"/binding/", client)
+
+    def issue(self, sid, row, now):
+        access = f"a1.{sid}.{secrets.token_urlsafe(32)}"
+        prefix = f"r1.{sid}.{row['generation']}"
+        refresh = prefix + "." + self.registration.mac(b"/refresh/", prefix + "." + row["binding"])
+        row.update(access=self.registration.mac(b"/access/", access),
+                   access_expires=min(now + TTL, row["expires"]))
+        return dict(access_token=access, refresh_token=refresh, token_type="Bearer",
+                    expires_in=row["access_expires"] - now, scope=" ".join(row["scopes"]))
+
+    def create(self, client, scopes):
+        with sessions(write=True) as (records, now):
+            require(len(records) < SESSION_LIMIT)
+            sid = secrets.token_hex(16)
+            row = records[sid] = dict(binding=self.binding(client), scopes=sorted(scopes),
+                                      created=now, expires=now + SESSION_TTL, generation=0,
+                                      refreshed=None, last_read=None, read_generation=None)
+            return self.issue(sid, row, now)
+
+    def rotate(self, client, p):
+        token = p.get("refresh_token", "")
+        require(re.fullmatch(r"r1\.[0-9a-f]{32}\.[0-9]{1,16}\.[A-Za-z0-9_-]{43}", token))
+        prefix, _, tag = token.rpartition(".")
+        _, sid, generation = prefix.split(".")
+        binding = self.binding(client)
+        require(hmac.compare_digest(tag, self.registration.mac(b"/refresh/", prefix + "." + binding)))
+        with sessions(write=True) as (records, now):
+            row = records.get(sid)
+            require(row and row["binding"] == binding and (row["refreshed"] or row["created"]) <= now)
+            if int(generation) == row["generation"]:
+                if "scope" in p:
+                    requested = set(p["scope"].split())
+                    require(requested and requested.issubset(row["scopes"]))
+                    row["scopes"] = sorted(requested)
+                row.update(generation=row["generation"] + 1, refreshed=now)
+                return self.issue(sid, row, now)
+            # A valid spent token means two holders. Commit revocation before raising.
+            del records[sid]
+        raise Invalid()
+
+    def lookup(self, token):
+        if not re.fullmatch(r"a1\.[0-9a-f]{32}\.[A-Za-z0-9_-]{43}", token):
+            return None
+        sid = token.split(".")[1]
+        with sessions() as (records, now):
+            row = records.get(sid)
+            if (row and (row["refreshed"] or row["created"]) <= now < row["access_expires"]
+                    and hmac.compare_digest(row["access"], self.registration.mac(b"/access/", token))):
+                return sid, row
+        return None
 
 
 class OAuth:
-    def __init__(self, issuer, callback, dynamic=False):
+    def __init__(self, issuer, callback, dynamic=False, renewable=False):
         self.issuer = issuer
         self.resource = issuer + "/mcp"
         self.callback = callback
-        self.registration = Registration(issuer, callback, SCOPES, registration_key()) if dynamic else None
+        self.registration = Registration(issuer, callback, SCOPES, registration_key(), renewable) if dynamic else None
+        self.renewal = Renewal(self.registration) if dynamic and renewable else None
+        self.associations = {}
         self.lock = Lock()
         self.form_key = secrets.token_bytes(32)
         self.codes, self.tokens = {}, {}
@@ -132,6 +241,8 @@ class OAuth:
         if self.registration:
             result.update(registration_endpoint=self.issuer + "/register",
                           token_endpoint_auth_methods_supported=self.registration.methods)
+        if self.renewal:
+            result["grant_types_supported"].append("refresh_token")
         return result
 
     def resource_metadata(self):
@@ -168,9 +279,12 @@ class OAuth:
             actions.append("Read kiwi project status")
         if "draft.write" in scopes:
             actions.append("Propose private drafts and execute only after local owner approval")
+        duration = "Access lasts 15 minutes."
+        if self.renewal and client.startswith("d2."):
+            duration = "Access renews every 15 minutes for up to 24 hours unless revoked."
         return f"""<!doctype html><meta charset=utf-8><title>Connect Caisson</title>
 <h1>Connect as robin?</h1><p>Client ID: {html.escape(client)}</p><p>Callback: {html.escape(self.callback)}</p>
-<p>{'<br>'.join(actions)}</p><p>Access lasts 15 minutes. Use a fresh code from the owner terminal.</p>
+<p>{'<br>'.join(actions)}</p><p>{duration} Use a fresh code from the owner terminal.</p>
 <form method="post" action="/authorize"><input type="hidden" name="nonce" value="{nonce}">
 <label>Owner pairing code <input type="password" name="pair" autocomplete="off"></label>
 <button name="decision" value="allow">Allow</button>
@@ -194,13 +308,18 @@ class OAuth:
             return self.callback + "?" + urlencode(reply)
 
     def exchange(self, p, authorization=None):
-        require(p.get("grant_type") == "authorization_code")
+        require(p.get("grant_type") in ("authorization_code", "refresh_token"))
         client = p.get("client_id")
         if client == CLIENT:
             require(authorization is None and "client_secret" not in p)
         else:
             require(self.registration)
             client = self.registration.authenticate(p, authorization)
+        if p["grant_type"] == "refresh_token":
+            require(self.renewal and client.startswith("d2."))
+            require(p.get("resource", self.resource) == self.resource)
+            require(p.get("redirect_uri", self.callback) == self.callback)
+            return self.renewal.rotate(client, p)
         require(p.get("resource") == self.resource and p.get("redirect_uri") == self.callback)
         verifier = p.get("code_verifier", "")
         require(re.fullmatch(r"[A-Za-z0-9._~-]{43,128}", verifier))
@@ -214,13 +333,27 @@ class OAuth:
             del self.codes[code_key]
             actual = base64.urlsafe_b64encode(digest(verifier)).decode().rstrip("=")
             require(secrets.compare_digest(challenge, actual))
+            if self.renewal and client.startswith("d2."):
+                return self.renewal.create(client, scopes)
             token = secrets.token_urlsafe(32)
             self.tokens[digest(token)] = (time.monotonic() + TTL, Login(scopes))
             return dict(access_token=token, token_type="Bearer", expires_in=TTL, scope=" ".join(sorted(scopes)))
 
     def login(self, header):
         scheme, _, token = header.partition(" ")
-        if scheme.lower() != "bearer" or not re.fullmatch(r"[A-Za-z0-9_-]{43}", token):
+        if scheme.lower() != "bearer":
+            return None
+        if self.renewal and token.startswith("a1."):
+            with self.lock:
+                result = self.renewal.lookup(token)
+                if not result:
+                    return None
+                sid, row = result
+                now = time.time()
+                self.associations = {k: v for k, v in self.associations.items() if v[0] > now}
+                _, requests = self.associations.setdefault(sid, (row["expires"], set()))
+                return Login(frozenset(row["scopes"]), requests, sid, row["generation"])
+        if not re.fullmatch(r"[A-Za-z0-9_-]{43}", token):
             return None
         with self.lock:
             self.prune()

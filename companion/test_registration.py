@@ -8,6 +8,7 @@ import sys
 import tempfile
 import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import patch
 from urllib.parse import urlencode
 
@@ -97,10 +98,10 @@ class Registration(unittest.TestCase):
         self.http("/register", "{}", JSON, 404)
         self.restart()
 
-    def restart(self):
+    def restart(self, renewable=False):
         self.client.server.terminate()
         self.client.server.wait(timeout=5)
-        self.client.start(dynamic=True)
+        self.client.start(dynamic=True, renewable=renewable)
 
     def metadata(self):
         return json.loads(self.http("/.well-known/oauth-authorization-server")[1])
@@ -181,6 +182,98 @@ class Registration(unittest.TestCase):
         params, _ = self.client.begin("project.read", client_id=client_id)
         self.http("/authorize?" + urlencode(params), status=400)
         self.assertEqual("green", self.client.data(self.client.login(), "project_status", project="kiwi")["status"])
+
+    def renewable_login(self, method="none", scopes="project.read"):
+        grants = ["authorization_code", "refresh_token"]
+        reg = self.register(token_endpoint_auth_method=method, grant_types=grants)
+        self.assertEqual(grants, reg["grant_types"])
+        client = reg["client_id"]
+        form = self.client.consent(scopes, client_id=client)
+        data = dict(grant_type="refresh_token", client_id=client)
+        headers = gateway.FORM.copy()
+        if method == "client_secret_post":
+            data["client_secret"] = form["client_secret"] = reg["client_secret"]
+        if method == "client_secret_basic":
+            secret = reg["client_secret"]
+            headers["Authorization"] = "Basic " + base64.b64encode(f"{client}:{secret}".encode()).decode()
+            del form["client_id"], data["client_id"]
+        tokens = json.loads(self.http("/token", urlencode(form), headers)[1])
+        self.assertEqual(tokens["expires_in"], 900)
+        data["refresh_token"] = tokens["refresh_token"]
+        return tokens, data, headers
+
+    def sessions(self):
+        return json.loads(self.client.cli(sys.executable, gateway.GATEWAY, "sessions"))
+
+    def test_renewal_and_owner_revocation(self):
+        self.restart(renewable=True)
+        self.assertIn("refresh_token", self.metadata()["grant_types_supported"])
+        plain = self.register(token_endpoint_auth_method="none")
+        self.assertEqual(["authorization_code"], plain["grant_types"])
+        form = self.client.consent("project.read", client_id=plain["client_id"])
+        self.assertNotIn("refresh_token", json.loads(self.http("/token", urlencode(form), gateway.FORM)[1]))
+        first, data, headers = self.renewable_login()
+        other, second, _ = self.renewable_login()
+        sid = self.sessions()[0]["id"]
+        self.restart(renewable=True)
+        for changes in (dict(client_id=second["client_id"]), dict(scope="draft.write"),
+                        dict(resource=self.issuer + "/other"), dict(redirect_uri=CALLBACK + "/other")):
+            self.http("/token", urlencode(dict(data, **changes)), headers, 400)
+        self.assertIn("project_status", self.client.tools(first["access_token"]))
+        fresh = json.loads(self.http("/token", urlencode(data), headers)[1])
+        self.assertNotEqual(first["refresh_token"], fresh["refresh_token"])
+        self.client.rpc(first["access_token"], "ping", status=401)
+        self.assertEqual("green", self.client.data(fresh["access_token"], "project_status", project="kiwi")["status"])
+        row = self.sessions()[0]
+        self.assertEqual((row["generation"], row["read_generation"]), (1, 1))
+        self.assertGreaterEqual(row["last_read"], row["refreshed"])
+        for key in ("access_token", "refresh_token"):
+            self.assertNotIn(fresh[key], (self.client.root / "pilot-state/sessions.json").read_text())
+        self.client.cli(sys.executable, gateway.GATEWAY, "revoke", sid)
+        self.client.rpc(fresh["access_token"], "ping", status=401)
+        self.restart(renewable=True)
+        self.http("/token", urlencode(dict(data, refresh_token=fresh["refresh_token"])), headers, 400)
+        self.assertIn("project_status", self.client.tools(other["access_token"]))
+
+    def test_renewal_binding_and_replay(self):
+        self.restart(renewable=True)
+        for method in ("client_secret_basic", "client_secret_post"):
+            first, data, headers = self.renewable_login(method, "project.read draft.write")
+            missing = data.copy()
+            missing.pop("client_secret", None)
+            self.http("/token", urlencode(missing), gateway.FORM, 400)
+            fresh = json.loads(self.http("/token", urlencode(dict(data, scope="project.read")), headers)[1])
+            self.assertNotIn("commit_effect", self.client.tools(fresh["access_token"]))
+            again = dict(data, refresh_token=fresh["refresh_token"])
+            self.http("/token", urlencode(dict(again, scope="draft.write")), headers, 400)
+            self.restart(renewable=True)
+            self.http("/token", urlencode(data), headers, 400)
+            self.client.rpc(fresh["access_token"], "ping", status=401)
+            self.http("/token", urlencode(again), headers, 400)
+
+    def test_expiry_and_simultaneous_renewal(self):
+        self.restart(renewable=True)
+        first, data, headers = self.renewable_login()
+        with patch.object(auth, "PAIR", self.client.root / "pilot-state/pairing"):
+            server = auth.OAuth(self.issuer, CALLBACK, True, True)
+            created = auth.list_sessions()[0]["created"]
+            with patch.object(auth.time, "time", return_value=created + 900):
+                self.assertIsNone(server.login("Bearer " + first["access_token"]))
+                fresh = server.exchange(data)
+                self.assertIsNotNone(server.login("Bearer " + fresh["access_token"]))
+            data["refresh_token"] = fresh["refresh_token"]
+            with patch.object(auth.time, "time", return_value=created + auth.SESSION_TTL):
+                with self.assertRaises(auth.Invalid):
+                    server.exchange(data)
+            def attempt(_):
+                try:
+                    return server.exchange(data)
+                except auth.Invalid:
+                    return None
+            with patch.object(auth.time, "time", return_value=created + 901), ThreadPoolExecutor(2) as pool:
+                results = list(pool.map(attempt, range(2)))
+            self.assertEqual(1, sum(bool(r) for r in results))
+            self.assertEqual([], self.sessions())
 
 
 if __name__ == "__main__":
