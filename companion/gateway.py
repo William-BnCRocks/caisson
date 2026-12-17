@@ -8,6 +8,7 @@ from threading import BoundedSemaphore, Timer
 from urllib.parse import urlsplit
 
 from gateway_auth import Invalid, OAuth, fields, pair, require
+from gateway_registration import ClientError, RegistrationError
 from gateway_tools import PROTOCOLS, Tools
 
 
@@ -17,9 +18,9 @@ def unique(pairs):
 
 
 class Gateway(ThreadingHTTPServer):
-    def __init__(self, address, context, issuer, callback, binary):
+    def __init__(self, address, context, issuer, callback, binary, dynamic=False):
         self.context = context
-        self.auth = OAuth(issuer, callback)
+        self.auth = OAuth(issuer, callback, dynamic)
         self.tools = Tools(binary)
         self.capacity = BoundedSemaphore(16)
         super().__init__(address, Handler)
@@ -111,15 +112,25 @@ class Handler(BaseHTTPRequestHandler):
             if not post and url.path in ("/.well-known/oauth-protected-resource/mcp",
                                          "/.well-known/oauth-protected-resource"):
                 return self.reply(200, auth.resource_metadata())
+            if url.path == "/register" and auth.registration:
+                if not post:
+                    return self.reply(405, headers={"Allow": "POST"})
+                require(not url.query and "Authorization" not in self.headers)
+                data = json.loads(self.body("application/json"), object_pairs_hook=unique,
+                                  parse_constant=lambda x: require(False))
+                return self.reply(201, auth.registration.register(data))
             if url.path == "/authorize":
                 if not post:
                     return self.reply(200, auth.begin(fields(url.query)))
                 require(self.headers.get("Origin") == auth.issuer)
-                location = auth.consent(fields(self.body("application/x-www-form-urlencoded")))
+                try:
+                    location = auth.consent(fields(self.body("application/x-www-form-urlencoded")))
+                except OSError:
+                    return self.reply(503, {"error": "temporarily_unavailable"})
                 return self.reply(303, headers={"Location": location})
             if url.path == "/token" and post:
-                require("Authorization" not in self.headers)
-                return self.reply(200, auth.exchange(fields(self.body("application/x-www-form-urlencoded"))))
+                params = fields(self.body("application/x-www-form-urlencoded"))
+                return self.reply(200, auth.exchange(params, self.headers.get("Authorization")))
             if url.path != "/mcp" or url.query:
                 return self.reply(404)
             login = auth.login(self.headers.get("Authorization", ""))
@@ -148,7 +159,15 @@ class Handler(BaseHTTPRequestHandler):
             require(type(msg["id"]) in (str, int))
             response = self.server.tools.rpc(login, msg)
             return self.reply(200, {"jsonrpc": "2.0", "id": msg["id"], **response})
+        except RegistrationError as exc:
+            return self.reply(400, {"error": str(exc)})
+        except ClientError:
+            if url.path == "/token" and "Authorization" in self.headers:
+                return self.reply(401, {"error": "invalid_client"}, {"WWW-Authenticate": "Basic"})
+            return self.reply(400, {"error": "invalid_client"})
         except (Invalid, ValueError, RecursionError):
+            if url.path == "/register":
+                return self.reply(400, {"error": "invalid_client_metadata"})
             return self.reply(400, {"error": "invalid_grant" if url.path == "/token" else "invalid_request"})
 
     do_GET = do_POST = handle_route
@@ -160,6 +179,8 @@ def main():
     commands.add_parser("pair", help="Print a single-use owner pairing code valid for ten minutes")
     serve = commands.add_parser("serve")
     serve.add_argument("--listen", default="127.0.0.1")
+    serve.add_argument("--dynamic-registration", action="store_true",
+                       help="Enable OAuth registration for the exact configured HTTPS callback")
     for name in ("issuer", "callback", "cert", "key", "binary"):
         serve.add_argument("--" + name, required=True)
     args = parser.parse_args()
@@ -176,7 +197,8 @@ def main():
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.minimum_version = ssl.TLSVersion.TLSv1_2
     context.load_cert_chain(args.cert, args.key)
-    with Gateway((args.listen, issuer.port or 443), context, args.issuer, args.callback, args.binary) as server:
+    with Gateway((args.listen, issuer.port or 443), context, args.issuer, args.callback,
+                 args.binary, args.dynamic_registration) as server:
         print(f"Serving {args.issuer}/mcp", flush=True)
         server.serve_forever()
 

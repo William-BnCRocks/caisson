@@ -44,9 +44,10 @@ class Remote(unittest.TestCase):
         self.issuer = f"https://127.0.0.1:{self.port}"
         self.start()
 
-    def start(self):
+    def start(self, dynamic=False):
         self.server = subprocess.Popen([sys.executable, GATEWAY, "serve",
                                        "--issuer", self.issuer, "--callback", CALLBACK,
+                                       *(["--dynamic-registration"] if dynamic else []),
                                        "--binary", EXE, "--cert", "cert.pem", "--key", "key.pem"],
                                       cwd=self.root, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         self.addCleanup(self.stop, self.server)
@@ -79,8 +80,8 @@ class Remote(unittest.TestCase):
         params.update(overrides)
         return params, verifier
 
-    def consent(self, scopes, decision="allow"):
-        params, verifier = self.begin(scopes)
+    def consent(self, scopes, decision="allow", **overrides):
+        params, verifier = self.begin(scopes, **overrides)
         _, page = self.http("/authorize?" + urlencode(params))
         nonce = re.search('name="nonce" value="([^"]+)"', page)[1]
         pairing = self.cli(sys.executable, GATEWAY, "pair") if decision == "allow" else ""

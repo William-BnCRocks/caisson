@@ -1,8 +1,9 @@
 # Remote MCP pilot
 
 One Linux process serves a Streamable HTTP endpoint at `/mcp` over HTTPS.
-The gateway supports a single pre-registered public client representing robin,
-one owner, and one synthetic tracker connection. It uses Python 3.11+ standard
+The gateway supports the pre-registered public client and opt-in dynamic OAuth
+clients representing robin, one owner and one synthetic tracker connection.
+It uses Python 3.11+ standard
 library modules and the companion executable. No core CLI upgrade is required.
 This is a development server for an isolated test network. Keep it away from
 the public internet and live credentials.
@@ -39,10 +40,54 @@ port in the Host header. A browser Origin, when present, must match the issuer.
 Use a native or server-side MCP client. Cross-origin browser clients and
 forwarded-host rewriting are outside this pilot.
 
+## Dynamic client registration
+
+Append `--dynamic-registration` to the serve command above to enable
+[RFC 7591 registration](https://www.rfc-editor.org/rfc/rfc7591.html). First
+obtain the connector's exact HTTPS callback from its trusted configuration.
+Use that URL as `--callback`. No wildcards, additional callbacks, query
+strings or fragments are allowed. Each gateway serves one callback.
+The default listener omits `registration_endpoint` and returns 404 for
+`/register`.
+
+In dynamic mode, give the connector the MCP URL and select OAuth without
+entering a static client ID. The connector discovers the registration endpoint
+from the issuer's `/.well-known/oauth-authorization-server` document. It posts
+JSON to `/register`. For example, a public client can send the following.
+
+```json
+{
+  "redirect_uris": ["https://client.example/oauth/callback"],
+  "token_endpoint_auth_method": "none",
+  "grant_types": ["authorization_code"],
+  "response_types": ["code"],
+  "scope": "project.read draft.write"
+}
+```
+
+The HTTP 201 response assigns a client ID. Confidential clients also receive
+a secret for `client_secret_post` or `client_secret_basic` (the default if
+the method is omitted). Store these values privately. The gateway returns the
+accepted grant list. It supports authorization codes only, even when the client
+also requests refresh tokens. Reauthorize after expiry. Registration without a
+scope permits requesting either supported scope. Authorization without an
+explicit scope requests read access only.
+
+Registration requires no pairing code and grants no data access. S256 PKCE
+and interactive owner consent remain mandatory. The ID binds the registration
+to the issuer, callback, scope ceiling and client authentication method.
+The server keeps a private `pilot-state/registration.key` instead of a table of
+anonymous registrations. Protect this file like a credential. IDs survive
+restarts with the same key and configuration. To invalidate all dynamic
+registrations, stop the gateway and retire that key before restarting.
+Disabling registration also disables dynamic logins. Static access remains
+available for the configured callback. Never put client secrets in URLs.
+
+## Connect and authorize
+
 1. Configure the client with server URL `https://gateway.example:8443/mcp`,
-   client ID `caisson-pilot`, no client secret, and scope `project.read`,
-   `draft.write` or both. A missing scope defaults to read. Dynamic registration
-   and refresh tokens are unsupported.
+   the dynamically assigned client settings or static ID `caisson-pilot`
+   without a secret, and scope `project.read`, `draft.write` or both.
 2. Discover the protected resource through the initial 401 challenge. The
    issuer advertises `/authorize`, `/token`, and S256. Use the authorization
    code flow with fresh state, an exact callback, and the full MCP URL as
@@ -52,6 +97,9 @@ forwarded-host rewriting are outside this pilot.
    single-use code there. Keep it out of the agent conversation. Generating
    another replaces it. Pairing expires after ten minutes, authorization codes
    after one minute and bearer tokens after fifteen minutes.
+   The owner command syncs the replacement file and directory before showing
+   the code. Consent syncs deletion before issuing an authorization code.
+   After a storage error, check the filesystem and generate a fresh code.
 4. Send the bearer token in the Authorization header. Use one JSON-RPC
    message per POST with `Accept: application/json, text/event-stream`,
    `Content-Type: application/json` and the negotiated `MCP-Protocol-Version`.
