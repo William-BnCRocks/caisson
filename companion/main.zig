@@ -71,9 +71,9 @@ fn confirm(s: *db.Store, r: *db.Request) !void {
 fn commit(s: *db.Store, r: *db.Request, lose_ack: bool) !void {
     if (r.receipts != null) return error.Consumed;
     if (r.denied) return error.Denied;
-    const approved = r.approved_at orelse return error.NeedsApproval;
     const t = try db.now(s.io);
     try s.check(.A, r.intent, t);
+    const approved = r.approved_at orelse return error.NeedsApproval;
     r.receipts = .{ .commitment = try records.Commitment.sign(s.a, &s.key, .{
         .intent = r.intent,
         .approved_at = approved,
@@ -161,8 +161,9 @@ fn run(a: Allocator, io: Io, args: Args, out: *Io.Writer) !void {
             try out.print("{s}\n", .{try records.encode(a, bundle)});
             return;
         }
-        const r = try s.state.find(id);
-        if (eq(u8, cmd, "commit")) {
+        const committing = eq(u8, cmd, "commit");
+        const r = if (committing) try s.forCommit(id) else try s.state.find(id);
+        if (committing) {
             commit(&s, r, args.len == 3) catch |err| {
                 if (r.receipts != null and err != error.Consumed) return error.UncertainCheckStatus;
                 return err;

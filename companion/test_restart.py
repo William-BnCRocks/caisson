@@ -148,7 +148,8 @@ class Restart(unittest.TestCase):
         self.cli("propose-remote", "30")
         self.assertEqual(receipts, self.cli("receipts", done))
         self.assertIn("confirmed", self.cli("status", done))
-        self.cli("commit", done, error="UnknownRequest")
+        self.cli("commit", done, error="Consumed")
+        self.cli("commit", denied, error="Denied")
         self.assertIn("denied", self.cli("status", denied))
         self.assertIn("needs_approval", self.cli("status", local))
         self.assertIn("confirmed", self.cli("reconcile", pending))
@@ -193,6 +194,8 @@ class Restart(unittest.TestCase):
         rid = self.propose(ttl="3")
         self.approve(rid)
         time.sleep(3)
+        self.cli("commit", rid, error="Expired")
+        self.assertEqual("archived=1", self.cli("compact"))
         self.cli("commit", rid, error="Expired")
         self.assertFalse(list(self.state.glob("draft-*")))
 

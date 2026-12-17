@@ -157,6 +157,21 @@ class Remote(unittest.TestCase):
         self.assertTrue(self.call(token, "commit_effect", request=rid)["result"]["isError"])
         self.assertEqual(1, len(list((self.root / "pilot-state").glob("draft-*"))))
 
+    def test_compaction_preserves_terminal_commit_refusals(self):
+        token = self.login("draft.write")
+        denied = self.data(token, "propose_effect", **DRAFT)["request"]
+        self.cli(EXE, "review", denied, answer="deny\n")
+        done = self.data(token, "propose_effect", **DRAFT)["request"]
+        self.cli(EXE, "review", done, answer="approve once\n")
+        original = self.data(token, "commit_effect", request=done)
+        self.assertEqual("archived=2", self.cli(EXE, "compact"))
+        for rid, reason in ((denied, "denied"), (done, "consumed")):
+            result = self.call(token, "commit_effect", request=rid)["result"]
+            self.assertTrue(result["isError"])
+            self.assertEqual(reason, result["structuredContent"]["status"])
+        self.assertEqual(original, self.data(token, "get_status", request=done))
+        self.assertEqual(1, len(list((self.root / "pilot-state").glob("draft-*"))))
+
     def test_scope_session_revocation(self):
         read = self.login("project.read")
         self.assertEqual({"project_status", "list_capabilities"}, self.tools(read))

@@ -192,8 +192,18 @@ pub const Store = struct {
         return entry.payload;
     }
 
-    // Historical records are only available for status and receipt export.
-    // Mutating operations always use the active signed snapshot.
+    // A signed archive can explain a refusal, never authorize a dispatch.
+    // Check it first in case compaction stopped before replacing the snapshot.
+    pub fn forCommit(self: *Store, id: u64) !*Request {
+        if (try self.archived(id)) |r| {
+            if (r.receipts != null) return error.Consumed;
+            if (r.denied) return error.Denied;
+            // Only expiry closes an uncommitted, non-denied request.
+            return error.Expired;
+        }
+        return self.state.find(id);
+    }
+
     pub fn inspect(self: *Store, id: u64) !Request {
         if (try self.archived(id)) |r| return r;
         return (try self.state.find(id)).*;
