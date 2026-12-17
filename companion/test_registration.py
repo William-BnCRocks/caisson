@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import stat
+import subprocess
 import sys
 import tempfile
 import time
@@ -230,6 +231,10 @@ class Registration(unittest.TestCase):
         for key in ("access_token", "refresh_token"):
             self.assertNotIn(fresh[key], (self.client.root / "pilot-state" / f"session-{sid}.json").read_text())
         self.client.cli(sys.executable, gateway.GATEWAY, "revoke", sid)
+        for missing in (sid, "0" * 32, "../pairing"):
+            with self.assertRaises(subprocess.CalledProcessError) as failed:
+                self.client.cli(sys.executable, gateway.GATEWAY, "revoke", missing)
+            self.assertIn("No active session with that ID", failed.exception.stderr)
         self.client.rpc(fresh["access_token"], "ping", status=401)
         self.restart(renewable=True)
         self.http("/token", urlencode(dict(data, refresh_token=fresh["refresh_token"])), headers, 400)

@@ -173,7 +173,12 @@ def revoke_session(sid):
     if not re.fullmatch("[0-9a-f]{32}", sid):
         return False
     with pairing_lock():
-        remove_session(sid)
+        path = session_path(sid)
+        try:
+            path.unlink()
+        except FileNotFoundError:
+            return False
+        sync_parent(path)
         return True
 
 
