@@ -1,4 +1,4 @@
-"""Single-owner authorization-code pilot. No dynamic registration or refresh tokens."""
+"""Single-owner authorization-code pilot with optional dynamic registration."""
 import base64
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -14,6 +14,8 @@ import secrets
 from threading import Lock
 import time
 from urllib.parse import parse_qsl, urlencode
+
+from gateway_registration import Registration
 
 CLIENT = "caisson-pilot"
 SCOPES = ("project.read", "draft.write")
@@ -49,14 +51,48 @@ def pairing_lock():
         yield
 
 
+def sync_parent(path):
+    fd = os.open(path.parent, os.O_DIRECTORY | os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def publish(path, data):
+    """Called under pairing_lock. Only acknowledge a durable replacement."""
+    tmp = path.with_name(path.name + "-" + secrets.token_hex(16))
+    fd = os.open(tmp, os.O_CREAT | os.O_WRONLY | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        tmp.replace(path)
+        sync_parent(path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def registration_key():
+    path = PAIR.with_name("registration.key")
+    with pairing_lock():
+        if not path.exists():
+            publish(path, secrets.token_bytes(32))
+        else:
+            # Also finish an interrupted initial publication before use.
+            sync_parent(path)
+        key = path.read_bytes()
+        if len(key) != 32:
+            raise OSError("Invalid registration key")
+        return key
+
+
 def pair():
     """Only the local owner can create a pairing code. Replace any older code."""
     code = secrets.token_urlsafe(32)
-    tmp = PAIR.with_name("pairing-" + secrets.token_hex(8))
-    with os.fdopen(os.open(tmp, os.O_CREAT | os.O_WRONLY | os.O_EXCL, 0o600), "wb") as f:
-        f.write(digest(code))
     with pairing_lock():
-        tmp.replace(PAIR)
+        publish(PAIR, digest(code))
         print(code, flush=True)
 
 
@@ -67,6 +103,7 @@ def consume_pair(code):
             require(0 <= time.time() - os.fstat(f.fileno()).st_mtime < 600)
             require(secrets.compare_digest(f.read(), digest(code)))
             PAIR.unlink()
+            sync_parent(PAIR)
     except FileNotFoundError:
         raise Invalid() from None
 
@@ -78,19 +115,24 @@ class Login:
 
 
 class OAuth:
-    def __init__(self, issuer, callback):
+    def __init__(self, issuer, callback, dynamic=False):
         self.issuer = issuer
         self.resource = issuer + "/mcp"
         self.callback = callback
+        self.registration = Registration(issuer, callback, SCOPES, registration_key()) if dynamic else None
         self.lock = Lock()
         self.form_key = secrets.token_bytes(32)
         self.codes, self.tokens = {}, {}
 
     def metadata(self):
-        return dict(issuer=self.issuer, authorization_endpoint=self.issuer + "/authorize",
-                    token_endpoint=self.issuer + "/token", scopes_supported=SCOPES,
-                    grant_types_supported=["authorization_code"], response_types_supported=["code"],
-                    token_endpoint_auth_methods_supported=["none"], code_challenge_methods_supported=["S256"])
+        result = dict(issuer=self.issuer, authorization_endpoint=self.issuer + "/authorize",
+                      token_endpoint=self.issuer + "/token", scopes_supported=SCOPES,
+                      grant_types_supported=["authorization_code"], response_types_supported=["code"],
+                      token_endpoint_auth_methods_supported=["none"], code_challenge_methods_supported=["S256"])
+        if self.registration:
+            result.update(registration_endpoint=self.issuer + "/register",
+                          token_endpoint_auth_methods_supported=self.registration.methods)
+        return result
 
     def resource_metadata(self):
         return dict(resource=self.resource, authorization_servers=[self.issuer],
@@ -104,16 +146,21 @@ class OAuth:
                     del table[key]
 
     def begin(self, p):
-        require(p.get("response_type") == "code" and p.get("client_id") == CLIENT)
+        client = p.get("client_id", "")
+        require(p.get("response_type") == "code")
+        allowed = SCOPES
+        if client != CLIENT:
+            require(self.registration)
+            _, allowed = self.registration.resolve(client)
         require(p.get("redirect_uri") == self.callback and p.get("resource") == self.resource)
         require(p.get("code_challenge_method") == "S256")
         require(re.fullmatch(r"[A-Za-z0-9_-]{43}", p.get("code_challenge", "")))
         require(0 < len(p.get("state", "")) <= 1024)
         scopes = frozenset(p.get("scope", "project.read").split())
-        require(scopes and scopes.issubset(SCOPES))
+        require(scopes and scopes.issubset(allowed))
         # Unpaired browsers hold their own authenticated consent state.
         # Only a successful owner pairing reserves server-side capacity.
-        payload = json.dumps([time.monotonic() + 600, p["state"], p["code_challenge"],
+        payload = json.dumps([time.monotonic() + 600, client, p["state"], p["code_challenge"],
                               sorted(scopes)]).encode()
         nonce = base64.urlsafe_b64encode(hmac.digest(self.form_key, payload, "sha256") + payload).decode()
         actions = []
@@ -122,7 +169,7 @@ class OAuth:
         if "draft.write" in scopes:
             actions.append("Propose private drafts and execute only after local owner approval")
         return f"""<!doctype html><meta charset=utf-8><title>Connect Caisson</title>
-<h1>Connect {CLIENT} as robin?</h1><p>Callback: {html.escape(self.callback)}</p>
+<h1>Connect as robin?</h1><p>Client ID: {html.escape(client)}</p><p>Callback: {html.escape(self.callback)}</p>
 <p>{'<br>'.join(actions)}</p><p>Access lasts 15 minutes. Use a fresh code from the owner terminal.</p>
 <form method="post" action="/authorize"><input type="hidden" name="nonce" value="{nonce}">
 <label>Owner pairing code <input type="password" name="pair" autocomplete="off"></label>
@@ -134,7 +181,7 @@ class OAuth:
             self.prune()
             raw = base64.b64decode(p.get("nonce", ""), altchars=b"-_", validate=True)
             require(hmac.compare_digest(raw[:32], hmac.digest(self.form_key, raw[32:], "sha256")))
-            expires, state, challenge, scopes = json.loads(raw[32:])
+            expires, client, state, challenge, scopes = json.loads(raw[32:])
             require(time.monotonic() < expires)
             reply = dict(state=state, iss=self.issuer)
             if p.get("decision") == "deny":
@@ -143,11 +190,17 @@ class OAuth:
                 require(p.get("decision") == "allow")
                 consume_pair(p.get("pair", ""))
                 reply["code"] = secrets.token_urlsafe(32)
-                self.codes[digest(reply["code"])] = (time.monotonic() + 60, challenge, frozenset(scopes))
+                self.codes[digest(reply["code"])] = (time.monotonic() + 60, client, challenge, frozenset(scopes))
             return self.callback + "?" + urlencode(reply)
 
-    def exchange(self, p):
-        require(p.get("grant_type") == "authorization_code" and p.get("client_id") == CLIENT)
+    def exchange(self, p, authorization=None):
+        require(p.get("grant_type") == "authorization_code")
+        client = p.get("client_id")
+        if client == CLIENT:
+            require(authorization is None and "client_secret" not in p)
+        else:
+            require(self.registration)
+            client = self.registration.authenticate(p, authorization)
         require(p.get("resource") == self.resource and p.get("redirect_uri") == self.callback)
         verifier = p.get("code_verifier", "")
         require(re.fullmatch(r"[A-Za-z0-9._~-]{43,128}", verifier))
@@ -155,7 +208,8 @@ class OAuth:
             self.prune()
             entry = self.codes.pop(digest(p.get("code", "")), None)
             require(entry)
-            _, challenge, scopes = entry
+            _, registered, challenge, scopes = entry
+            require(client == registered)
             actual = base64.urlsafe_b64encode(digest(verifier)).decode().rstrip("=")
             require(secrets.compare_digest(challenge, actual))
             token = secrets.token_urlsafe(32)

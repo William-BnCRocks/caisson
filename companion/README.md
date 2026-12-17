@@ -17,6 +17,7 @@ demo=$(mktemp -d)
 zig build-exe --dep caisson -Mroot=companion/main.zig -Mcaisson=src/root.zig -OReleaseSafe -femit-bin="$demo/caisson"
 python3 companion/test_restart.py "$demo/caisson"
 python3 companion/test_gateway.py "$demo/caisson"
+python3 companion/test_registration.py "$demo/caisson"
 cd "$demo"
 ./caisson init
 ./caisson read B
