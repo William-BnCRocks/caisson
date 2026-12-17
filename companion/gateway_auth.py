@@ -206,10 +206,12 @@ class OAuth:
         require(re.fullmatch(r"[A-Za-z0-9._~-]{43,128}", verifier))
         with self.lock:
             self.prune()
-            entry = self.codes.pop(digest(p.get("code", "")), None)
+            code_key = digest(p.get("code", ""))
+            entry = self.codes.get(code_key)
             require(entry)
             _, registered, challenge, scopes = entry
             require(client == registered)
+            del self.codes[code_key]
             actual = base64.urlsafe_b64encode(digest(verifier)).decode().rstrip("=")
             require(secrets.compare_digest(challenge, actual))
             token = secrets.token_urlsafe(32)
