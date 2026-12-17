@@ -45,6 +45,16 @@ class Restart(unittest.TestCase):
             self.assertIn(field, preview)
         return preview
 
+    def test_until_revoked_grant_is_read_only_and_revocable(self):
+        self.cli("grant", "until-revoked", "A", error="InvalidArguments")
+        expected = "read grant B expires=until-revoked"
+        self.assertEqual(expected, self.cli("grant", "until-revoked", "B"))
+        self.assertEqual(expected, self.cli("grant", "expiry", "B"))
+        self.assertEqual("green", self.cli("read", "B"))
+        self.cli("grant", "revoke", "B")
+        self.cli("grant", "until-revoked", "B", error="Revoked")
+        self.cli("read", "B", error="Revoked")
+
     def test_read_window_is_owner_only_and_cannot_undo_revocation(self):
         self.cli("grant", "extend-read-90d", "A", error="InvalidArguments")
         before = int(time.time())

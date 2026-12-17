@@ -108,6 +108,11 @@ fn grantId(name: []const u8) !db.Grant {
     return error.UnknownGrant;
 }
 
+fn printReadExpiry(out: *Io.Writer, expiry: u64) !void {
+    if (expiry == std.math.maxInt(u64)) return out.writeAll("read grant B expires=until-revoked\n");
+    try out.print("read grant B expires={d}\n", .{expiry});
+}
+
 fn run(a: Allocator, io: Io, args: Args, out: *Io.Writer) !void {
     if (args.len == 0) return error.InvalidArguments;
     const cmd = args[0];
@@ -129,9 +134,11 @@ fn run(a: Allocator, io: Io, args: Args, out: *Io.Writer) !void {
     if (create) {
         try out.print("public_key={s}\n", .{std.fmt.bytesToHex(s.key.public_key.toBytes(), .lower)});
     } else if (eq(u8, cmd, "grant") and args.len == 3 and eq(u8, args[1], "expiry") and eq(u8, args[2], "B")) {
-        try out.print("read grant B expires={d}\n", .{try s.readExpiry()});
+        try printReadExpiry(out, try s.readExpiry());
+    } else if (eq(u8, cmd, "grant") and args.len == 3 and eq(u8, args[1], "until-revoked") and eq(u8, args[2], "B")) {
+        try printReadExpiry(out, try s.setReadLifetime(true));
     } else if (eq(u8, cmd, "grant") and args.len == 3 and eq(u8, args[1], "extend-read-90d") and eq(u8, args[2], "B")) {
-        try out.print("read grant B expires={d}\n", .{try s.extendRead()});
+        try printReadExpiry(out, try s.setReadLifetime(false));
     } else if (eq(u8, cmd, "grant") and args.len == 3 and eq(u8, args[1], "status")) {
         const grant = try grantId(args[2]);
         const t = try db.now(io);

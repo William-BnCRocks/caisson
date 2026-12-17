@@ -8,9 +8,9 @@ from threading import BoundedSemaphore, Timer
 from urllib.parse import urlsplit
 
 from gateway_auth import (Invalid, InvalidScope, OAuth, PublicationUncertain, disable_renewal, fields, list_sessions, pair,
-                          record_read, require, revoke_session)
+                          ReadPolicy, record_read, require, revoke_session)
 from gateway_registration import ClientError, RegistrationError
-from gateway_tools import PROTOCOLS, Tools
+from gateway_tools import PROTOCOLS, Refused, Tools, Unavailable
 
 
 def unique(pairs):
@@ -22,6 +22,13 @@ class Gateway(ThreadingHTTPServer):
     def __init__(self, address, context, issuer, callback, binary, dynamic=False, renewable=False, long_read=False):
         self.context = context
         self.tools = Tools(binary)
+        if isinstance(long_read, ReadPolicy):
+            try:
+                expiry = self.tools.cli("grant", "expiry", "B")
+            except (Refused, Unavailable) as exc:
+                raise RuntimeError("Cannot verify active read grant B") from exc
+            if expiry != "read grant B expires=until-revoked":
+                raise RuntimeError("Dedicated read profile requires owner setup: caisson grant until-revoked B")
         self.capacity = BoundedSemaphore(16)
         super().__init__(address, Handler)
         try:
@@ -202,11 +209,14 @@ def main():
     commands.add_parser("pair", help="Print a single-use owner pairing code valid for ten minutes")
     commands.add_parser("sessions", help="List renewable session IDs and timestamps without tokens")
     commands.add_parser("revoke", help="Revoke a renewable session").add_argument("session_id")
-    serve = commands.add_parser("serve")
+    serve = commands.add_parser("serve", allow_abbrev=False)
     serve.add_argument("--listen", default="127.0.0.1")
     serve.add_argument("--renewable", action="store_true", help="Allow explicit rotating refresh grants")
-    serve.add_argument("--read-only-90d", action="store_true",
-                       help="Restrict to project.read and allow up to 90 days per renewable consent")
+    profile = serve.add_mutually_exclusive_group()
+    profile.add_argument("--read-only-90d", action="store_true", help="Keep the legacy 90-day read profile")
+    profile.add_argument("--read-only", action="store_true", help="Dedicated read-only consent until revoked")
+    serve.add_argument("--duration", type=ReadPolicy.parse, metavar="DURATION",
+                       help="Optional read consent lifetime, e.g. 6h, 24h, 30d or 90d")
     serve.add_argument("--dynamic-registration", action="store_true",
                        help="Enable OAuth registration for the exact configured HTTPS callback")
     for name in ("issuer", "callback", "cert", "key", "binary"):
@@ -222,8 +232,11 @@ def main():
         return
     if args.renewable and not args.dynamic_registration:
         parser.error("--renewable requires --dynamic-registration")
-    if args.read_only_90d and not args.renewable:
-        parser.error("--read-only-90d requires --renewable")
+    if args.duration and not args.read_only:
+        parser.error("--duration requires --read-only")
+    if (args.read_only_90d or args.read_only) and not args.renewable:
+        parser.error("read-only profiles require --renewable")
+    read_policy = (args.duration or ReadPolicy()) if args.read_only else args.read_only_90d
     issuer, callback = urlsplit(args.issuer), urlsplit(args.callback)
     for url in (issuer, callback):
         if not url.hostname or url.username is not None or url.query or url.fragment or url.scheme != "https":
@@ -236,7 +249,7 @@ def main():
     context.minimum_version = ssl.TLSVersion.TLSv1_2
     context.load_cert_chain(args.cert, args.key)
     with Gateway((args.listen, issuer.port or 443), context, args.issuer, args.callback,
-                 args.binary, args.dynamic_registration, args.renewable, args.read_only_90d) as server:
+                 args.binary, args.dynamic_registration, args.renewable, read_policy) as server:
         print(f"Serving {args.issuer}/mcp", flush=True)
         server.serve_forever()
 

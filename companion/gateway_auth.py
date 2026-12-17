@@ -26,6 +26,32 @@ READ_WINDOW = 90 * SESSION_TTL
 SESSION_LIMIT = 128
 
 
+@dataclass(frozen=True)
+class ReadPolicy:
+    seconds: int | None = None
+
+    @classmethod
+    def parse(cls, value):
+        if value == "until-revoked":
+            return cls()
+        match = re.fullmatch(r"([1-9][0-9]*)([smhd])", value)
+        if not match:
+            raise ValueError("Expected until-revoked or a positive duration such as 6h")
+        amount, unit = match.groups()
+        seconds = int(amount) * {"s": 1, "m": 60, "h": 3600, "d": 86400}[unit]
+        if seconds > (1 << 63) - 1 - int(time.time()):
+            raise ValueError("Deadline exceeds the host clock range")
+        return cls(seconds)
+
+    def describe(self):
+        if self.seconds is None:
+            return "until revoked"
+        for size, unit in ((86400, "day"), (3600, "hour"), (60, "minute"), (1, "second")):
+            count, remainder = divmod(self.seconds, size)
+            if not remainder:
+                return f"for up to {count} {unit}{'s' if count != 1 else ''}"
+
+
 class Invalid(Exception):
     pass
 
@@ -166,7 +192,12 @@ def load_session(sid, now):
         return None
     try:
         row = json.loads(session_path(sid).read_bytes())
-        return row if now < row["expires"] else None
+        deadline = row["expires"]
+        if deadline is None:
+            if row.get("until_revoked") is not True or row["scopes"] != ["project.read"]:
+                raise OSError("Invalid unbounded session record")
+            return row
+        return row if now < deadline else None
     except FileNotFoundError:
         return None
     except (KeyError, TypeError, ValueError) as exc:
@@ -261,14 +292,17 @@ class Renewal:
 
     def __init__(self, registration, long_read=False):
         self.registration = registration
-        self.long_read = long_read
+        self.policy = ReadPolicy(READ_WINDOW) if long_read is True else long_read
+        self.lifetime = self.policy.seconds if self.policy else SESSION_TTL
         self.quarantine = set()
         with pairing_lock():
             # An older gateway must never accept a record that needs a fence.
             # A fresh nonce per profile transition also retires inaccessible
             # files permanently, even on a later switch back to this profile.
             path = PAIR.with_name("renewal.profile")
-            mode = "read90" if long_read else "default"
+            mode = "default"
+            if self.policy:
+                mode = "read90" if long_read is True else f"read/{self.lifetime}/"
             previous, _, nonce = read_profile().partition(".")
             if (not re.fullmatch("[0-9a-f]{64}", nonce)
                     or previous != registration.mac(b"/profile/v2/", mode + nonce)):
@@ -313,7 +347,13 @@ class Renewal:
             self.contain(sid)
             return None
         row = load_session(sid, now)
-        return row if row and row.get("epoch") == self.epoch else None
+        if not row or row.get("epoch") != self.epoch:
+            return None
+        if self.policy and row["scopes"] != ["project.read"]:
+            return None
+        if self.lifetime is not None and (row["expires"] is None or row["expires"] > row["created"] + self.lifetime):
+            return None
+        return row
 
     def binding(self, client):
         return self.registration.mac(b"/binding/", client)
@@ -322,19 +362,23 @@ class Renewal:
         access = f"a1.{sid}.{secrets.token_urlsafe(32)}"
         prefix = f"r1.{sid}.{row['generation']}"
         refresh = prefix + "." + self.registration.mac(b"/refresh/", prefix + "." + row["binding"])
-        row.update(access=self.registration.mac(b"/access/", access),
-                   access_expires=min(now + TTL, row["expires"]))
+        deadline = now + TTL if row["expires"] is None else min(now + TTL, row["expires"])
+        row.update(access=self.registration.mac(b"/access/", access), access_expires=deadline)
         return dict(access_token=access, refresh_token=refresh, token_type="Bearer",
                     expires_in=row["access_expires"] - now, scope=" ".join(row["scopes"]))
 
-    def create(self, client, scopes):
+    def create(self, client, scopes, owner_deadline=None):
         with pairing_lock():
             now = int(time.time())
             require(self.prune(now) < SESSION_LIMIT)
             sid = secrets.token_hex(16)
-            require(not self.long_read or set(scopes) == {"project.read"})
+            require(not self.policy or set(scopes) == {"project.read"})
+            deadline = None if self.lifetime is None else now + self.lifetime
+            if owner_deadline is not None:
+                require(self.policy and now < owner_deadline and (deadline is None or owner_deadline <= deadline))
+                deadline = owner_deadline
             row = dict(epoch=self.epoch, binding=self.binding(client), scopes=sorted(scopes),
-                       created=now, expires=now + (READ_WINDOW if self.long_read else SESSION_TTL), generation=0,
+                       created=now, expires=deadline, until_revoked=deadline is None, generation=0,
                        refreshed=None, last_read=None, read_generation=None)
             tokens = self.issue(sid, row, now)
             try:
@@ -462,14 +506,19 @@ class OAuth:
         if "draft.write" in scopes:
             actions.append("Propose private drafts and execute only after local owner approval")
         duration = "Access lasts 15 minutes."
+        choice = ""
         if self.renewal and client.startswith("d2."):
-            window = "90 days" if self.renewal.long_read else "24 hours"
-            duration = f"Access renews every 15 minutes for up to {window} unless revoked or the grant expires."
+            window = self.renewal.policy.describe() if self.renewal.policy else "for up to 24 hours"
+            duration = f"Access renews {window}. Tokens last at most 15 minutes. Revoking the grant stops reads."
+            if self.renewal.policy:
+                choice = ('<p><label>Optional shorter duration <input name="duration" autocomplete="off" '
+                          'placeholder="6h, 24h, 30d or 90d" pattern="[1-9][0-9]*[smhd]"></label>'
+                          ' Leave blank to use the duration above.</p>')
         return f"""<!doctype html><meta charset=utf-8><title>Connect Caisson</title>
 <h1>Connect as robin?</h1><p>Client ID: {html.escape(client)}</p><p>Callback: {html.escape(self.callback)}</p>
 <p>{'<br>'.join(actions)}</p><p>{duration} Use a fresh code from the owner terminal.</p>
 <form method="post" action="/authorize"><input type="hidden" name="nonce" value="{nonce}">
-<label>Owner pairing code <input type="password" name="pair" autocomplete="off"></label>
+{choice}<label>Owner pairing code <input type="password" name="pair" autocomplete="off"></label>
 <button name="decision" value="allow">Allow</button>
 <button name="decision" value="deny">Deny</button></form>"""
 
@@ -485,9 +534,16 @@ class OAuth:
                 reply["error"] = "access_denied"
             else:
                 require(p.get("decision") == "allow")
+                deadline = None
+                if p.get("duration"):
+                    require(self.renewal and self.renewal.policy and client.startswith("d2."))
+                    seconds = ReadPolicy.parse(p["duration"]).seconds
+                    limit = self.renewal.lifetime
+                    require(seconds is not None and (limit is None or seconds <= limit))
+                    deadline = int(time.time()) + seconds
                 consume_pair(p.get("pair", ""))
                 reply["code"] = secrets.token_urlsafe(32)
-                self.codes[digest(reply["code"])] = (time.monotonic() + 60, client, challenge, frozenset(scopes))
+                self.codes[digest(reply["code"])] = (time.monotonic() + 60, client, challenge, frozenset(scopes), deadline)
             return self.callback + "?" + urlencode(reply)
 
     def exchange(self, p, authorization=None):
@@ -511,14 +567,14 @@ class OAuth:
             code_key = digest(p.get("code", ""))
             entry = self.codes.get(code_key)
             require(entry)
-            _, registered, challenge, scopes = entry
+            _, registered, challenge, scopes, deadline = entry
             require(client == registered)
             del self.codes[code_key]
             actual = base64.urlsafe_b64encode(digest(verifier)).decode().rstrip("=")
             require(secrets.compare_digest(challenge, actual))
             if self.renewal and client.startswith("d2."):
                 try:
-                    return self.renewal.create(client, scopes)
+                    return self.renewal.create(client, scopes, deadline)
                 except PublicationUncertain:
                     raise
                 except OSError as exc:
@@ -538,6 +594,9 @@ class OAuth:
                 if not result:
                     return None
                 sid, row = result
+                if self.renewal.policy:
+                    # Read-only sessions never own draft proposal associations.
+                    return Login(frozenset(row["scopes"]), set(), sid, row["generation"])
                 now = time.time()
                 self.associations = {k: v for k, v in self.associations.items() if v[0] > now}
                 _, requests = self.associations.setdefault(sid, (row["expires"], set()))

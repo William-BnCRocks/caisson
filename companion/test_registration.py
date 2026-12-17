@@ -421,6 +421,91 @@ class Registration(unittest.TestCase):
         self.client.cli(gateway.EXE, "grant", "revoke", "B")
         self.assertEqual({"list_capabilities"}, self.client.tools(fresh["access_token"]))
 
+    def start_read(self, duration=None):
+        self.client.server.terminate()
+        self.client.server.wait(timeout=5)
+        self.client.start(dynamic=True, renewable=True, read_only=True, duration=duration)
+
+    def test_read_consent_until_revocation_and_per_login_deadlines(self):
+        self.client.cli(gateway.EXE, "grant", "until-revoked", "B")
+        self.start_read()
+        first, data, headers = self.renewable_login()
+        old, = self.sessions()
+        self.assertIsNone(old["expires"])
+        self.assertEqual(old["access_expires"] - old["created"], 900)
+        self.assertEqual(old["scopes"], ["project.read"])
+        client = data["client_id"]
+        params, _ = self.client.begin("project.read", client_id=client)
+        page = self.http("/authorize?" + urlencode(params))[1]
+        self.assertIn("until revoked", page)
+        self.assertIn('name="duration"', page)
+        for label, seconds in (("6h", 21600), ("24h", 86400), ("30d", 2592000), ("90d", 7776000), ("17m", 1020)):
+            start = int(time.time())
+            form = self.client.consent("project.read", client_id=client, duration=label)
+            token = json.loads(self.http("/token", urlencode(form), headers)[1])
+            sid = token["access_token"].split(".")[1]
+            row = next(r for r in self.sessions() if r["id"] == sid)
+            self.assertLessEqual(start + seconds, row["expires"])
+            self.assertLessEqual(row["expires"], row["created"] + seconds)
+        self.start_read()
+        with patch.object(auth, "PAIR", self.client.root / "pilot-state/pairing"):
+            with patch.object(auth.time, "time", return_value=old["created"] + 3650 * 86400):
+                remote = auth.OAuth(self.issuer, CALLBACK, True, True, auth.ReadPolicy())
+                self.assertIsNone(remote.login("Bearer " + first["access_token"]))
+                fresh = remote.exchange(data)
+                self.assertEqual(fresh["expires_in"], 900)
+                self.assertIsNotNone(remote.login("Bearer " + fresh["access_token"]))
+                self.assertFalse(remote.associations)
+                remaining, = auth.list_sessions()
+                self.assertIsNone(remaining["expires"])
+                self.assertTrue(auth.revoke_session(old["id"]))
+                self.assertIsNone(remote.login("Bearer " + fresh["access_token"]))
+                with self.assertRaises(auth.Invalid):
+                    remote.exchange(dict(data, refresh_token=fresh["refresh_token"]))
+
+    def test_read_duration_cap_and_malformed_inputs(self):
+        self.client.cli(gateway.EXE, "grant", "until-revoked", "B")
+        self.start_read("6h")
+        first, data, _ = self.renewable_login()
+        row, = self.sessions()
+        self.assertEqual(row["expires"] - row["created"], 21600)
+        params, _ = self.client.begin("project.read", client_id=data["client_id"])
+        page = self.http("/authorize?" + urlencode(params))[1]
+        self.assertIn("6 hours", page)
+        nonce = page.split('name="nonce" value="')[1].split('"')[0]
+        pair = self.client.cli(sys.executable, gateway.GATEWAY, "pair")
+        for bad in ("0h", "-3h", "2", "1.2d", "1w", "7h", "until-revoked", "1" * 25 + "s"):
+            form = dict(nonce=nonce, pair=pair, decision="allow", duration=bad)
+            self.http("/authorize", urlencode(form), {**gateway.FORM, "Origin": self.issuer}, 400)
+        self.http("/authorize", urlencode(dict(form, duration="2h")), {**gateway.FORM, "Origin": self.issuer}, 303)
+        self.start_read()
+        self.client.rpc(first["access_token"], "ping", status=401)
+        self.assertEqual([], self.sessions())
+
+    def test_shorter_consent_is_absolute_and_does_not_change_other_logins(self):
+        self.client.cli(gateway.EXE, "grant", "until-revoked", "B")
+        self.start_read()
+        first, data, headers = self.renewable_login()
+        client = data["client_id"]
+        form = self.client.consent("project.read", client_id=client, duration="6h")
+        token = json.loads(self.http("/token", urlencode(form), headers)[1])
+        self.start_read()
+        limited, = [r for r in self.sessions() if r["expires"] is not None]
+        refresh = dict(data, refresh_token=token["refresh_token"])
+        with patch.object(auth, "PAIR", self.client.root / "pilot-state/pairing"):
+            server = auth.OAuth(self.issuer, CALLBACK, True, True, auth.ReadPolicy())
+            with patch.object(auth.time, "time", return_value=limited["expires"] - 1):
+                last = server.exchange(refresh)
+                self.assertEqual(last["expires_in"], 1)
+            with patch.object(auth.time, "time", return_value=limited["expires"]):
+                self.assertIsNone(server.login("Bearer " + last["access_token"]))
+                with self.assertRaises(auth.Invalid):
+                    server.exchange(dict(refresh, refresh_token=last["refresh_token"]))
+                self.assertEqual(server.exchange(data)["expires_in"], 900)
+                other, = auth.list_sessions()
+                self.assertEqual(other["id"], first["access_token"].split(".")[1])
+                self.assertIsNone(other["expires"])
+
     def test_long_read_is_explicit_and_bounded(self):
         with patch.object(auth, "PAIR", self.client.root / "pilot-state/pairing"):
             server = auth.OAuth(self.issuer, CALLBACK, True, True, True)
@@ -496,7 +581,7 @@ class Registration(unittest.TestCase):
             form = dict(grant_type="authorization_code", code="example", client_id=client,
                         resource=server.resource, redirect_uri=CALLBACK, code_verifier=verifier)
             for failure, error in (("publish", auth.Invalid), ("sync_parent", auth.PublicationUncertain)):
-                server.codes[auth.digest("example")] = (time.monotonic() + 60, client, challenge, {"project.read"})
+                server.codes[auth.digest("example")] = (time.monotonic() + 60, client, challenge, {"project.read"}, None)
                 with patch.object(auth, failure, side_effect=OSError), self.assertRaises(error):
                     server.exchange(form)
                 self.assertEqual(1, len(auth.list_sessions()))

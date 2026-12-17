@@ -92,20 +92,39 @@ consent page for the renewal duration. The first exchange returns a bearer
 token for at most 15 minutes and a single-use refresh token. The absolute
 default session limit is 24 hours from exchange. This does not extend tracker grants.
 
-For a dedicated read-only connection, the owner can run
-`caisson grant extend-read-90d B` once in the existing private directory.
-It replaces only the active synthetic status grant, prints its Unix expiry and
-refuses expired or revoked grants. Never run this command automatically on boot.
-Record `caisson grant expiry B` before the change and run it again after
-any interruption. It verifies the active grant and syncs the visible snapshot
-directory without moving the deadline. Do not blindly repeat the extension.
-Start the gateway with `--read-only-90d` in addition to both flags above.
-This limits discovery, registration and consent to `project.read`. Changing
-profiles or serving without renewal invalidates previous renewable sessions.
-Re-enabling renewal requires fresh consent.
-The session has a fixed 90-day maximum and reads stop at the earlier of the
-grant or session deadline. Refreshes never move either deadline. Plan owner
-renewal before the grant expires. The default draft grant is unchanged.
+### Dedicated read-only connections
+
+Use a separate private state directory for this service. The local owner
+runs `caisson grant until-revoked B` once to give the service ongoing
+authority to read the synthetic project. This changes grant B for **all**
+readers of that directory, including other gateway versions. It cannot
+restore an expired or revoked grant. Grant A is unchanged. Never run this
+command automatically at startup. Check `caisson grant expiry B` before
+the change and after any interruption. It verifies the active grant and
+syncs the visible snapshot directory without changing the deadline.
+
+Start with `--dynamic-registration --renewable --read-only`. Discovery,
+registration and consent allow only `project.read`. The gateway checks
+the service grant at startup and refuses a mismatched configuration.
+New renewable connections default to **until revoked**. To limit all new
+connections on this listener, add `--duration 6h`, for example.
+
+At pairing, leave the optional duration empty to accept the displayed
+policy or enter a shorter duration for this login. Use a positive whole
+number followed by `s`, `m`, `h` or `d`. Examples include `6h`, `24h`,
+`30d` and `90d`. A typed duration begins at consent. A listener default
+begins at token exchange. Refresh and restart never move the deadline.
+An open-ended session reports `"expires": null` and still rotates tokens.
+Revoke a single login locally or use `caisson grant revoke B` to stop all
+reads from that directory. Revoking B does not erase OAuth session files.
+
+Changing the listener policy or serving without renewal retires old
+renewable sessions and requires fresh consent. The legacy
+`--read-only-90d` and `caisson grant extend-read-90d B` retain their
+original independent deadlines. Switching the listener back does not
+shorten a previously extended service grant.
+
+### Refresh and recovery
 
 POST a form to `/token` with `grant_type=refresh_token`, the current
 `refresh_token` and the same client authentication. Public clients supply
