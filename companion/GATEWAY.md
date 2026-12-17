@@ -96,6 +96,9 @@ For a dedicated read-only connection, the owner can run
 `caisson grant extend-read-90d B` once in the existing private directory.
 It replaces only the active synthetic status grant, prints its Unix expiry and
 refuses expired or revoked grants. Never run this command automatically on boot.
+Record `caisson grant expiry B` before the change and run it again after
+any interruption. It verifies the active grant and syncs the visible snapshot
+directory without moving the deadline. Do not blindly repeat the extension.
 Start the gateway with `--read-only-90d` in addition to both flags above.
 This limits discovery, registration and consent to `project.read`. Changing
 profiles invalidates previous renewable sessions. Pair once with fresh consent.
@@ -120,6 +123,14 @@ revocation sync deletion of the session before clearing its marker.
 Startup and new logins retry cleanup. A stuck record costs one of the 128
 slots while other logins can use the remaining capacity. Never clear markers
 by hand. Repair storage and retry local revocation if it reported an error.
+Failure to clear the marker may require new consent even after a durable
+rotation. Only the owner can reconcile the old proposals locally.
+
+Upgrading from a gateway without markers requires fresh consent. The
+private `renewal.profile` changes on profile or registration context
+changes. Never overlap gateway instances on the same state directory.
+Before rolling back, stop the gateway, retire the registration key and
+invalidate all renewable logins. Older readers cannot enforce markers.
 
 The initial exchange consumes the authorization code even on a storage
 failure and reports `invalid_grant`. If the

@@ -192,13 +192,21 @@ def clear_fence(sid):
     sync_parent(path)
 
 
+def read_profile():
+    try:
+        return PAIR.with_name("renewal.profile").read_text(encoding="ascii")
+    except FileNotFoundError:
+        return ""
+
+
 def list_sessions():
     with pairing_lock():
         public = ("created", "expires", "generation", "refreshed", "access_expires",
                   "last_read", "read_generation", "scopes")
         now = int(time.time())
+        epoch = read_profile().partition(".")[2]
         return [dict(id=sid, **{key: r[key] for key in public}) for sid in session_ids()
-                if (r := load_session(sid, now))]
+                if (r := load_session(sid, now)) and epoch and r.get("epoch") == epoch]
 
 
 def revoke_session(sid):
@@ -245,9 +253,23 @@ class Renewal:
     def __init__(self, registration, long_read=False):
         self.registration = registration
         self.long_read = long_read
-        self.epoch = registration.mac(b"/epoch/", "read90" if long_read else "v1")
         self.quarantine = set()
         with pairing_lock():
+            # An older gateway must never accept a record that needs a fence.
+            # A fresh nonce per profile transition also retires inaccessible
+            # files permanently, even on a later switch back to this profile.
+            path = PAIR.with_name("renewal.profile")
+            mode = "read90" if long_read else "default"
+            previous, _, nonce = read_profile().partition(".")
+            if (not re.fullmatch("[0-9a-f]{64}", nonce)
+                    or previous != registration.mac(b"/profile/v2/", mode + nonce)):
+                nonce = secrets.token_hex(32)
+                previous = registration.mac(b"/profile/v2/", mode + nonce)
+                publish(path, (previous + "." + nonce).encode())
+            else:
+                sync_parent(path)
+            self.profile = previous + "." + nonce
+            self.epoch = nonce
             self.prune(int(time.time()))
 
     def contain(self, sid):
@@ -261,6 +283,7 @@ class Renewal:
         self.quarantine.remove(sid)
 
     def prune(self, now):
+        require(read_profile() == self.profile)
         count = 0
         for sid in session_ids() | self.quarantine:
             try:
@@ -281,7 +304,7 @@ class Renewal:
             self.contain(sid)
             return None
         row = load_session(sid, now)
-        return row if row and row["epoch"] == self.epoch else None
+        return row if row and row.get("epoch") == self.epoch else None
 
     def binding(self, client):
         return self.registration.mac(b"/binding/", client)
@@ -320,6 +343,7 @@ class Renewal:
         binding = self.binding(client)
         require(hmac.compare_digest(tag, self.registration.mac(b"/refresh/", prefix + "." + binding)))
         with pairing_lock():
+            require(read_profile() == self.profile)
             now = int(time.time())
             row = self.current(sid, now)
             require(row and row["binding"] == binding and (row["refreshed"] or row["created"]) <= now)
@@ -359,6 +383,8 @@ class Renewal:
             return None
         sid = token.split(".")[1]
         with pairing_lock():
+            if read_profile() != self.profile:
+                return None
             now = int(time.time())
             row = self.current(sid, now)
             if (row and (row["refreshed"] or row["created"]) <= now < row["access_expires"]

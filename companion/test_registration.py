@@ -366,6 +366,26 @@ class Registration(unittest.TestCase):
             self.assertFalse(auth.session_path(sid).exists())
             self.assertFalse(auth.fenced(sid))
 
+    def test_switch_back_cannot_revive_unremovable_session(self):
+        self.restart(renewable=True)
+        first, data, _ = self.renewable_login()
+        sid = first["access_token"].split(".")[1]
+        with patch.object(auth, "PAIR", self.client.root / "pilot-state/pairing"):
+            with patch.object(auth, "remove_session", side_effect=OSError):
+                old = auth.OAuth(self.issuer, CALLBACK, True, True)
+                auth.OAuth(self.issuer, CALLBACK, True, True, True)
+                self.assertEqual([], auth.list_sessions())
+                self.assertIsNone(old.login("Bearer " + first["access_token"]))
+                with self.assertRaises(auth.Invalid):
+                    old.renewal.create(data["client_id"], {"project.read"})
+                server = auth.OAuth(self.issuer, CALLBACK, True, True)
+                self.assertTrue(auth.session_path(sid).exists())
+                self.assertIsNone(server.login("Bearer " + first["access_token"]))
+                with self.assertRaises(auth.Invalid):
+                    server.exchange(data)
+            server = auth.OAuth(self.issuer, CALLBACK, True, True)
+            self.assertFalse(auth.session_path(sid).exists())
+
     def test_read_only_profile_https(self):
         self.restart(renewable=True)
         prior, _, _ = self.renewable_login()

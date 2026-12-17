@@ -128,6 +128,8 @@ fn run(a: Allocator, io: Io, args: Args, out: *Io.Writer) !void {
     defer s.close();
     if (create) {
         try out.print("public_key={s}\n", .{std.fmt.bytesToHex(s.key.public_key.toBytes(), .lower)});
+    } else if (eq(u8, cmd, "grant") and args.len == 3 and eq(u8, args[1], "expiry") and eq(u8, args[2], "B")) {
+        try out.print("read grant B expires={d}\n", .{try s.readExpiry()});
     } else if (eq(u8, cmd, "grant") and args.len == 3 and eq(u8, args[1], "extend-read-90d") and eq(u8, args[2], "B")) {
         try out.print("read grant B expires={d}\n", .{try s.extendRead()});
     } else if (eq(u8, cmd, "grant") and args.len == 3 and eq(u8, args[1], "status")) {

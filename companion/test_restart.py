@@ -48,12 +48,16 @@ class Restart(unittest.TestCase):
     def test_read_window_is_owner_only_and_cannot_undo_revocation(self):
         self.cli("grant", "extend-read-90d", "A", error="InvalidArguments")
         before = int(time.time())
+        original = int(self.cli("grant", "expiry", "B").split("=")[1])
         expiry = int(self.cli("grant", "extend-read-90d", "B").split("=")[1])
+        self.assertGreater(expiry, original)
+        self.assertEqual(expiry, int(self.cli("grant", "expiry", "B").split("=")[1]))
         self.assertLessEqual(before, expiry - 90 * 86400)
         self.assertLessEqual(expiry - 90 * 86400, int(time.time()))
         self.assertEqual("green", self.cli("read", "B"))
         self.cli("grant", "revoke", "B")
         self.cli("grant", "extend-read-90d", "B", error="Revoked")
+        self.cli("grant", "expiry", "B", error="Revoked")
         self.cli("read", "B", error="Revoked")
         self.assertEqual("active", self.cli("grant", "status", "A"))
 

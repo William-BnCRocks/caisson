@@ -164,6 +164,19 @@ pub const Store = struct {
         try syncDirectory(self.dir, self.io);
     }
 
+    pub fn readExpiry(self: *Store) !u64 {
+        const grant = Grant.B;
+        const t = try now(self.io);
+        const intent = grant.intent(0, t + 1, 0);
+        try self.check(grant, intent, t);
+        const access = &self.state.grants[@backingInt(grant)];
+        const current: caisson.revocation.RevocationStore = .{};
+        const verified = try cap.verify(&self.capability_key, &access.token, intent.scope(), t, &current);
+        // Confirm a visible rename following an interrupted directory sync.
+        try syncDirectory(self.dir, self.io);
+        return verified.claims.expires_at;
+    }
+
     /// Explicit local owner operation. Never called by the gateway or on boot.
     pub fn extendRead(self: *Store) !u64 {
         const grant = Grant.B;
