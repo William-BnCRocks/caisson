@@ -22,6 +22,7 @@ SCOPES = ("project.read", "draft.write")
 PAIR = Path("pilot-state/pairing")
 TTL = 900
 SESSION_TTL = 86400
+READ_WINDOW = 90 * SESSION_TTL
 SESSION_LIMIT = 128
 
 
@@ -140,13 +141,29 @@ def session_path(sid):
     return PAIR.with_name(f"session-{sid}.json")
 
 
+def fence_path(sid):
+    return session_path(sid).with_suffix(".pending")
+
+
+def fenced(sid):
+    try:
+        fence_path(sid).stat()
+        return True
+    except FileNotFoundError:
+        return False
+
+
 def session_ids():
+    ids = set()
     for path in PAIR.parent.iterdir():
-        if re.fullmatch(r"session-[0-9a-f]{32}\.json", path.name):
-            yield path.stem[8:]
+        if re.fullmatch(r"session-[0-9a-f]{32}\.(json|pending)", path.name):
+            ids.add(path.stem[8:])
+    return ids
 
 
 def load_session(sid, now):
+    if fenced(sid):
+        return None
     try:
         row = json.loads(session_path(sid).read_bytes())
         return row if now < row["expires"] else None
@@ -164,6 +181,31 @@ def remove_session(sid):
     path = session_path(sid)
     path.unlink(missing_ok=True)
     sync_parent(path)
+    # The deny marker must outlive even an interrupted session unlink.
+    if fenced(sid):
+        clear_fence(sid)
+
+
+def clear_fence(sid):
+    path = fence_path(sid)
+    path.unlink()
+    sync_parent(path)
+
+
+def read_profile():
+    try:
+        return PAIR.with_name("renewal.profile").read_text(encoding="ascii")
+    except FileNotFoundError:
+        return ""
+
+
+def disable_renewal():
+    """Retire the old epoch before an access-only server accepts traffic."""
+    with pairing_lock():
+        path = PAIR.with_name("renewal.profile")
+        path.unlink(missing_ok=True)
+        # Also confirm a previous interrupted removal.
+        sync_parent(path)
 
 
 def list_sessions():
@@ -171,22 +213,31 @@ def list_sessions():
         public = ("created", "expires", "generation", "refreshed", "access_expires",
                   "last_read", "read_generation", "scopes")
         now = int(time.time())
+        epoch = read_profile().partition(".")[2]
         return [dict(id=sid, **{key: r[key] for key in public}) for sid in session_ids()
-                if (r := load_session(sid, now))]
+                if (r := load_session(sid, now)) and epoch and r.get("epoch") == epoch]
 
 
 def revoke_session(sid):
     if not re.fullmatch("[0-9a-f]{32}", sid):
         return False
     with pairing_lock():
-        path = session_path(sid)
+        if fenced(sid):
+            remove_session(sid)
+            return True
         try:
-            path.unlink()
+            session_path(sid).stat()
         except FileNotFoundError:
             # Finish a prior unlink whose directory sync may have failed.
-            sync_parent(path)
+            sync_parent(session_path(sid))
             return False
-        sync_parent(path)
+        try:
+            publish(fence_path(sid), b"deny")
+        except OSError:
+            # Even a full filesystem may still permit a durable unlink.
+            remove_session(sid)
+            return True
+        remove_session(sid)
         return True
 
 
@@ -208,11 +259,26 @@ def record_read(login):
 class Renewal:
     """One current access digest and one rotating refresh generation per consent."""
 
-    def __init__(self, registration):
+    def __init__(self, registration, long_read=False):
         self.registration = registration
-        self.epoch = registration.mac(b"/epoch/", "v1")
+        self.long_read = long_read
         self.quarantine = set()
         with pairing_lock():
+            # An older gateway must never accept a record that needs a fence.
+            # A fresh nonce per profile transition also retires inaccessible
+            # files permanently, even on a later switch back to this profile.
+            path = PAIR.with_name("renewal.profile")
+            mode = "read90" if long_read else "default"
+            previous, _, nonce = read_profile().partition(".")
+            if (not re.fullmatch("[0-9a-f]{64}", nonce)
+                    or previous != registration.mac(b"/profile/v2/", mode + nonce)):
+                nonce = secrets.token_hex(32)
+                previous = registration.mac(b"/profile/v2/", mode + nonce)
+                publish(path, (previous + "." + nonce).encode())
+            else:
+                sync_parent(path)
+            self.profile = previous + "." + nonce
+            self.epoch = nonce
             self.prune(int(time.time()))
 
     def contain(self, sid):
@@ -226,15 +292,20 @@ class Renewal:
         self.quarantine.remove(sid)
 
     def prune(self, now):
-        for sid in tuple(self.quarantine):
-            self.contain(sid)
+        require(read_profile() == self.profile)
         count = 0
-        for sid in session_ids():
-            row = load_session(sid, now)
-            if row and row.get("epoch") == self.epoch:
-                count += 1
-            else:
-                remove_session(sid)
+        for sid in session_ids() | self.quarantine:
+            try:
+                if sid in self.quarantine:
+                    self.contain(sid)
+                    continue
+                if not self.current(sid, now):
+                    remove_session(sid)
+                    continue
+            except OSError:
+                # Charge an inaccessible record one slot, without blocking peers.
+                pass
+            count += 1
         return count
 
     def current(self, sid, now):
@@ -242,7 +313,7 @@ class Renewal:
             self.contain(sid)
             return None
         row = load_session(sid, now)
-        return row if row and row["epoch"] == self.epoch else None
+        return row if row and row.get("epoch") == self.epoch else None
 
     def binding(self, client):
         return self.registration.mac(b"/binding/", client)
@@ -261,8 +332,9 @@ class Renewal:
             now = int(time.time())
             require(self.prune(now) < SESSION_LIMIT)
             sid = secrets.token_hex(16)
+            require(not self.long_read or set(scopes) == {"project.read"})
             row = dict(epoch=self.epoch, binding=self.binding(client), scopes=sorted(scopes),
-                       created=now, expires=now + SESSION_TTL, generation=0,
+                       created=now, expires=now + (READ_WINDOW if self.long_read else SESSION_TTL), generation=0,
                        refreshed=None, last_read=None, read_generation=None)
             tokens = self.issue(sid, row, now)
             try:
@@ -280,10 +352,17 @@ class Renewal:
         binding = self.binding(client)
         require(hmac.compare_digest(tag, self.registration.mac(b"/refresh/", prefix + "." + binding)))
         with pairing_lock():
+            require(read_profile() == self.profile)
             now = int(time.time())
             row = self.current(sid, now)
             require(row and row["binding"] == binding and (row["refreshed"] or row["created"]) <= now)
-            if int(generation) == row["generation"]:
+            # Commit a deny marker BEFORE deciding replay. No decision is made
+            # on unavailable storage. A crash after this point burns this login.
+            publish(fence_path(sid), b"deny")
+            if int(generation) != row["generation"]:
+                self.contain(sid)
+                raise Invalid()
+            try:
                 if "scope" in p:
                     requested = set(p["scope"].split())
                     if not requested or not requested.issubset(row["scopes"]):
@@ -291,21 +370,30 @@ class Renewal:
                     row["scopes"] = sorted(requested)
                 row.update(generation=row["generation"] + 1, refreshed=now)
                 tokens = self.issue(sid, row, now)
-                try:
-                    save_session(sid, row)
-                except PublicationUncertain:
-                    self.contain(sid)
-                    raise
-                return tokens
-            # A valid spent token means two holders. Commit revocation before raising.
+                save_session(sid, row)
+            except PublicationUncertain:
+                self.contain(sid)
+                raise
+            except (InvalidScope, OSError):
+                self.finish(sid)
+                raise
+            self.finish(sid)
+            return tokens
+
+    def finish(self, sid):
+        try:
+            clear_fence(sid)
+        except OSError as exc:
             self.contain(sid)
-        raise Invalid()
+            raise PublicationUncertain(sid) from exc
 
     def lookup(self, token):
         if not re.fullmatch(r"a1\.[0-9a-f]{32}\.[A-Za-z0-9_-]{43}", token):
             return None
         sid = token.split(".")[1]
         with pairing_lock():
+            if read_profile() != self.profile:
+                return None
             now = int(time.time())
             row = self.current(sid, now)
             if (row and (row["refreshed"] or row["created"]) <= now < row["access_expires"]
@@ -315,12 +403,13 @@ class Renewal:
 
 
 class OAuth:
-    def __init__(self, issuer, callback, dynamic=False, renewable=False):
+    def __init__(self, issuer, callback, dynamic=False, renewable=False, long_read=False):
         self.issuer = issuer
         self.resource = issuer + "/mcp"
         self.callback = callback
-        self.registration = Registration(issuer, callback, SCOPES, registration_key(), renewable) if dynamic else None
-        self.renewal = Renewal(self.registration) if dynamic and renewable else None
+        self.scopes = ("project.read",) if long_read else SCOPES
+        self.registration = Registration(issuer, callback, self.scopes, registration_key(), renewable) if dynamic else None
+        self.renewal = Renewal(self.registration, long_read) if dynamic and renewable else None
         self.associations = {}
         self.lock = Lock()
         self.form_key = secrets.token_bytes(32)
@@ -328,7 +417,7 @@ class OAuth:
 
     def metadata(self):
         result = dict(issuer=self.issuer, authorization_endpoint=self.issuer + "/authorize",
-                      token_endpoint=self.issuer + "/token", scopes_supported=SCOPES,
+                      token_endpoint=self.issuer + "/token", scopes_supported=self.scopes,
                       grant_types_supported=["authorization_code"], response_types_supported=["code"],
                       token_endpoint_auth_methods_supported=["none"], code_challenge_methods_supported=["S256"])
         if self.registration:
@@ -340,7 +429,7 @@ class OAuth:
 
     def resource_metadata(self):
         return dict(resource=self.resource, authorization_servers=[self.issuer],
-                    scopes_supported=SCOPES, bearer_methods_supported=["header"])
+                    scopes_supported=self.scopes, bearer_methods_supported=["header"])
 
     def prune(self):
         now = time.monotonic()
@@ -352,7 +441,7 @@ class OAuth:
     def begin(self, p):
         client = p.get("client_id", "")
         require(p.get("response_type") == "code")
-        allowed = SCOPES
+        allowed = self.scopes
         if client != CLIENT:
             require(self.registration)
             _, allowed = self.registration.resolve(client)
@@ -374,7 +463,8 @@ class OAuth:
             actions.append("Propose private drafts and execute only after local owner approval")
         duration = "Access lasts 15 minutes."
         if self.renewal and client.startswith("d2."):
-            duration = "Access renews every 15 minutes for up to 24 hours unless revoked."
+            window = "90 days" if self.renewal.long_read else "24 hours"
+            duration = f"Access renews every 15 minutes for up to {window} unless revoked or the grant expires."
         return f"""<!doctype html><meta charset=utf-8><title>Connect Caisson</title>
 <h1>Connect as robin?</h1><p>Client ID: {html.escape(client)}</p><p>Callback: {html.escape(self.callback)}</p>
 <p>{'<br>'.join(actions)}</p><p>{duration} Use a fresh code from the owner terminal.</p>

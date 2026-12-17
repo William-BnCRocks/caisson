@@ -7,7 +7,7 @@ import ssl
 from threading import BoundedSemaphore, Timer
 from urllib.parse import urlsplit
 
-from gateway_auth import (Invalid, InvalidScope, OAuth, PublicationUncertain, fields, list_sessions, pair,
+from gateway_auth import (Invalid, InvalidScope, OAuth, PublicationUncertain, disable_renewal, fields, list_sessions, pair,
                           record_read, require, revoke_session)
 from gateway_registration import ClientError, RegistrationError
 from gateway_tools import PROTOCOLS, Tools
@@ -19,12 +19,18 @@ def unique(pairs):
 
 
 class Gateway(ThreadingHTTPServer):
-    def __init__(self, address, context, issuer, callback, binary, dynamic=False, renewable=False):
+    def __init__(self, address, context, issuer, callback, binary, dynamic=False, renewable=False, long_read=False):
         self.context = context
-        self.auth = OAuth(issuer, callback, dynamic, renewable)
         self.tools = Tools(binary)
         self.capacity = BoundedSemaphore(16)
         super().__init__(address, Handler)
+        try:
+            if not (dynamic and renewable):
+                disable_renewal()
+            self.auth = OAuth(issuer, callback, dynamic, renewable, long_read)
+        except BaseException:
+            self.server_close()
+            raise
 
     def process_request(self, request, client_address):
         if not self.capacity.acquire(blocking=False):
@@ -199,6 +205,8 @@ def main():
     serve = commands.add_parser("serve")
     serve.add_argument("--listen", default="127.0.0.1")
     serve.add_argument("--renewable", action="store_true", help="Allow explicit rotating refresh grants")
+    serve.add_argument("--read-only-90d", action="store_true",
+                       help="Restrict to project.read and allow up to 90 days per renewable consent")
     serve.add_argument("--dynamic-registration", action="store_true",
                        help="Enable OAuth registration for the exact configured HTTPS callback")
     for name in ("issuer", "callback", "cert", "key", "binary"):
@@ -214,6 +222,8 @@ def main():
         return
     if args.renewable and not args.dynamic_registration:
         parser.error("--renewable requires --dynamic-registration")
+    if args.read_only_90d and not args.renewable:
+        parser.error("--read-only-90d requires --renewable")
     issuer, callback = urlsplit(args.issuer), urlsplit(args.callback)
     for url in (issuer, callback):
         if not url.hostname or url.username is not None or url.query or url.fragment or url.scheme != "https":
@@ -226,7 +236,7 @@ def main():
     context.minimum_version = ssl.TLSVersion.TLSv1_2
     context.load_cert_chain(args.cert, args.key)
     with Gateway((args.listen, issuer.port or 443), context, args.issuer, args.callback,
-                 args.binary, args.dynamic_registration, args.renewable) as server:
+                 args.binary, args.dynamic_registration, args.renewable, args.read_only_90d) as server:
         print(f"Serving {args.issuer}/mcp", flush=True)
         server.serve_forever()
 
