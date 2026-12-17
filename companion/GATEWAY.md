@@ -154,8 +154,8 @@ changes. Never overlap gateway instances on the same state directory.
 Before rolling back, stop the gateway. Use the **current** gateway CLI
 to revoke every session by ID, including inactive records. Inspect the
 private directory for IDs in both `session-<id>.json` and
-`session-<id>.pending` filenames. The sessions command lists only live
-logins. Verify that neither type of file remains, then retire the
+`session-<id>.pending` filenames. The sessions command omits expired
+and fenced logins. Verify that neither type of file remains, then retire the
 registration key. Stop if cleanup fails. Older versions cannot inventory
 null deadlines or reliably reclaim their slots. Retiring a key or revoking
 the service grant alone leaves these files in place.
@@ -170,7 +170,10 @@ different login and cannot recover earlier proposal associations.
 
 Run `python3 "$COMPANION/gateway.py" sessions` in the owner directory to
 inspect session IDs, Unix timestamps, scopes and rotation counters. Generation
-zero is the original exchange. A successful project read attempts to update
+and timestamp fields are omitted for unreadable or malformed records,
+which report only the session ID and `"unavailable": true`. They cannot
+authorize requests and occupy one slot each until repaired or revoked.
+Generation zero is the original exchange. A successful project read attempts to update
 `last_read` and `read_generation`. These markers are best effort, not a
 complete audit log. Run `python3 "$COMPANION/gateway.py" revoke SESSION_ID`
 to invalidate that session for subsequent requests. Already admitted requests

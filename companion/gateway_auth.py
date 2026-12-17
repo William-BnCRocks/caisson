@@ -187,20 +187,46 @@ def session_ids():
     return ids
 
 
+def validate_session(row):
+    """Validate fields used by pruning, token checks and owner inventory."""
+    for name in ("created", "generation", "access_expires"):
+        if type(row[name]) is not int or row[name] < 0:
+            raise ValueError(name)
+    for name in ("refreshed", "last_read", "read_generation"):
+        if row[name] is not None and (type(row[name]) is not int or row[name] < 0):
+            raise ValueError(name)
+    if not re.fullmatch("[0-9a-f]{64}", row["epoch"]):
+        raise ValueError("epoch")
+    for name in ("binding", "access"):
+        if not re.fullmatch("[A-Za-z0-9_-]{43}", row[name]):
+            raise ValueError(name)
+    scopes = row["scopes"]
+    if not isinstance(scopes, list) or not scopes or not set(scopes).issubset(SCOPES):
+        raise ValueError("scopes")
+    issued = row["refreshed"] if row["refreshed"] is not None else row["created"]
+    if ((row["generation"] == 0) != (row["refreshed"] is None)
+            or issued < row["created"] or not issued < row["access_expires"] <= issued + TTL):
+        raise ValueError("access window")
+    deadline = row["expires"]
+    if deadline is None:
+        if row.get("until_revoked") is not True or scopes != ["project.read"]:
+            raise ValueError("unbounded session")
+    elif (type(deadline) is not int or deadline < row["access_expires"]
+          or row.get("until_revoked", False) is not False):
+        raise ValueError("deadline")
+
+
 def load_session(sid, now):
     if fenced(sid):
         return None
     try:
         row = json.loads(session_path(sid).read_bytes())
+        validate_session(row)
         deadline = row["expires"]
-        if deadline is None:
-            if row.get("until_revoked") is not True or row["scopes"] != ["project.read"]:
-                raise OSError("Invalid unbounded session record")
-            return row
-        return row if now < deadline else None
+        return row if deadline is None or now < deadline else None
     except FileNotFoundError:
         return None
-    except (KeyError, TypeError, ValueError) as exc:
+    except (KeyError, TypeError, ValueError, RecursionError) as exc:
         raise OSError("Invalid session record") from exc
 
 
@@ -245,8 +271,16 @@ def list_sessions():
                   "last_read", "read_generation", "scopes")
         now = int(time.time())
         epoch = read_profile().partition(".")[2]
-        return [dict(id=sid, **{key: r[key] for key in public}) for sid in session_ids()
-                if (r := load_session(sid, now)) and epoch and r.get("epoch") == epoch]
+        inventory = []
+        for sid in session_ids():
+            try:
+                row = load_session(sid, now)
+            except OSError:
+                inventory.append(dict(id=sid, unavailable=True))
+                continue
+            if row and epoch and row["epoch"] == epoch:
+                inventory.append(dict(id=sid, **{key: row[key] for key in public}))
+        return inventory
 
 
 def revoke_session(sid):

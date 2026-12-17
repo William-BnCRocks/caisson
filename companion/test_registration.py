@@ -475,6 +475,25 @@ class Registration(unittest.TestCase):
             self.assertEqual(tokens["expires_in"], 120)
             self.assertNotIn("refresh_token", tokens)
 
+    def test_damaged_session_does_not_block_restart_or_admission(self):
+        self.client.cli(gateway.EXE, "grant", "until-revoked", "B")
+        self.start_read("6h")
+        first, _, _ = self.renewable_login()
+        good, _, _ = self.renewable_login()
+        sid = first["access_token"].split(".")[1]
+        path = self.client.root / "pilot-state" / f"session-{sid}.json"
+        original = json.loads(path.read_bytes())
+        for key, invalid in (("created", None), ("scopes", [{}]), ("expires", None), ("access", 9)):
+            path.write_text(json.dumps(dict(original, **{key: invalid})))
+            self.start_read("6h")
+            self.client.rpc(first["access_token"], "ping", status=503)
+            self.assertIn("project_status", self.client.tools(good["access_token"]))
+            self.assertIn(dict(id=sid, unavailable=True), self.sessions())
+        self.renewable_login()
+        self.assertEqual(len(self.sessions()), 3)
+        self.client.cli(sys.executable, gateway.GATEWAY, "revoke", sid)
+        self.assertEqual(len(self.sessions()), 2)
+
     def test_read_duration_cap_and_malformed_inputs(self):
         self.client.cli(gateway.EXE, "grant", "until-revoked", "B")
         self.start_read("6h")
