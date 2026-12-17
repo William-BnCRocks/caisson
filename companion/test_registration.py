@@ -159,6 +159,9 @@ class Registration(unittest.TestCase):
         for other in (b, auth.CLIENT):
             form = self.client.consent("project.read", client_id=a)
             self.http("/token", urlencode(dict(form, client_id=other)), gateway.FORM, 400)
+            token = json.loads(self.http("/token", urlencode(form), gateway.FORM)[1])["access_token"]
+            self.assertIn("project_status", self.client.tools(token))
+            self.http("/token", urlencode(form), gateway.FORM, 400)
         for uri in ("https://other.example/callback", CALLBACK + "?other", CALLBACK + "#fragment"):
             _, raw = self.http("/register", json.dumps({"redirect_uris": [uri]}), JSON, 400)
             self.assertEqual(json.loads(raw)["error"], "invalid_redirect_uri")
