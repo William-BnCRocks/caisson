@@ -245,10 +245,13 @@ class Registration(unittest.TestCase):
             fresh = json.loads(self.http("/token", urlencode(dict(data, scope="project.read")), headers)[1])
             self.assertNotIn("commit_effect", self.client.tools(fresh["access_token"]))
             again = dict(data, refresh_token=fresh["refresh_token"])
-            self.http("/token", urlencode(dict(again, scope="draft.write")), headers, 400)
+            for scope in ("draft.write", "", " "):
+                _, raw = self.http("/token", urlencode(dict(again, scope=scope)), headers, 400)
+                self.assertEqual(json.loads(raw), {"error": "invalid_scope"})
+            newest = json.loads(self.http("/token", urlencode(again), headers)[1])
             self.restart(renewable=True)
             self.http("/token", urlencode(data), headers, 400)
-            self.client.rpc(fresh["access_token"], "ping", status=401)
+            self.client.rpc(newest["access_token"], "ping", status=401)
             self.http("/token", urlencode(again), headers, 400)
 
     def test_expiry_and_simultaneous_renewal(self):
@@ -257,10 +260,15 @@ class Registration(unittest.TestCase):
         with patch.object(auth, "PAIR", self.client.root / "pilot-state/pairing"):
             server = auth.OAuth(self.issuer, CALLBACK, True, True)
             created = auth.list_sessions()[0]["created"]
+            pending = server.login("Bearer " + first["access_token"])
             with patch.object(auth.time, "time", return_value=created + 900):
                 self.assertIsNone(server.login("Bearer " + first["access_token"]))
                 fresh = server.exchange(data)
                 self.assertIsNotNone(server.login("Bearer " + fresh["access_token"]))
+                auth.record_read(pending)
+                row = auth.list_sessions()[0]
+                self.assertEqual((row["read_generation"], row["generation"]), (0, 1))
+                self.assertEqual(row["last_read"], created + 900)
             data["refresh_token"] = fresh["refresh_token"]
             with patch.object(auth.time, "time", return_value=created + auth.SESSION_TTL):
                 with self.assertRaises(auth.Invalid):
@@ -273,7 +281,42 @@ class Registration(unittest.TestCase):
             with patch.object(auth.time, "time", return_value=created + 901), ThreadPoolExecutor(2) as pool:
                 results = list(pool.map(attempt, range(2)))
             self.assertEqual(1, sum(bool(r) for r in results))
+            auth.record_read(pending)
             self.assertEqual([], self.sessions())
+
+    def test_session_key_retirement_reclaims_capacity(self):
+        self.restart(renewable=True)
+        old, data, headers = self.renewable_login()
+        self.client.server.terminate()
+        self.client.server.wait(timeout=5)
+        root = self.client.root / "pilot-state"
+        path = root / "sessions.json"
+        row = next(iter(json.loads(path.read_bytes()).values()))
+        path.write_text(json.dumps({f"{i:032x}": row for i in range(auth.SESSION_LIMIT)}))
+        (root / "registration.key").unlink()
+        self.client.start(dynamic=True, renewable=True)
+        self.assertEqual([], self.sessions())
+        self.client.rpc(old["access_token"], "ping", status=401)
+        self.http("/token", urlencode(data), headers, 400)
+        self.renewable_login()
+        self.assertEqual(1, len(self.sessions()))
+
+    def test_rotation_publication_outcomes(self):
+        self.restart(renewable=True)
+        first, data, _ = self.renewable_login()
+        with patch.object(auth, "PAIR", self.client.root / "pilot-state/pairing"):
+            server = auth.OAuth(self.issuer, CALLBACK, True, True)
+            with patch.object(auth.os, "fsync", side_effect=OSError):
+                with self.assertRaises(OSError) as error:
+                    server.exchange(data)
+                self.assertNotIsInstance(error.exception, auth.PublicationUncertain)
+            self.assertEqual(0, auth.list_sessions()[0]["generation"])
+            self.assertIsNotNone(server.login("Bearer " + first["access_token"]))
+            with patch.object(auth, "sync_parent", side_effect=OSError):
+                with self.assertRaises(auth.PublicationUncertain):
+                    server.exchange(data)
+            self.assertEqual(1, auth.list_sessions()[0]["generation"])
+            self.assertIsNone(server.login("Bearer " + first["access_token"]))
 
 
 if __name__ == "__main__":

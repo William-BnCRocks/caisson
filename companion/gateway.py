@@ -7,7 +7,8 @@ import ssl
 from threading import BoundedSemaphore, Timer
 from urllib.parse import urlsplit
 
-from gateway_auth import Invalid, OAuth, fields, list_sessions, pair, record_read, require, revoke_session
+from gateway_auth import (Invalid, InvalidScope, OAuth, PublicationUncertain, fields, list_sessions, pair,
+                          record_read, require, revoke_session)
 from gateway_registration import ClientError, RegistrationError
 from gateway_tools import PROTOCOLS, Tools
 
@@ -130,7 +131,13 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(303, headers={"Location": location})
             if url.path == "/token" and post:
                 params = fields(self.body("application/x-www-form-urlencoded"))
-                return self.reply(200, auth.exchange(params, self.headers.get("Authorization")))
+                try:
+                    tokens = auth.exchange(params, self.headers.get("Authorization"))
+                except PublicationUncertain:
+                    # Never invite a retry with a potentially consumed credential.
+                    return self.reply(400, {"error": "invalid_grant",
+                                            "error_description": "Token publication uncertain. Reauthorize without retrying."})
+                return self.reply(200, tokens)
             if url.path != "/mcp" or url.query:
                 return self.reply(404)
             login = auth.login(self.headers.get("Authorization", ""))
@@ -159,12 +166,14 @@ class Handler(BaseHTTPRequestHandler):
             require(type(msg["id"]) in (str, int))
             response = self.server.tools.rpc(login, msg)
             if (msg["method"] == "tools/call" and "result" in response
-                    and msg["params"].get("name") == "project_status"
-                    and not response["result"].get("isError")):
+                    and not response["result"].get("isError")
+                    and msg.get("params", {}).get("name") == "project_status"):
                 record_read(login)
             return self.reply(200, {"jsonrpc": "2.0", "id": msg["id"], **response})
         except OSError:
             return self.reply(503, {"error": "temporarily_unavailable"})
+        except InvalidScope:
+            return self.reply(400, {"error": "invalid_scope"})
         except RegistrationError as exc:
             return self.reply(400, {"error": str(exc)})
         except ClientError:

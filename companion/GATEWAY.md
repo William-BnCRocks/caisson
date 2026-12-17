@@ -100,6 +100,13 @@ success. Rotation invalidates the prior access token. Reusing a spent refresh
 token revokes the entire session, including after a restart. If the response
 was lost, reauthorize instead of retrying the spent token.
 
+A storage error before replacing the session file returns HTTP 503. If the
+replacement became visible but its directory sync failed, the token endpoint
+returns HTTP 400 `invalid_grant` with a publication uncertainty description.
+Do not retry that grant. Revoke the affected session, reauthorize, and use
+the owner ledger to reconcile any earlier proposal. Fresh consent creates a
+different login and cannot recover earlier proposal associations.
+
 Run `python3 "$COMPANION/gateway.py" sessions` in the owner directory to
 inspect session IDs, Unix timestamps, scopes and rotation counters. Generation
 zero is the original exchange. A successful project read updates `last_read`
@@ -110,6 +117,7 @@ file locks, atomic replacement and directory sync. Keep a reliable host clock.
 The gateway stores up to 128 live sessions in `pilot-state/sessions.json`
 with keyed token verifiers. Protect the registration key and state together.
 Never restore stale session data. Retire the key before restoring a backup.
+The next renewable startup reclaims slots belonging to retired keys.
 
 ## Connect and authorize
 

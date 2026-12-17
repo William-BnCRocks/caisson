@@ -29,6 +29,14 @@ class Invalid(Exception):
     pass
 
 
+class InvalidScope(Invalid):
+    pass
+
+
+class PublicationUncertain(OSError):
+    """The replacement is visible but its directory sync failed."""
+
+
 def require(condition):
     if not condition:
         raise Invalid()
@@ -71,7 +79,10 @@ def publish(path, data):
             f.flush()
             os.fsync(f.fileno())
         tmp.replace(path)
-        sync_parent(path)
+        try:
+            sync_parent(path)
+        except OSError as exc:
+            raise PublicationUncertain() from exc
     finally:
         tmp.unlink(missing_ok=True)
 
@@ -157,7 +168,7 @@ def record_read(login):
     if login.session:
         with sessions(write=True) as (records, now):
             row = records.get(login.session)
-            if row and row["generation"] == login.generation:
+            if row:
                 row.update(last_read=now, read_generation=login.generation)
 
 
@@ -166,6 +177,13 @@ class Renewal:
 
     def __init__(self, registration):
         self.registration = registration
+        # One gateway per private directory. Retiring the registration key
+        # invalidates every old verifier, so reclaim its slots at startup.
+        self.epoch = hmac.digest(registration.key, b"caisson-session-key-v1", "sha256").hex()
+        with sessions(write=True) as (records, _):
+            for sid in list(records):
+                if records[sid].get("epoch") != self.epoch:
+                    del records[sid]
 
     def binding(self, client):
         return self.registration.mac(b"/binding/", client)
@@ -183,7 +201,7 @@ class Renewal:
         with sessions(write=True) as (records, now):
             require(len(records) < SESSION_LIMIT)
             sid = secrets.token_hex(16)
-            row = records[sid] = dict(binding=self.binding(client), scopes=sorted(scopes),
+            row = records[sid] = dict(epoch=self.epoch, binding=self.binding(client), scopes=sorted(scopes),
                                       created=now, expires=now + SESSION_TTL, generation=0,
                                       refreshed=None, last_read=None, read_generation=None)
             return self.issue(sid, row, now)
@@ -201,7 +219,8 @@ class Renewal:
             if int(generation) == row["generation"]:
                 if "scope" in p:
                     requested = set(p["scope"].split())
-                    require(requested and requested.issubset(row["scopes"]))
+                    if not requested or not requested.issubset(row["scopes"]):
+                        raise InvalidScope()
                     row["scopes"] = sorted(requested)
                 row.update(generation=row["generation"] + 1, refreshed=now)
                 return self.issue(sid, row, now)
