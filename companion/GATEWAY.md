@@ -68,7 +68,7 @@ JSON to `/register`. For example, a public client can send the following.
 The HTTP 201 response assigns a client ID. Confidential clients also receive
 a secret for `client_secret_post` or `client_secret_basic` (the default if
 the method is omitted). Store these values privately. The gateway returns the
-accepted grant list. It supports authorization codes only, even when the client
+accepted grant list. By default it grants only authorization codes, even when the client
 also requests refresh tokens. Reauthorize after expiry. Registration without a
 scope permits requesting either supported scope. Authorization without an
 explicit scope requests read access only.
@@ -82,6 +82,50 @@ restarts with the same key and configuration. To invalidate all dynamic
 registrations, stop the gateway and retire that key before restarting.
 Disabling registration also disables dynamic logins. Static access remains
 available for the configured callback. Never put client secrets in URLs.
+
+## Optional automatic renewal
+
+Start with both `--dynamic-registration` and `--renewable`. Register a fresh
+client with both `authorization_code` and `refresh_token` in `grant_types`.
+Existing client IDs and static registrations stay access-only. Check the
+consent page for the renewal duration. The first exchange returns a bearer
+token for at most 15 minutes and a single-use refresh token. The absolute
+session limit is 24 hours from exchange. This does not extend tracker grants.
+
+POST a form to `/token` with `grant_type=refresh_token`, the current
+`refresh_token` and the same client authentication. Public clients supply
+`client_id`. An optional resource must match the original MCP URL. Scope can
+only narrow. Serialize refreshes and replace both tokens together after each
+success. Rotation invalidates the prior access token. Reusing a spent refresh
+token revokes the entire session, including after a restart. If the response
+was lost, reauthorize instead of retrying the spent token.
+
+A refresh storage error before replacing the session file returns HTTP 503.
+The initial exchange consumes the authorization code even on a storage
+failure and reports `invalid_grant`. If the
+replacement became visible but its directory sync failed, the token endpoint
+returns HTTP 400 `invalid_grant` with a publication uncertainty description.
+Do not retry that grant. The server removes the session on uncertain
+publication or replay without writing a replacement. If removal itself fails,
+the process quarantines the session and retries removal on subsequent use.
+Repair storage and revoke the reported ID before restarting. In-memory
+quarantine cannot survive a restart on failed storage. Reauthorize and use
+the owner ledger to reconcile any earlier proposal. Fresh consent creates a
+different login and cannot recover earlier proposal associations.
+
+Run `python3 "$COMPANION/gateway.py" sessions` in the owner directory to
+inspect session IDs, Unix timestamps, scopes and rotation counters. Generation
+zero is the original exchange. A successful project read attempts to update
+`last_read` and `read_generation`. These markers are best effort, not a
+complete audit log. Run `python3 "$COMPANION/gateway.py" revoke SESSION_ID`
+to invalidate that session for subsequent requests. Already admitted requests
+can finish. These commands are local only. The private directory must support
+file locks, atomic replacement and directory sync. Keep a reliable host clock.
+The gateway stores up to 128 live sessions in `pilot-state/session-<id>.json`
+with keyed token verifiers. Protect the registration key and state together.
+Never restore stale session data. Retire the key before restoring a backup.
+The next renewable startup reclaims slots belonging to retired keys,
+issuers and callbacks. Use one private directory per gateway.
 
 ## Connect and authorize
 
@@ -132,9 +176,10 @@ to read back the draft. Never repeat the write to resolve uncertainty.
 
 Run `./caisson grant revoke A` to remove write tools and stop a staged
 commit. Grant B remains usable. Both discovery and individual actions check
-live authority. A token is the login boundary. The gateway keeps login and
-proposal associations in memory. Expiry or a gateway restart requires fresh
-consent and prevents a new login from claiming earlier proposals. The local
+live authority. Renewable logins survive restarts. Access-only logins and
+proposal associations live in memory. Rotation preserves a login's proposal
+associations within a running process. A restart drops those associations,
+and a new login cannot claim earlier proposals. The local
 owner retains the durable ledger and can inspect prior receipts even after
 revocation. Never replace the authority directory while the gateway is running.
 

@@ -22,7 +22,8 @@ class Registration:
     # These tags and scope bit positions are part of the persistent ID format.
     methods = ("none", "client_secret_basic", "client_secret_post")
 
-    def __init__(self, issuer, callback, scopes, key):
+    def __init__(self, issuer, callback, scopes, key, renewable=False):
+        self.renewable = renewable
         self.callback = callback
         self.scopes = scopes
         self.key = key
@@ -50,12 +51,15 @@ class Registration:
         # Authenticate the allowed metadata in the ID. Anonymous registration
         # cannot allocate unbounded files or server-side client records.
         mask = sum(1 << self.scopes.index(s) for s in requested)
-        prefix = f"d1.{self.methods.index(method)}.{mask}.{secrets.token_urlsafe(18)}"
+        version = "d2" if self.renewable and "refresh_token" in grants else "d1"
+        prefix = f"{version}.{self.methods.index(method)}.{mask}.{secrets.token_urlsafe(18)}"
         client = prefix + "." + self.mac(b"/id/", prefix)
         result = dict(client_id=client, client_id_issued_at=int(time.time()),
                       redirect_uris=[self.callback], scope=" ".join(requested),
                       token_endpoint_auth_method=method, grant_types=["authorization_code"],
                       response_types=["code"])
+        if version == "d2":
+            result["grant_types"].append("refresh_token")
         if method != "none":
             result.update(client_secret=self.mac(b"/secret/", client), client_secret_expires_at=0)
         return result
@@ -66,7 +70,9 @@ class Registration:
         prefix, _, signature = client.rpartition(".")
         if not hmac.compare_digest(self.mac(b"/id/", prefix), signature):
             raise ClientError()
-        _, index, mask, _ = prefix.split(".")
+        version, index, mask, _ = prefix.split(".")
+        if version == "d2" and not self.renewable:
+            raise ClientError()
         return self.methods[int(index)], tuple(s for i, s in enumerate(self.scopes) if int(mask) & (1 << i))
 
     def authenticate(self, params, authorization):
