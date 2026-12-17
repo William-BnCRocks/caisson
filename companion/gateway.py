@@ -133,10 +133,12 @@ class Handler(BaseHTTPRequestHandler):
                 params = fields(self.body("application/x-www-form-urlencoded"))
                 try:
                     tokens = auth.exchange(params, self.headers.get("Authorization"))
-                except PublicationUncertain:
+                except PublicationUncertain as exc:
                     # Never invite a retry with a potentially consumed credential.
-                    return self.reply(400, {"error": "invalid_grant",
-                                            "error_description": "Token publication uncertain. Reauthorize without retrying."})
+                    detail = "Token publication uncertain. Reauthorize without retrying."
+                    if exc.args:
+                        detail += " Owner must revoke session " + exc.args[0]
+                    return self.reply(400, {"error": "invalid_grant", "error_description": detail})
                 return self.reply(200, tokens)
             if url.path != "/mcp" or url.query:
                 return self.reply(404)

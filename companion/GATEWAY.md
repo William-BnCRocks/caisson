@@ -100,24 +100,32 @@ success. Rotation invalidates the prior access token. Reusing a spent refresh
 token revokes the entire session, including after a restart. If the response
 was lost, reauthorize instead of retrying the spent token.
 
-A storage error before replacing the session file returns HTTP 503. If the
+A refresh storage error before replacing the session file returns HTTP 503.
+The initial exchange consumes the authorization code even on a storage
+failure and reports `invalid_grant`. If the
 replacement became visible but its directory sync failed, the token endpoint
 returns HTTP 400 `invalid_grant` with a publication uncertainty description.
-Do not retry that grant. Revoke the affected session, reauthorize, and use
+Do not retry that grant. The server removes the session on uncertain
+publication or replay without writing a replacement. If removal itself fails,
+the process quarantines the session and retries removal on subsequent use.
+Repair storage and revoke the reported ID before restarting. In-memory
+quarantine cannot survive a restart on failed storage. Reauthorize and use
 the owner ledger to reconcile any earlier proposal. Fresh consent creates a
 different login and cannot recover earlier proposal associations.
 
 Run `python3 "$COMPANION/gateway.py" sessions` in the owner directory to
 inspect session IDs, Unix timestamps, scopes and rotation counters. Generation
-zero is the original exchange. A successful project read updates `last_read`
-and `read_generation`. Run `python3 "$COMPANION/gateway.py" revoke SESSION_ID`
+zero is the original exchange. A successful project read attempts to update
+`last_read` and `read_generation`. These markers are best effort, not a
+complete audit log. Run `python3 "$COMPANION/gateway.py" revoke SESSION_ID`
 to invalidate that session for subsequent requests. Already admitted requests
 can finish. These commands are local only. The private directory must support
 file locks, atomic replacement and directory sync. Keep a reliable host clock.
-The gateway stores up to 128 live sessions in `pilot-state/sessions.json`
+The gateway stores up to 128 live sessions in `pilot-state/session-<id>.json`
 with keyed token verifiers. Protect the registration key and state together.
 Never restore stale session data. Retire the key before restoring a backup.
-The next renewable startup reclaims slots belonging to retired keys.
+The next renewable startup reclaims slots belonging to retired keys,
+issuers and callbacks. Use one private directory per gateway.
 
 ## Connect and authorize
 

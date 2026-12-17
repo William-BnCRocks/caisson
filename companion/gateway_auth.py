@@ -129,47 +129,67 @@ class Login:
     generation: int = 0
 
 
-@contextmanager
-def sessions(write=False):
-    """Serialize server and owner CLI operations. Publish before returning tokens."""
-    path = PAIR.with_name("sessions.json")
-    with pairing_lock():
-        try:
-            records = json.loads(path.read_bytes())
-        except FileNotFoundError:
-            records = {}
-        except ValueError as exc:
-            raise OSError("Invalid session store") from exc
-        if not isinstance(records, dict) or len(records) > SESSION_LIMIT:
-            raise OSError("Invalid session store")
-        now = int(time.time())
-        try:
-            live = {sid: r for sid, r in records.items() if now < r["expires"]}
-        except (KeyError, TypeError) as exc:
-            raise OSError("Invalid session record") from exc
-        yield live, now
-        if write:
-            publish(path, json.dumps(live, separators=(",", ":")).encode())
+def session_path(sid):
+    require(re.fullmatch("[0-9a-f]{32}", sid))
+    return PAIR.with_name(f"session-{sid}.json")
+
+
+def session_ids():
+    for path in PAIR.parent.iterdir():
+        if re.fullmatch(r"session-[0-9a-f]{32}\.json", path.name):
+            yield path.stem[8:]
+
+
+def load_session(sid, now):
+    try:
+        row = json.loads(session_path(sid).read_bytes())
+        return row if now < row["expires"] else None
+    except FileNotFoundError:
+        return None
+    except (KeyError, TypeError, ValueError) as exc:
+        raise OSError("Invalid session record") from exc
+
+
+def save_session(sid, row):
+    publish(session_path(sid), json.dumps(row, separators=(",", ":")).encode())
+
+
+def remove_session(sid):
+    path = session_path(sid)
+    path.unlink(missing_ok=True)
+    sync_parent(path)
 
 
 def list_sessions():
-    with sessions() as (records, _):
+    with pairing_lock():
         public = ("created", "expires", "generation", "refreshed", "access_expires",
                   "last_read", "read_generation", "scopes")
-        return [dict(id=sid, **{key: r[key] for key in public}) for sid, r in records.items()]
+        now = int(time.time())
+        return [dict(id=sid, **{key: r[key] for key in public}) for sid in session_ids()
+                if (r := load_session(sid, now))]
 
 
 def revoke_session(sid):
-    with sessions(write=True) as (records, _):
-        return records.pop(sid, None) is not None
+    if not re.fullmatch("[0-9a-f]{32}", sid):
+        return False
+    with pairing_lock():
+        remove_session(sid)
+        return True
 
 
 def record_read(login):
-    if login.session:
-        with sessions(write=True) as (records, now):
-            row = records.get(login.session)
+    if not login.session:
+        return
+    try:
+        with pairing_lock():
+            now = int(time.time())
+            row = load_session(login.session, now)
             if row:
                 row.update(last_read=now, read_generation=login.generation)
+                save_session(login.session, row)
+    except OSError:
+        # Observation is best effort. The authorized read already completed.
+        return
 
 
 class Renewal:
@@ -177,13 +197,39 @@ class Renewal:
 
     def __init__(self, registration):
         self.registration = registration
-        # One gateway per private directory. Retiring the registration key
-        # invalidates every old verifier, so reclaim its slots at startup.
-        self.epoch = hmac.digest(registration.key, b"caisson-session-key-v1", "sha256").hex()
-        with sessions(write=True) as (records, _):
-            for sid in list(records):
-                if records[sid].get("epoch") != self.epoch:
-                    del records[sid]
+        self.epoch = registration.mac(b"/epoch/", "v1")
+        self.quarantine = set()
+        with pairing_lock():
+            self.prune(int(time.time()))
+
+    def contain(self, sid):
+        # Deny in this process even if storage is temporarily read-only.
+        # Unlink needs no replacement allocation on a full filesystem.
+        self.quarantine.add(sid)
+        try:
+            remove_session(sid)
+        except OSError as exc:
+            raise PublicationUncertain(sid) from exc
+        self.quarantine.remove(sid)
+
+    def prune(self, now):
+        for sid in tuple(self.quarantine):
+            self.contain(sid)
+        count = 0
+        for sid in session_ids():
+            row = load_session(sid, now)
+            if row and row.get("epoch") == self.epoch:
+                count += 1
+            else:
+                remove_session(sid)
+        return count
+
+    def current(self, sid, now):
+        if sid in self.quarantine:
+            self.contain(sid)
+            return None
+        row = load_session(sid, now)
+        return row if row and row["epoch"] == self.epoch else None
 
     def binding(self, client):
         return self.registration.mac(b"/binding/", client)
@@ -198,13 +244,20 @@ class Renewal:
                     expires_in=row["access_expires"] - now, scope=" ".join(row["scopes"]))
 
     def create(self, client, scopes):
-        with sessions(write=True) as (records, now):
-            require(len(records) < SESSION_LIMIT)
+        with pairing_lock():
+            now = int(time.time())
+            require(self.prune(now) < SESSION_LIMIT)
             sid = secrets.token_hex(16)
-            row = records[sid] = dict(epoch=self.epoch, binding=self.binding(client), scopes=sorted(scopes),
-                                      created=now, expires=now + SESSION_TTL, generation=0,
-                                      refreshed=None, last_read=None, read_generation=None)
-            return self.issue(sid, row, now)
+            row = dict(epoch=self.epoch, binding=self.binding(client), scopes=sorted(scopes),
+                       created=now, expires=now + SESSION_TTL, generation=0,
+                       refreshed=None, last_read=None, read_generation=None)
+            tokens = self.issue(sid, row, now)
+            try:
+                save_session(sid, row)
+            except PublicationUncertain:
+                self.contain(sid)
+                raise
+            return tokens
 
     def rotate(self, client, p):
         token = p.get("refresh_token", "")
@@ -213,8 +266,9 @@ class Renewal:
         _, sid, generation = prefix.split(".")
         binding = self.binding(client)
         require(hmac.compare_digest(tag, self.registration.mac(b"/refresh/", prefix + "." + binding)))
-        with sessions(write=True) as (records, now):
-            row = records.get(sid)
+        with pairing_lock():
+            now = int(time.time())
+            row = self.current(sid, now)
             require(row and row["binding"] == binding and (row["refreshed"] or row["created"]) <= now)
             if int(generation) == row["generation"]:
                 if "scope" in p:
@@ -223,17 +277,24 @@ class Renewal:
                         raise InvalidScope()
                     row["scopes"] = sorted(requested)
                 row.update(generation=row["generation"] + 1, refreshed=now)
-                return self.issue(sid, row, now)
+                tokens = self.issue(sid, row, now)
+                try:
+                    save_session(sid, row)
+                except PublicationUncertain:
+                    self.contain(sid)
+                    raise
+                return tokens
             # A valid spent token means two holders. Commit revocation before raising.
-            del records[sid]
+            self.contain(sid)
         raise Invalid()
 
     def lookup(self, token):
         if not re.fullmatch(r"a1\.[0-9a-f]{32}\.[A-Za-z0-9_-]{43}", token):
             return None
         sid = token.split(".")[1]
-        with sessions() as (records, now):
-            row = records.get(sid)
+        with pairing_lock():
+            now = int(time.time())
+            row = self.current(sid, now)
             if (row and (row["refreshed"] or row["created"]) <= now < row["access_expires"]
                     and hmac.compare_digest(row["access"], self.registration.mac(b"/access/", token))):
                 return sid, row
@@ -353,7 +414,13 @@ class OAuth:
             actual = base64.urlsafe_b64encode(digest(verifier)).decode().rstrip("=")
             require(secrets.compare_digest(challenge, actual))
             if self.renewal and client.startswith("d2."):
-                return self.renewal.create(client, scopes)
+                try:
+                    return self.renewal.create(client, scopes)
+                except PublicationUncertain:
+                    raise
+                except OSError as exc:
+                    # The single-use authorization code was already consumed.
+                    raise Invalid() from exc
             token = secrets.token_urlsafe(32)
             self.tokens[digest(token)] = (time.monotonic() + TTL, Login(scopes))
             return dict(access_token=token, token_type="Bearer", expires_in=TTL, scope=" ".join(sorted(scopes)))
