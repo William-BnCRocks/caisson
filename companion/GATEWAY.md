@@ -101,7 +101,8 @@ any interruption. It verifies the active grant and syncs the visible snapshot
 directory without moving the deadline. Do not blindly repeat the extension.
 Start the gateway with `--read-only-90d` in addition to both flags above.
 This limits discovery, registration and consent to `project.read`. Changing
-profiles invalidates previous renewable sessions. Pair once with fresh consent.
+profiles or serving without renewal invalidates previous renewable sessions.
+Re-enabling renewal requires fresh consent.
 The session has a fixed 90-day maximum and reads stop at the earlier of the
 grant or session deadline. Refreshes never move either deadline. Plan owner
 renewal before the grant expires. The default draft grant is unchanged.

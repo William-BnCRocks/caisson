@@ -199,6 +199,15 @@ def read_profile():
         return ""
 
 
+def disable_renewal():
+    """Retire the old epoch before an access-only server accepts traffic."""
+    with pairing_lock():
+        path = PAIR.with_name("renewal.profile")
+        path.unlink(missing_ok=True)
+        # Also confirm a previous interrupted removal.
+        sync_parent(path)
+
+
 def list_sessions():
     with pairing_lock():
         public = ("created", "expires", "generation", "refreshed", "access_expires",

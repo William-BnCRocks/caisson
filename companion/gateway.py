@@ -7,7 +7,7 @@ import ssl
 from threading import BoundedSemaphore, Timer
 from urllib.parse import urlsplit
 
-from gateway_auth import (Invalid, InvalidScope, OAuth, PublicationUncertain, fields, list_sessions, pair,
+from gateway_auth import (Invalid, InvalidScope, OAuth, PublicationUncertain, disable_renewal, fields, list_sessions, pair,
                           record_read, require, revoke_session)
 from gateway_registration import ClientError, RegistrationError
 from gateway_tools import PROTOCOLS, Tools
@@ -21,10 +21,16 @@ def unique(pairs):
 class Gateway(ThreadingHTTPServer):
     def __init__(self, address, context, issuer, callback, binary, dynamic=False, renewable=False, long_read=False):
         self.context = context
-        self.auth = OAuth(issuer, callback, dynamic, renewable, long_read)
         self.tools = Tools(binary)
         self.capacity = BoundedSemaphore(16)
         super().__init__(address, Handler)
+        try:
+            if not (dynamic and renewable):
+                disable_renewal()
+            self.auth = OAuth(issuer, callback, dynamic, renewable, long_read)
+        except BaseException:
+            self.server_close()
+            raise
 
     def process_request(self, request, client_address):
         if not self.capacity.acquire(blocking=False):

@@ -386,6 +386,22 @@ class Registration(unittest.TestCase):
             server = auth.OAuth(self.issuer, CALLBACK, True, True)
             self.assertFalse(auth.session_path(sid).exists())
 
+    def test_disabling_renewal_retires_read_consent_across_restarts(self):
+        for dynamic in (True, False):
+            self.client.server.terminate()
+            self.client.server.wait(timeout=5)
+            self.client.start(dynamic=True, renewable=True, long_read=True)
+            first, data, headers = self.renewable_login()
+            self.client.server.terminate()
+            self.client.server.wait(timeout=5)
+            self.client.start(dynamic=dynamic)
+            self.assertEqual([], self.sessions())
+            self.client.server.terminate()
+            self.client.server.wait(timeout=5)
+            self.client.start(dynamic=True, renewable=True, long_read=True)
+            self.client.rpc(first["access_token"], "ping", status=401)
+            self.http("/token", urlencode(data), headers, 400)
+
     def test_read_only_profile_https(self):
         self.restart(renewable=True)
         prior, _, _ = self.renewable_login()
