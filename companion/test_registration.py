@@ -21,6 +21,25 @@ CALLBACK = gateway.CALLBACK
 
 
 class Pairing(unittest.TestCase):
+    def test_post_replace_sync_failure_cannot_be_masked_by_cleanup(self):
+        with patch.object(auth, "sync_parent", side_effect=OSError), \
+                patch.object(Path, "unlink", side_effect=OSError) as cleanup:
+            with self.assertRaises(auth.PublicationUncertain):
+                auth.publish(self.path, b"visible")
+        cleanup.assert_not_called()
+        self.assertEqual(self.path.read_bytes(), b"visible")
+
+    def test_revoke_retries_directory_sync_after_visible_unlink(self):
+        sid = "1" * 32
+        path = auth.session_path(sid)
+        path.write_bytes(b"{}")
+        with patch.object(auth, "sync_parent", side_effect=[OSError, None]) as sync:
+            with self.assertRaises(OSError):
+                auth.revoke_session(sid)
+            self.assertFalse(path.exists())
+            self.assertFalse(auth.revoke_session(sid))
+            self.assertEqual(sync.call_count, 2)
+
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)

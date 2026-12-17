@@ -79,12 +79,18 @@ def publish(path, data):
             f.flush()
             os.fsync(f.fileno())
         tmp.replace(path)
+    except BaseException:
+        # Never mask the original write error. A successful replace already
+        # removed the temporary name, so no cleanup runs after publication.
         try:
-            sync_parent(path)
-        except OSError as exc:
-            raise PublicationUncertain() from exc
-    finally:
-        tmp.unlink(missing_ok=True)
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+    try:
+        sync_parent(path)
+    except OSError as exc:
+        raise PublicationUncertain() from exc
 
 
 def registration_key():
@@ -177,6 +183,8 @@ def revoke_session(sid):
         try:
             path.unlink()
         except FileNotFoundError:
+            # Finish a prior unlink whose directory sync may have failed.
+            sync_parent(path)
             return False
         sync_parent(path)
         return True
