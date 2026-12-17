@@ -49,7 +49,7 @@ class ReadPolicy:
         for size, unit in ((86400, "day"), (3600, "hour"), (60, "minute"), (1, "second")):
             count, remainder = divmod(self.seconds, size)
             if not remainder:
-                return f"for up to {count} {unit}{'s' if count != 1 else ''}"
+                return f"{count} {unit}{'s' if count != 1 else ''}"
 
 
 class Invalid(Exception):
@@ -454,6 +454,8 @@ class OAuth:
         self.scopes = ("project.read",) if long_read else SCOPES
         self.registration = Registration(issuer, callback, self.scopes, registration_key(), renewable) if dynamic else None
         self.renewal = Renewal(self.registration, long_read) if dynamic and renewable else None
+        limit = self.renewal.lifetime if self.renewal else None
+        self.access_ttl = TTL if limit is None else min(TTL, limit)
         self.associations = {}
         self.lock = Lock()
         self.form_key = secrets.token_bytes(32)
@@ -505,11 +507,13 @@ class OAuth:
             actions.append("Read kiwi project status")
         if "draft.write" in scopes:
             actions.append("Propose private drafts and execute only after local owner approval")
-        duration = "Access lasts 15 minutes."
+        duration = f"Access lasts {ReadPolicy(self.access_ttl).describe()}."
         choice = ""
         if self.renewal and client.startswith("d2."):
-            window = self.renewal.policy.describe() if self.renewal.policy else "for up to 24 hours"
-            duration = f"Access renews {window}. Tokens last at most 15 minutes. Revoking the grant stops reads."
+            window = (self.renewal.policy or ReadPolicy(SESSION_TTL)).describe()
+            if self.renewal.lifetime is not None:
+                window = "for up to " + window
+            duration = f"Access renews {window}. Tokens last at most 15 minutes. The owner can revoke access at any time."
             if self.renewal.policy:
                 choice = ('<p><label>Optional shorter duration <input name="duration" autocomplete="off" '
                           'placeholder="6h, 24h, 30d or 90d" pattern="[1-9][0-9]*[smhd]"></label>'
@@ -581,8 +585,8 @@ class OAuth:
                     # The single-use authorization code was already consumed.
                     raise Invalid() from exc
             token = secrets.token_urlsafe(32)
-            self.tokens[digest(token)] = (time.monotonic() + TTL, Login(scopes))
-            return dict(access_token=token, token_type="Bearer", expires_in=TTL, scope=" ".join(sorted(scopes)))
+            self.tokens[digest(token)] = (time.monotonic() + self.access_ttl, Login(scopes))
+            return dict(access_token=token, token_type="Bearer", expires_in=self.access_ttl, scope=" ".join(sorted(scopes)))
 
     def login(self, header):
         scheme, _, token = header.partition(" ")

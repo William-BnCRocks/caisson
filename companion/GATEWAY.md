@@ -108,6 +108,8 @@ registration and consent allow only `project.read`. The gateway checks
 the service grant at startup and refuses a mismatched configuration.
 New renewable connections default to **until revoked**. To limit all new
 connections on this listener, add `--duration 6h`, for example.
+Static and authorization-code-only clients receive a single token lasting
+the shorter of 15 minutes and the listener limit.
 
 At pairing, leave the optional duration empty to accept the displayed
 policy or enter a shorter duration for this login. Use a positive whole
@@ -149,8 +151,14 @@ rotation. Only the owner can reconcile the old proposals locally.
 Upgrading from a gateway without markers requires fresh consent. The
 private `renewal.profile` changes on profile or registration context
 changes. Never overlap gateway instances on the same state directory.
-Before rolling back, stop the gateway, retire the registration key and
-invalidate all renewable logins. Older readers cannot enforce markers.
+Before rolling back, stop the gateway. Use the **current** gateway CLI
+to revoke every session by ID, including inactive records. Inspect the
+private directory for IDs in both `session-<id>.json` and
+`session-<id>.pending` filenames. The sessions command lists only live
+logins. Verify that neither type of file remains, then retire the
+registration key. Stop if cleanup fails. Older versions cannot inventory
+null deadlines or reliably reclaim their slots. Retiring a key or revoking
+the service grant alone leaves these files in place.
 
 The initial exchange consumes the authorization code even on a storage
 failure and reports `invalid_grant`. If the

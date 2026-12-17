@@ -463,6 +463,18 @@ class Registration(unittest.TestCase):
                 with self.assertRaises(auth.Invalid):
                     remote.exchange(dict(data, refresh_token=fresh["refresh_token"]))
 
+    def test_access_only_clients_obey_short_listener_limit(self):
+        self.client.cli(gateway.EXE, "grant", "until-revoked", "B")
+        self.start_read("2m")
+        plain = self.register(token_endpoint_auth_method="none")
+        for client in (auth.CLIENT, plain["client_id"]):
+            params, _ = self.client.begin("project.read", client_id=client)
+            self.assertIn("Access lasts 2 minutes.", self.http("/authorize?" + urlencode(params))[1])
+            form = self.client.consent("project.read", client_id=client)
+            tokens = json.loads(self.http("/token", urlencode(form), gateway.FORM)[1])
+            self.assertEqual(tokens["expires_in"], 120)
+            self.assertNotIn("refresh_token", tokens)
+
     def test_read_duration_cap_and_malformed_inputs(self):
         self.client.cli(gateway.EXE, "grant", "until-revoked", "B")
         self.start_read("6h")
