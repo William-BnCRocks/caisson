@@ -44,11 +44,12 @@ class Remote(unittest.TestCase):
         self.issuer = f"https://127.0.0.1:{self.port}"
         self.start()
 
-    def start(self, dynamic=False, renewable=False):
+    def start(self, dynamic=False, renewable=False, long_read=False):
         self.server = subprocess.Popen([sys.executable, GATEWAY, "serve",
                                        "--issuer", self.issuer, "--callback", CALLBACK,
                                        *(["--dynamic-registration"] if dynamic else []),
                                        *(["--renewable"] if renewable else []),
+                                       *(["--read-only-90d"] if long_read else []),
                                        "--binary", EXE, "--cert", "cert.pem", "--key", "key.pem"],
                                       cwd=self.root, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         self.addCleanup(self.stop, self.server)

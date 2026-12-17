@@ -90,7 +90,18 @@ client with both `authorization_code` and `refresh_token` in `grant_types`.
 Existing client IDs and static registrations stay access-only. Check the
 consent page for the renewal duration. The first exchange returns a bearer
 token for at most 15 minutes and a single-use refresh token. The absolute
-session limit is 24 hours from exchange. This does not extend tracker grants.
+default session limit is 24 hours from exchange. This does not extend tracker grants.
+
+For a dedicated read-only connection, the owner can run
+`caisson grant extend-read-90d B` once in the existing private directory.
+It replaces only the active synthetic status grant, prints its Unix expiry and
+refuses expired or revoked grants. Never run this command automatically on boot.
+Start the gateway with `--read-only-90d` in addition to both flags above.
+This limits discovery, registration and consent to `project.read`. Changing
+profiles invalidates previous renewable sessions. Pair once with fresh consent.
+The session has a fixed 90-day maximum and reads stop at the earlier of the
+grant or session deadline. Refreshes never move either deadline. Plan owner
+renewal before the grant expires. The default draft grant is unchanged.
 
 POST a form to `/token` with `grant_type=refresh_token`, the current
 `refresh_token` and the same client authentication. Public clients supply
@@ -100,16 +111,21 @@ success. Rotation invalidates the prior access token. Reusing a spent refresh
 token revokes the entire session, including after a restart. If the response
 was lost, reauthorize instead of retrying the spent token.
 
-A refresh storage error before replacing the session file returns HTTP 503.
+Before comparing refresh generations, the server durably publishes a
+`session-<id>.pending` marker under the pairing lock. A storage failure
+before marker publication returns HTTP 503 without deciding replay.
+An interrupted rotation leaves the marked session unusable. Successful
+rotation syncs the new record before clearing the marker. Replay and local
+revocation sync deletion of the session before clearing its marker.
+Startup and new logins retry cleanup. A stuck record costs one of the 128
+slots while other logins can use the remaining capacity. Never clear markers
+by hand. Repair storage and retry local revocation if it reported an error.
+
 The initial exchange consumes the authorization code even on a storage
 failure and reports `invalid_grant`. If the
 replacement became visible but its directory sync failed, the token endpoint
 returns HTTP 400 `invalid_grant` with a publication uncertainty description.
-Do not retry that grant. The server removes the session on uncertain
-publication or replay without writing a replacement. If removal itself fails,
-the process quarantines the session and retries removal on subsequent use.
-Repair storage and revoke the reported ID before restarting. In-memory
-quarantine cannot survive a restart on failed storage. Reauthorize and use
+Do not retry that grant. Reauthorize and use
 the owner ledger to reconcile any earlier proposal. Fresh consent creates a
 different login and cannot recover earlier proposal associations.
 

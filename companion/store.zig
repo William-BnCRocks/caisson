@@ -164,6 +164,26 @@ pub const Store = struct {
         try syncDirectory(self.dir, self.io);
     }
 
+    /// Explicit local owner operation. Never called by the gateway or on boot.
+    pub fn extendRead(self: *Store) !u64 {
+        const grant = Grant.B;
+        const access = &self.state.grants[@backingInt(grant)];
+        if (access.revoked) return error.Revoked;
+        const t = try now(self.io);
+        try self.check(grant, grant.intent(0, t + 1, 0), t);
+        const expires = t + 90 * 86400;
+        _ = try cap.mint(&self.capability_key, .{
+            .capsule_id = grant.id(),
+            .issued_at = t,
+            .expires_at = expires,
+            .epoch = 1,
+            .flags = cap.FLAG_STRICT_PATH,
+            .scope = grant.intent(0, 0, 0).scope(),
+        }, &access.token);
+        try self.save();
+        return expires;
+    }
+
     pub fn check(self: *Store, grant: Grant, intent: pilot.Intent, t: u64) !void {
         const access = &self.state.grants[@backingInt(grant)];
         var revocations: caisson.revocation.RevocationStore = .{};

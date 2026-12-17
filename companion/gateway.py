@@ -19,9 +19,9 @@ def unique(pairs):
 
 
 class Gateway(ThreadingHTTPServer):
-    def __init__(self, address, context, issuer, callback, binary, dynamic=False, renewable=False):
+    def __init__(self, address, context, issuer, callback, binary, dynamic=False, renewable=False, long_read=False):
         self.context = context
-        self.auth = OAuth(issuer, callback, dynamic, renewable)
+        self.auth = OAuth(issuer, callback, dynamic, renewable, long_read)
         self.tools = Tools(binary)
         self.capacity = BoundedSemaphore(16)
         super().__init__(address, Handler)
@@ -199,6 +199,8 @@ def main():
     serve = commands.add_parser("serve")
     serve.add_argument("--listen", default="127.0.0.1")
     serve.add_argument("--renewable", action="store_true", help="Allow explicit rotating refresh grants")
+    serve.add_argument("--read-only-90d", action="store_true",
+                       help="Restrict to project.read and allow up to 90 days per renewable consent")
     serve.add_argument("--dynamic-registration", action="store_true",
                        help="Enable OAuth registration for the exact configured HTTPS callback")
     for name in ("issuer", "callback", "cert", "key", "binary"):
@@ -214,6 +216,8 @@ def main():
         return
     if args.renewable and not args.dynamic_registration:
         parser.error("--renewable requires --dynamic-registration")
+    if args.read_only_90d and not args.renewable:
+        parser.error("--read-only-90d requires --renewable")
     issuer, callback = urlsplit(args.issuer), urlsplit(args.callback)
     for url in (issuer, callback):
         if not url.hostname or url.username is not None or url.query or url.fragment or url.scheme != "https":
@@ -226,7 +230,7 @@ def main():
     context.minimum_version = ssl.TLSVersion.TLSv1_2
     context.load_cert_chain(args.cert, args.key)
     with Gateway((args.listen, issuer.port or 443), context, args.issuer, args.callback,
-                 args.binary, args.dynamic_registration, args.renewable) as server:
+                 args.binary, args.dynamic_registration, args.renewable, args.read_only_90d) as server:
         print(f"Serving {args.issuer}/mcp", flush=True)
         server.serve_forever()
 

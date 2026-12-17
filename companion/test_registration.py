@@ -29,16 +29,26 @@ class Pairing(unittest.TestCase):
         cleanup.assert_not_called()
         self.assertEqual(self.path.read_bytes(), b"visible")
 
+    def test_owner_can_still_revoke_on_full_storage(self):
+        sid = "2" * 32
+        path = auth.session_path(sid)
+        path.write_bytes(b"{}")
+        with patch.object(auth, "publish", side_effect=OSError):
+            self.assertTrue(auth.revoke_session(sid))
+        self.assertFalse(path.exists())
+
     def test_revoke_retries_directory_sync_after_visible_unlink(self):
         sid = "1" * 32
         path = auth.session_path(sid)
         path.write_bytes(b"{}")
-        with patch.object(auth, "sync_parent", side_effect=[OSError, None]) as sync:
+        with patch.object(auth, "sync_parent", side_effect=[None, OSError, None, None]) as sync:
             with self.assertRaises(OSError):
                 auth.revoke_session(sid)
             self.assertFalse(path.exists())
-            self.assertFalse(auth.revoke_session(sid))
-            self.assertEqual(sync.call_count, 2)
+            self.assertTrue(auth.fenced(sid))
+            self.assertTrue(auth.revoke_session(sid))
+            self.assertEqual(sync.call_count, 4)
+        self.assertFalse(auth.fenced(sid))
 
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -325,6 +335,87 @@ class Registration(unittest.TestCase):
         self.renewable_login()
         self.assertEqual(1, len(self.sessions()))
 
+    def test_crash_with_failed_cleanup_is_isolated(self):
+        self.restart(renewable=True)
+        _, data, _ = self.renewable_login()
+        with patch.object(auth, "PAIR", self.client.root / "pilot-state/pairing"):
+            server = auth.OAuth(self.issuer, CALLBACK, True, True)
+            fresh = server.exchange(data)
+            sid = fresh["access_token"].split(".")[1]
+            pid = os.fork()
+            if pid == 0:
+                try:
+                    with patch.object(auth, "remove_session", side_effect=OSError):
+                        server.exchange(data)
+                except auth.PublicationUncertain:
+                    os._exit(0)
+                finally:
+                    os._exit(1)
+            self.assertEqual(os.waitpid(pid, 0)[1], 0)
+            self.assertTrue(auth.fenced(sid))
+            self.assertTrue(auth.session_path(sid).exists())
+            with patch.object(auth, "remove_session", side_effect=OSError):
+                other = auth.OAuth(self.issuer, CALLBACK, True, True)
+                self.assertIsNone(other.login("Bearer " + fresh["access_token"]))
+                with self.assertRaises(auth.Invalid):
+                    other.exchange(dict(data, refresh_token=fresh["refresh_token"]))
+                tokens = other.renewal.create(data["client_id"], {"project.read"})
+                self.assertIsNotNone(other.login("Bearer " + tokens["access_token"]))
+                self.assertEqual(len(auth.list_sessions()), 1)
+            auth.OAuth(self.issuer, CALLBACK, True, True)
+            self.assertFalse(auth.session_path(sid).exists())
+            self.assertFalse(auth.fenced(sid))
+
+    def test_read_only_profile_https(self):
+        self.restart(renewable=True)
+        prior, _, _ = self.renewable_login()
+        self.client.server.terminate()
+        self.client.server.wait(timeout=5)
+        self.client.cli(gateway.EXE, "grant", "extend-read-90d", "B")
+        self.client.start(dynamic=True, renewable=True, long_read=True)
+        self.assertEqual(["project.read"], self.metadata()["scopes_supported"])
+        self.client.rpc(prior["access_token"], "ping", status=401)
+        first, data, headers = self.renewable_login()
+        row, = self.sessions()
+        self.assertEqual(90 * 86400, row["expires"] - row["created"])
+        self.assertEqual({"project_status", "list_capabilities"}, self.client.tools(first["access_token"]))
+        self.http("/token", urlencode(dict(data, scope="draft.write")), headers, 400)
+        fresh = json.loads(self.http("/token", urlencode(data), headers)[1])
+        self.assertEqual("green", self.client.data(fresh["access_token"], "project_status", project="kiwi")["status"])
+        self.client.cli(gateway.EXE, "grant", "revoke", "B")
+        self.assertEqual({"list_capabilities"}, self.client.tools(fresh["access_token"]))
+
+    def test_long_read_is_explicit_and_bounded(self):
+        with patch.object(auth, "PAIR", self.client.root / "pilot-state/pairing"):
+            server = auth.OAuth(self.issuer, CALLBACK, True, True, True)
+            self.assertEqual(server.metadata()["scopes_supported"], ("project.read",))
+            self.assertEqual(server.resource_metadata()["scopes_supported"], ("project.read",))
+            reg = server.registration.register(dict(redirect_uris=[CALLBACK], token_endpoint_auth_method="none",
+                                                    grant_types=["authorization_code", "refresh_token"]))
+            client = reg["client_id"]
+            params, _ = self.client.begin("project.read", client_id=client)
+            self.assertIn("90 days", server.begin(params))
+            with self.assertRaises(auth.Invalid):
+                server.begin(dict(params, scope="draft.write"))
+            with self.assertRaises(auth.Invalid):
+                server.renewal.create(client, {"draft.write"})
+            first = server.renewal.create(client, {"project.read"})
+            row, = auth.list_sessions()
+            self.assertEqual(row["expires"] - row["created"], 90 * 86400)
+            form = dict(grant_type="refresh_token", client_id=client, refresh_token=first["refresh_token"])
+            for timestamp, lifetime in ((row["created"] + 86401, 900), (row["expires"] - 1, 1)):
+                with patch.object(auth.time, "time", return_value=timestamp):
+                    server = auth.OAuth(self.issuer, CALLBACK, True, True, True)
+                    result = server.exchange(form)
+                    self.assertEqual(result["expires_in"], lifetime)
+                    form["refresh_token"] = result["refresh_token"]
+            with patch.object(auth.time, "time", return_value=row["expires"]):
+                with self.assertRaises(auth.Invalid):
+                    server.exchange(form)
+                self.assertIsNone(server.login("Bearer " + result["access_token"]))
+            auth.OAuth(self.issuer, CALLBACK, True, True)
+            self.assertEqual([], auth.list_sessions())
+
     def test_rotation_publication_outcomes(self):
         self.restart(renewable=True)
         first, data, _ = self.renewable_login()
@@ -336,7 +427,7 @@ class Registration(unittest.TestCase):
                 self.assertNotIsInstance(error.exception, auth.PublicationUncertain)
             self.assertEqual(0, auth.list_sessions()[0]["generation"])
             self.assertIsNotNone(server.login("Bearer " + first["access_token"]))
-            with patch.object(auth, "sync_parent", side_effect=OSError):
+            with patch.object(auth, "sync_parent", side_effect=[None, OSError, None, None]):
                 with self.assertRaises(auth.PublicationUncertain):
                     server.exchange(data)
             self.assertEqual([], auth.list_sessions())
