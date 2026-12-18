@@ -54,6 +54,46 @@ See [the standalone Zig consumer](https://github.com/William-BnCRocks/caisson/tr
 
 CI checks the reviewed package manifests and resolved Zig package IDs in clean builds. The default library, CLI and consumer require no external packages. The optional HTTPS build adds Sluice, ztls and AWS-LC. The optional differential test uses Sinebar. When changing a manifest, review its full dependency graph and update the digest in `tools/public_deps.py` with SHA-256 of the LF checkout. Keep UI dependencies out of headless targets.
 
+### Embed Caisson in C or C++ (source preview)
+
+The optional [C header](client/c/caisson.h) exposes four operations on public
+data. A vault client can address sealed blobs and identify recipients without
+handling private keys. The library does no I/O and retains no pointers.
+This preview is built from source. The v0.5.0 CLI archives do not contain it.
+
+Build the header and static library on Linux with Zig 0.17.1. The application
+then needs only a C compiler, the installed header and the archive.
+
+```sh
+zig build c-abi -Doptimize=ReleaseSafe --prefix ./zig-out/c
+cc -std=c11 -Izig-out/c/include examples/c_consumer/main.c \
+  zig-out/c/lib/libcaisson.a -o zig-out/vault-address
+./zig-out/vault-address
+```
+
+Check `caisson_abi_version()` against `CAISSON_ABI_VERSION` before calling
+the versioned functions. ABI generations and package versions are independent.
+The [C11 example](examples/c_consumer/main.c) prints the expected storage
+path for a fixed input. The [C++17 consumer](examples/c_consumer/contract.cpp)
+checks fixed vectors, buffer boundaries and failure behavior.
+
+| Function | Input | Result |
+|---|---|---|
+| `caisson_v1_blob_id` | Sealed bytes | 32-byte BLAKE3 vault address |
+| `caisson_v1_blob_path` | 32-byte vault address | `blobs/<64 lowercase hex digits>.age` plus a terminating NUL |
+| `caisson_v1_bundle_digest` | Sealed bytes | 32-byte domain-separated SHA-256 digest for bundle revocation |
+| `caisson_v1_xwing_fingerprint` | Raw 1,216-byte X-Wing public key | 32-byte fingerprint after key validation |
+
+Use the vault address for storage and the bundle digest for revocation.
+Neither hash authenticates a file. Pass the number of bytes for both regions,
+including the path terminator in the output capacity. Only a zero-length
+blob input may be null. The caller must supply valid disjoint buffers.
+Unrepresentable lengths, missing arguments and incorrect fixed input lengths
+return `CAISSON_INVALID_ARGUMENT`. A short output returns
+`CAISSON_BUFFER_TOO_SMALL`, intersecting buffers return `CAISSON_OVERLAP`,
+and a malformed public key returns `CAISSON_INVALID_KEY`. Check for
+`CAISSON_OK` before using the output. Failures leave it unchanged.
+
 ### Embed Caisson in a Zig project
 
 ```zig

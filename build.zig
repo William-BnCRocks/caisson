@@ -105,6 +105,27 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
 
+    // The C distribution is opt-in. Embedding it needs neither the CLI nor
+    // the network client, and a system C linker can use the archive directly.
+    const c_lib = b.addLibrary(.{
+        .name = "caisson",
+        .linkage = .static,
+        // Zig 0.17.1's native x86_64 debug backend omits .note.GNU-stack.
+        // GNU ld otherwise gives a consumer an executable stack by default.
+        .use_llvm = if (target.result.os.tag == .linux and target.result.cpu.arch == .x86_64) true else null,
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("client/c/abi.zig"),
+            .target = target,
+            .optimize = optimize,
+            .pic = true,
+            .imports = &.{.{ .name = "caisson", .module = caisson_mod }},
+        }),
+    });
+    c_lib.bundle_compiler_rt = true;
+    c_lib.installHeader(b.path("client/c/caisson.h"), "caisson.h");
+    const c_abi = b.step("c-abi", "Install the standalone C header and static library");
+    c_abi.dependOn(&b.addInstallArtifact(c_lib, .{}).step);
+
     const caisson_client_mod = b.addModule("caisson_client", .{
         .root_source_file = b.path("client/caisson_client.zig"),
         .target = target,
