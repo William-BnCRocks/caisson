@@ -224,6 +224,26 @@ test "old and current mock handles never authorize the other destination" {
     }
 }
 
+test "owner status distinguishes expired grants from saved revocations" {
+    const db = @import("store.zig");
+    // Status uses just the signed state and the capability key, with no I/O.
+    var store: db.Store = undefined;
+    store.capability_key = key;
+    store.state = .{ .grants = undefined };
+    for (std.enums.values(db.Grant)) |grant| {
+        const access = &store.state.grants[@backingInt(grant)];
+        access.* = .{ .token = undefined };
+        _ = try issue(grant.intent(0, 400, 1), &access.token);
+    }
+    for (std.enums.values(db.Grant)) |grant| {
+        try store.grantStatus(grant, 699);
+        try std.testing.expectError(error.Expired, store.grantStatus(grant, 700));
+        store.state.grants[@backingInt(grant)].revoked = true;
+        try std.testing.expectError(error.Revoked, store.grantStatus(grant, 699));
+        try std.testing.expectError(error.Revoked, store.grantStatus(grant, 700));
+    }
+}
+
 test "a read result cannot confirm a write" {
     const WrongResult = struct {
         pub fn dispatch(_: @This(), _: pilot.Intent) ?pilot.Output {

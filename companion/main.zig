@@ -141,8 +141,7 @@ fn run(a: Allocator, io: Io, args: Args, out: *Io.Writer) !void {
         try printReadExpiry(out, try s.setReadLifetime(false));
     } else if (eq(u8, cmd, "grant") and args.len == 3 and eq(u8, args[1], "status")) {
         const grant = try grantId(args[2]);
-        const t = try db.now(io);
-        _ = try s.checkedIntent(grant, 0, t + 1, 1, t);
+        try s.grantStatus(grant, try db.now(io));
         try out.writeAll("active\n");
     } else if (eq(u8, cmd, "grant") and args.len == 3 and eq(u8, args[1], "revoke")) {
         const grant = try grantId(args[2]);

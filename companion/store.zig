@@ -177,6 +177,13 @@ pub const Store = struct {
         return intent;
     }
 
+    /// Report the owner's saved decision even after the handle has expired.
+    /// This is a status query only. Execution still checks the full handle.
+    pub fn grantStatus(self: *Store, grant: Grant, t: u64) !void {
+        if (self.state.grants[@backingInt(grant)].revoked) return error.Revoked;
+        _ = try self.checkedIntent(grant, 0, t + 1, 1, t);
+    }
+
     pub fn readExpiry(self: *Store) !u64 {
         const grant = Grant.B;
         const t = try now(self.io);

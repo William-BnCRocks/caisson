@@ -21,10 +21,13 @@ key. An unreadable receipt does not justify repeating a write.
 Do not downgrade a directory initialized on dev.8. A dev.7 binary cannot
 exercise its grants. With a new-format request in the live snapshot, it
 cannot even load the ledger to revoke a grant. If that happens, stop the
-gateway, reopen the same directory with dev.8, repeat the intended revocation
-and check that `./caisson grant status A` reports `Revoked` for grant A
-before resuming service. Substitute B for a read revocation. Revoking a
-gateway login or compacting the ledger cannot replace this step.
+gateway and reopen the same directory with dev.8. For a write revocation,
+run `./caisson grant revoke A` and wait for the saved acknowledgment
+(`revoked A`). Then run `./caisson grant status A` in a fresh process.
+It must report `Revoked` on stderr and exit with status 1 before you resume
+service. This check reports a saved revocation even after expiry. `Expired`
+alone does not confirm revocation. Substitute B for a read revocation.
+Revoking a gateway login or compacting the ledger cannot replace this step.
 
 ## Run a local approval
 

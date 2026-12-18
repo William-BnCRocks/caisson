@@ -113,10 +113,12 @@ class Restart(unittest.TestCase):
                 if proc.poll() is None:
                     proc.kill()
         self.cli("commit", staged, error="Revoked")
+        self.cli("grant", "status", "A", error="Revoked")
         self.cli("propose", "30", error="Revoked")
         self.assertIn("revoked", self.cli("status", pending))
         self.assertEqual("green", self.cli("read", "B"))
         self.cli("grant", "revoke", "B")
+        self.cli("grant", "status", "B", error="Revoked")
         self.cli("read", "B", error="Revoked")
         self.assertFalse(list(self.state.glob("draft-*")))
 
