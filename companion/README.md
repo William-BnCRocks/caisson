@@ -87,12 +87,18 @@ use disk space until the owner retires this pilot directory.
 
 ## Written expectations for fixture v1
 
-Owner Ada permits caller robin on connection tracker at tracker.example to
+Owner Ada permits caller robin on the mock connection `tracker.temp.zone` to
 read project kiwi's status with grant B or propose one draft with grant A.
 The mock issuer opens both grants at second 100 and expires them at 700
 (exclusive). Request 17 expires at second 400. Normal calls occur at 200.
 The read returns only the status. The owner approves the exact write once.
 Approval alone must leave the external service unchanged.
+
+The tracker is local. The companion never resolves or contacts the example
+host. Starting with dev.8, new directories bind the mock grant and signed
+intent to `tracker.temp.zone`. Existing directories retain their original
+destination, including on renewal. Older binaries cannot read a directory
+initialized with the new destination.
 
 | Tool | Input | Observable request | Permitted result |
 | --- | --- | --- | --- |

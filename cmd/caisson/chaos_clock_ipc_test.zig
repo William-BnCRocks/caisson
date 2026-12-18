@@ -1168,7 +1168,7 @@ test "seeded DST: broker request rewrite under truncation, origin-mismatch, and 
     manifest.* = .{};
     defer gpa.destroy(manifest);
     try caisson.lease.Manifest.parse(
-        "runner=r-broker\nlease brokered_origin api origin=api.example.com env=API_TOK ttl=300\n",
+        "runner=r-broker\nlease brokered_origin api origin=api.temp.zone env=API_TOK ttl=300\n",
         manifest,
     );
 
@@ -1183,7 +1183,7 @@ test "seeded DST: broker request rewrite under truncation, origin-mismatch, and 
     var valid_req_buf: [512]u8 = undefined;
     const valid_req = try std.fmt.bufPrint(
         &valid_req_buf,
-        "GET /v1/ok HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nX-Caisson-Origin: api.example.com\r\nAuthorization: Bearer {s}\r\nConnection: close\r\n\r\n",
+        "GET /v1/ok HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nX-Caisson-Origin: api.temp.zone\r\nAuthorization: Bearer {s}\r\nConnection: close\r\n\r\n",
         .{ph},
     );
 
@@ -1210,7 +1210,7 @@ test "seeded DST: broker request rewrite under truncation, origin-mismatch, and 
     for (0..64) |step| {
         const offset: i64 = rng.intRangeAtMost(i64, -120, 480);
         const now_u: u64 = if (offset >= 0) base_now + @as(u64, @intCast(offset)) else base_now - @as(u64, @intCast(-offset));
-        const origin = if (step % 4 == 0) "evil.example.net" else "api.example.com";
+        const origin = if (step % 4 == 0) "evil.temp.zone" else "api.temp.zone";
         var req_buf: [512]u8 = undefined;
         const req = try std.fmt.bufPrint(
             &req_buf,

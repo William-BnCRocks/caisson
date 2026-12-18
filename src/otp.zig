@@ -492,7 +492,7 @@ test "RFC 6238 Appendix B TOTP test vectors (SHA1, SHA256, SHA512)" {
 }
 
 test "otpauth URI parsing, formatting, skew verification, and redaction" {
-    const uri = "otpauth://totp/Example%3Aalice%40example.com?secret=JBSWY3DPEHPK3PXP&issuer=Example%20Co&algorithm=SHA256&digits=6&period=30";
+    const uri = "otpauth://totp/Example%3Aalice%40temp.zone?secret=JBSWY3DPEHPK3PXP&issuer=Example%20Co&algorithm=SHA256&digits=6&period=30";
     var cfg: Config = .{};
     try parseUri(uri, &cfg);
     defer cfg.deinit();
@@ -501,7 +501,7 @@ test "otpauth URI parsing, formatting, skew verification, and redaction" {
     try std.testing.expectEqual(Algorithm.sha256, cfg.algorithm);
     try std.testing.expectEqual(Digits.six, cfg.digits);
     try std.testing.expectEqual(@as(u32, 30), cfg.period);
-    try std.testing.expectEqualStrings("Example:alice@example.com", cfg.labelSlice());
+    try std.testing.expectEqualStrings("Example:alice@temp.zone", cfg.labelSlice());
     try std.testing.expectEqualStrings("Example Co", cfg.issuerSlice());
     try std.testing.expectEqualStrings("Hello!\xde\xad\xbe\xef", cfg.secret.slice());
 

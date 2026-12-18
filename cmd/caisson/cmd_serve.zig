@@ -4137,8 +4137,8 @@ test "ServeDaemon mints GitHub App installation tokens on /v1/grant, refuses raw
         static_git_rec.deinit();
         gpa.destroy(static_git_rec);
     }
-    try store.prepareRecordIdentity(index, "git:git.example.com", io, static_git_rec);
-    try static_git_rec.setTitle("git:git.example.com");
+    try store.prepareRecordIdentity(index, "git:git.temp.zone", io, static_git_rec);
+    try static_git_rec.setTitle("git:git.temp.zone");
     try static_git_rec.setUsername("ci-bot");
     try static_git_rec.secret.set("static_pat_secret_123");
     _ = try store.sealAndStoreRecord(gpa, io, vault_dir, static_git_rec, &recipients, index);
@@ -4296,7 +4296,7 @@ test "ServeDaemon mints GitHub App installation tokens on /v1/grant, refuses raw
         io,
         &env_map,
         &.{ "caisson", "git-credential", "--daemon", sock_path, "get" },
-        "protocol=https\nhost=git.example.com\nusername=other-user\n\n",
+        "protocol=https\nhost=git.temp.zone\nusername=other-user\n\n",
         &mismatch_aw.writer,
     );
     try std.testing.expectEqualStrings("", mismatch_aw.written());
@@ -4308,11 +4308,11 @@ test "ServeDaemon mints GitHub App installation tokens on /v1/grant, refuses raw
         io,
         &env_map,
         &.{ "caisson", "git-credential", "--daemon", sock_path, "get" },
-        "protocol=https\nhost=git.example.com\n\n",
+        "protocol=https\nhost=git.temp.zone\n\n",
         &match_aw.writer,
     );
     try std.testing.expectEqualStrings(
-        "protocol=https\nhost=git.example.com\nusername=ci-bot\npassword=static_pat_secret_123\n\n",
+        "protocol=https\nhost=git.temp.zone\nusername=ci-bot\npassword=static_pat_secret_123\n\n",
         match_aw.written(),
     );
 

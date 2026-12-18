@@ -470,7 +470,7 @@ pub fn unsealManifestXWing(
 
 test "manifest format and parse round-trip with quoting, comments, and error wiping" {
     const entries = [_]Entry{
-        .{ .key = "API_URL", .value = "https://api.example.com/v1" },
+        .{ .key = "API_URL", .value = "https://api.temp.zone/v1" },
         .{ .key = "PRIVATE_KEY", .value = "line1\nline2\t\"quoted\"\\end" },
         .{ .key = "PADDED", .value = " spaced " },
         .{ .key = "EMPTY_VAL", .value = "" },

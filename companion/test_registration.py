@@ -104,7 +104,7 @@ class Pairing(unittest.TestCase):
         os.utime(self.path, (time.time() - 601,) * 2)
         with self.assertRaises(auth.Invalid):
             auth.consume_pair(code)
-        issuer = "https://gateway.example"
+        issuer = "https://gateway.temp.zone"
         oauth = auth.OAuth(issuer, CALLBACK)
         page = oauth.begin(dict(response_type="code", client_id=auth.CLIENT, redirect_uri=CALLBACK,
                                 resource=issuer + "/mcp", state="state", code_challenge="a"*43,
@@ -193,7 +193,7 @@ class Registration(unittest.TestCase):
             token = json.loads(self.http("/token", urlencode(form), gateway.FORM)[1])["access_token"]
             self.assertIn("project_status", self.client.tools(token))
             self.http("/token", urlencode(form), gateway.FORM, 400)
-        for uri in ("https://other.example/callback", CALLBACK + "?other", CALLBACK + "#fragment"):
+        for uri in ("https://other.temp.zone/callback", CALLBACK + "?other", CALLBACK + "#fragment"):
             _, raw = self.http("/register", json.dumps({"redirect_uris": [uri]}), JSON, 400)
             self.assertEqual(json.loads(raw)["error"], "invalid_redirect_uri")
         for bad in ({"scope": "admin"}, {"grant_types": ["password"]},

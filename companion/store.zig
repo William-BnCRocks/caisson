@@ -164,11 +164,23 @@ pub const Store = struct {
         try syncDirectory(self.dir, self.io);
     }
 
+    /// Only for constructing a new local operation. A previous installation
+    /// may have a grant signed for the old mock host. Select that host only
+    /// when the stored handle authenticates it. Never retarget a saved request.
+    pub fn checkedIntent(self: *Store, grant: Grant, request: u64, deadline: u64, minutes: u16, t: u64) !pilot.Intent {
+        var intent = grant.intent(request, deadline, minutes);
+        self.check(grant, intent, t) catch |err| {
+            if (err != error.Denied) return err;
+            intent.connection = .tracker;
+            try self.check(grant, intent, t);
+        };
+        return intent;
+    }
+
     pub fn readExpiry(self: *Store) !u64 {
         const grant = Grant.B;
         const t = try now(self.io);
-        const intent = grant.intent(0, t + 1, 0);
-        try self.check(grant, intent, t);
+        const intent = try self.checkedIntent(grant, 0, t + 1, 0, t);
         const access = &self.state.grants[@backingInt(grant)];
         const current: caisson.revocation.RevocationStore = .{};
         const verified = try cap.verify(&self.capability_key, &access.token, intent.scope(), t, &current);
@@ -183,7 +195,7 @@ pub const Store = struct {
         const access = &self.state.grants[@backingInt(grant)];
         if (access.revoked) return error.Revoked;
         const t = try now(self.io);
-        try self.check(grant, grant.intent(0, t + 1, 0), t);
+        const intent = try self.checkedIntent(grant, 0, t + 1, 0, t);
         // The wire format has a mandatory u64 deadline. Its maximum is
         // beyond every representable host clock value. Revocation still wins.
         const expires = if (until_revoked) std.math.maxInt(u64) else t + 90 * 86400;
@@ -193,7 +205,7 @@ pub const Store = struct {
             .expires_at = expires,
             .epoch = 1,
             .flags = cap.FLAG_STRICT_PATH,
-            .scope = grant.intent(0, 0, 0).scope(),
+            .scope = intent.scope(),
         }, &access.token);
         try self.save();
         return expires;
@@ -283,8 +295,7 @@ pub const Store = struct {
             if (old.intent.request == id) return error.DuplicateRequest;
         }
         const t = try now(self.io);
-        const intent = Grant.A.intent(id, t + ttl, minutes);
-        try self.check(.A, intent, t);
+        const intent = try self.checkedIntent(.A, id, t + ttl, minutes, t);
         self.state.requests = try std.mem.concat(self.a, Request, &.{ self.state.requests, &.{.{ .intent = intent }} });
         try self.save();
         return id;

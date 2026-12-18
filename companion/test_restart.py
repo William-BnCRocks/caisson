@@ -40,7 +40,7 @@ class Restart(unittest.TestCase):
     def approve(self, rid):
         preview = self.cli("review", rid, answer="approve once\n")
         for field in ("caller=robin", "owner=Ada", "grant=" + "aa"*16, "deadline=",
-                      "POST tracker.example/projects/kiwi/drafts", "private draft",
+                      "POST tracker.temp.zone/projects/kiwi/drafts", "private draft",
                       "title=Review", f"approved request={rid}"):
             self.assertIn(field, preview)
         return preview
@@ -88,6 +88,8 @@ class Restart(unittest.TestCase):
         self.cli("commit", other, error="Denied")
         self.assertFalse(list(self.state.glob("draft-*")))
         self.assertIn("confirmed", self.cli("commit", rid))
+        receipt = json.loads(self.cli("receipts", rid))
+        self.assertEqual("tracker.temp.zone", receipt["commitment"]["payload"]["intent"]["connection"])
         self.cli("commit", rid, error="Consumed")
         self.assertEqual(json.loads((self.state / f"draft-{rid}.json").read_bytes()),
                          dict(request=int(rid), project="kiwi", title="Review",

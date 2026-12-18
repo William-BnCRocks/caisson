@@ -365,7 +365,7 @@ test "validateBwItemId and validateOpReference reject malformed or flag-like ref
 
     try validateOpReference("op://Work/GitHub/token");
     try validateOpReference("op://Work/GitHub/API/token");
-    try std.testing.expectError(error.InvalidReference, validateOpReference("https://example.com"));
+    try std.testing.expectError(error.InvalidReference, validateOpReference("https://temp.zone"));
     try std.testing.expectError(error.InvalidReference, validateOpReference("op://Work/OnlyTwo"));
     try std.testing.expectError(error.InvalidReference, validateOpReference("op://Work//token"));
     try std.testing.expectError(error.InvalidReference, validateOpReference("op://Work/Item/Field\n"));

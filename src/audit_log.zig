@@ -322,9 +322,9 @@ test "AuditEvent strips query/fragment credentials and formats canonical NDJSON"
     try ev.setPath("/gmail/v1/users/me/messages?api_key=SECRET_DO_NOT_LOG#frag");
 
     try std.testing.expectEqualStrings("/gmail/v1/users/me/messages", ev.pathSlice());
-    try std.testing.expectError(error.InvalidField, ev.setHost("user:pass@evil.example"));
-    try std.testing.expectError(error.InvalidField, ev.setHost("api.example.com?api_key=SECRET#frag"));
-    try std.testing.expectError(error.InvalidField, ev.setHost("api.example.\xff"));
+    try std.testing.expectError(error.InvalidField, ev.setHost("user:pass@evil.temp.zone"));
+    try std.testing.expectError(error.InvalidField, ev.setHost("api.temp.zone?api_key=SECRET#frag"));
+    try std.testing.expectError(error.InvalidField, ev.setHost("api.temp.zone.\xff"));
     try std.testing.expectError(error.InvalidField, ev.setPath("/v1/\xff"));
 
     var line_buf: [MAX_NDJSON_LINE_LEN]u8 = undefined;
@@ -357,7 +357,7 @@ test "AuditEvent and AuditRingBuffer seeded DST chaos driver preserves invariant
         };
         try ev.setRunnerId("runner-dst");
         try ev.setMethod("GET");
-        try ev.setHost("api.example.com");
+        try ev.setHost("api.temp.zone");
         try ev.setPath("/v1/items?secret=LEAKME#frag");
         ev.assertInvariants();
 

@@ -142,7 +142,7 @@ fn run(a: Allocator, io: Io, args: Args, out: *Io.Writer) !void {
     } else if (eq(u8, cmd, "grant") and args.len == 3 and eq(u8, args[1], "status")) {
         const grant = try grantId(args[2]);
         const t = try db.now(io);
-        try s.check(grant, grant.intent(0, t + 1, 1), t);
+        _ = try s.checkedIntent(grant, 0, t + 1, 1, t);
         try out.writeAll("active\n");
     } else if (eq(u8, cmd, "grant") and args.len == 3 and eq(u8, args[1], "revoke")) {
         const grant = try grantId(args[2]);
@@ -152,7 +152,8 @@ fn run(a: Allocator, io: Io, args: Args, out: *Io.Writer) !void {
     } else if (eq(u8, cmd, "read") and args.len == 2) {
         const grant = try grantId(args[1]);
         const t = try db.now(io);
-        try s.check(grant, db.Grant.B.intent(0, t + 1, 0), t);
+        if (grant != .B) return error.Denied;
+        _ = try s.checkedIntent(.B, 0, t + 1, 0, t);
         try out.writeAll("green\n");
     } else if (eq(u8, cmd, "compact") and args.len == 1) {
         try out.print("archived={d}\n", .{try s.compact()});
