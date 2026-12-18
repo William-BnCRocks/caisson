@@ -1,0 +1,238 @@
+"""Install the two packages outside the checkout and run the same cases on Linux."""
+from contextlib import contextmanager
+import copy
+from email.parser import BytesParser
+import json
+from pathlib import Path
+import select
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+import unittest
+import zipfile
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "companion"))
+sys.path.insert(0, str(ROOT))
+import test_gateway as gateway
+from sdk import build
+
+SPEC = gateway.contract()
+FIXTURE = json.loads((gateway.CONSUMER / "confirmed.json").read_text())
+TOOLS = SPEC["input_properties"]
+DRAFT = SPEC["write"]["arguments"]
+READ = SPEC["read"]["arguments"]
+
+
+def package_consumers(directory):
+    out, app = directory / "packages", directory / "application"
+    app.mkdir()
+    compiler = build.build(out, directory / "build")
+    wheel, = out.glob("*.whl")
+    archive, = out.glob("*.tgz")
+    with zipfile.ZipFile(wheel) as z:
+        meta, = [name for name in z.namelist() if name.endswith(".dist-info/METADATA")]
+        if BytesParser().parsebytes(z.read(meta)).get_all("Requires-Dist") or "caisson_client/py.typed" not in z.namelist():
+            raise AssertionError("unexpected Python dependency or missing type marker")
+    with tarfile.open(archive) as tar:
+        package = json.load(tar.extractfile("package/package.json"))
+        if any(package.get(k) for k in ("dependencies", "optionalDependencies", "peerDependencies", "scripts")):
+            raise AssertionError("unexpected npm dependency or lifecycle script")
+
+    # No index access is permitted when installing either consumer.
+    build.run(sys.executable, "-I", "-m", "venv", "--without-pip", "venv", cwd=app)
+    python = app / "venv/bin/python"
+    build.run(sys.executable, "-I", "-m", "pip", "--python", python, "install",
+              "--no-index", "--no-deps", wheel, cwd=app)
+    (app / "package.json").write_text('{"private":true,"type":"module"}')
+    build.run("npm", "install", "--offline", "--ignore-scripts", "--no-audit", "--no-fund", archive, cwd=app)
+    for source in (ROOT / "sdk/tests").iterdir():
+        if source.is_file():
+            shutil.copyfile(source, app / source.name)
+    build.run("node", compiler, "--strict", "--noEmit", "--module", "nodenext",
+              "--target", "es2022", "consumer.mts", cwd=app)
+    return app, {"Python": [python, "-I", "python_host.py"], "TypeScript": ["node", "node_host.mjs"]}
+
+
+@contextmanager
+def isolated_gateway():
+    case = gateway.Remote()
+    try:
+        case.setUp()
+        yield case
+    finally:
+        case.doCleanups()
+
+
+def tool(data, *, error=False):
+    return {"result": {"structuredContent": data, "isError": error}}
+
+
+def failure(reason, code=None):
+    return {"error": reason, "code": code}
+
+
+def report(data):
+    return {"ok": {"reported": data, "verified": False}}
+
+
+class Clients(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        tmp = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(tmp.cleanup)
+        cls.app, cls.consumers = package_consumers(Path(tmp.name))
+
+    def invoke(self, name, args, reply):
+        """Run one SDK method. The host alone can issue the actual HTTPS call."""
+        operation = {"name": name, "arguments": args}
+        with subprocess.Popen(self.command, text=True, cwd=self.app, stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
+            try:
+                proc.stdin.write(json.dumps(operation) + "\n")
+                proc.stdin.flush()
+                self.assertTrue(select.select([proc.stdout], [], [], 10)[0], "consumer timed out")
+                line = proc.stdout.readline()
+                if not line:
+                    _, stderr = proc.communicate(timeout=5)
+                    self.fail(stderr or "consumer stopped before replying")
+                first = json.loads(line)
+                if reply is None:
+                    self.assertEqual({"invalid": True}, first)
+                    data, err = proc.communicate(timeout=5)
+                    self.assertEqual("", data)
+                    answer = first
+                else:
+                    self.assertEqual({"call": operation}, first)
+                    wire = reply(name, args) if callable(reply) else reply
+                    data, err = proc.communicate(json.dumps(wire) + "\n", timeout=10)
+                    # More than one tool call is a retry, including on disconnect.
+                    self.assertEqual(1, len(data.splitlines()), err)
+                    answer = json.loads(data)
+                self.assertEqual(0, proc.returncode, err)
+                self.assertNotIn("private host context", err + data)
+                return answer
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.communicate()
+
+    def test_shared_contract(self):
+        for language, self.command in self.consumers.items():
+            with self.subTest(language=language):
+                for amount in (False, True, 0, 1.5, 65536, "30"):
+                    self.invoke("propose_effect", {**DRAFT, "estimate_minutes": amount}, None)
+                for args in ({"project": "lime"}, {**READ, "extra": 1}, {}):
+                    self.invoke("project_status", args, None)
+                for invalid in ("", "0", "01", "1\n", "1" * 17, 17, None):
+                    self.invoke("commit_effect", {"request": invalid}, None)
+                for minutes in (1, 65535):
+                    self.assertEqual({"ok": FIXTURE["proposal"]},
+                                     self.invoke("propose_effect", {**DRAFT, "estimate_minutes": minutes},
+                                                 tool(FIXTURE["proposal"])))
+                request, result = {"request": FIXTURE["proposal"]["request"]}, FIXTURE["result"]
+                self.assertEqual(report(result), self.invoke("commit_effect", request, tool(result)))
+                self.assertEqual(failure("invalid_response"),
+                                 self.invoke("get_status", {"request": "17"}, tool(result)))
+                self.assertEqual(failure("invalid_response"),
+                                 self.invoke("propose_effect", DRAFT, tool({"request": 17, "status": "needs_approval"})))
+                self.assertEqual(failure("invalid_response"),
+                                 self.invoke("project_status", READ, {"result": {"isError": 0, "structuredContent": SPEC["read_result"]}}))
+                self.assertEqual(failure("transport"), self.invoke("project_status", READ, {"disconnect": True}))
+                self.assertEqual(failure("rpc_error", -32603),
+                                 self.invoke("get_status", request, {"error": {"code": -32603}}))
+                self.assertEqual(failure("uncertain", -32603),
+                                 self.invoke("commit_effect", request, {"error": {"code": -32603}}))
+                for response in ({"disconnect": True}, {"result": {}}, tool(result, error=True),
+                                 tool({**request, "status": "confirmed"}), tool({**result, "request": "17"})):
+                    self.assertEqual(failure("uncertain"), self.invoke("commit_effect", request, response))
+                # Only the independent verifier can authenticate a signed record.
+                altered = copy.deepcopy(result)
+                altered["receipts"]["outcome"]["signature"][0] ^= 1
+                answer = self.invoke("get_status", request, tool(altered))
+                self.assertEqual(report(altered), answer)
+                bad = {**FIXTURE, "result": answer["ok"]["reported"]}
+                self.assertEqual((1, ""), gateway.check_trace(SPEC["sample_public_key"], bad))
+
+    def test_loopback(self):
+        for language, self.command in self.consumers.items():
+            with self.subTest(language=language), isolated_gateway() as host:
+                self.workflow(host)
+
+    def workflow(self, host):
+        login = host.login()
+
+        def call(name, args, session=login):
+            return self.invoke(name, args, lambda tool_name, fields: host.call(session, tool_name, **fields))
+
+        def propose():
+            proposal = call("propose_effect", DRAFT)["ok"]
+            self.assertEqual("needs_approval", proposal["status"])
+            return proposal
+
+        def check(proposal, preview, reply, expected):
+            self.assertIs(reply["ok"]["verified"], False)
+            trace = dict(operation=SPEC["write"], proposal=proposal, preview=preview,
+                         result=reply["ok"]["reported"])
+            self.assertEqual(expected, gateway.check_trace(host.key, trace))
+
+        self.assertCountEqual(TOOLS, call("list_capabilities", {})["ok"]["operations"])
+        self.assertEqual({"ok": SPEC["read_result"]}, call("project_status", READ))
+        read_only = host.login("project.read")
+        self.assertCountEqual(["list_capabilities", "project_status"],
+                              call("list_capabilities", {}, read_only)["ok"]["operations"])
+        self.assertEqual(failure("unavailable", -32602), call("propose_effect", DRAFT, read_only))
+
+        proposal = propose()
+        rid = proposal["request"]
+        req = {"request": rid}
+        self.assertEqual(report(proposal), call("get_status", req))
+        self.assertEqual(failure("needs_approval"), call("commit_effect", req))
+        self.assertEqual(failure("denied"), call("get_status", req, host.login()))
+        preview = host.cli(gateway.EXE, "review", rid, answer="approve once\n").splitlines()[0]
+        self.assertEqual(report({**req, "status": "approved"}), call("get_status", req))
+        done = call("commit_effect", req)
+        check(proposal, preview, done, (0, "confirmed"))
+        self.assertEqual(done, call("get_status", req))
+
+        denied = propose()["request"]
+        host.cli(gateway.EXE, "review", denied, answer="deny\n")
+        self.assertEqual(failure("denied"), call("commit_effect", {"request": denied}))
+
+        proposal = propose()
+        rid = proposal["request"]
+        req = {"request": rid}
+        preview = host.cli(gateway.EXE, "review", rid, answer="approve once\n").splitlines()[0]
+        ledger = host.root / "pilot-state/authority.json"
+        offline = ledger.with_suffix(".offline")
+        ledger.rename(offline)
+        try:
+            self.assertEqual(failure("paused"), call("project_status", READ))
+            self.assertEqual(failure("uncertain"), call("commit_effect", req))
+        finally:
+            offline.rename(ledger)
+        # Simulate an upstream acknowledgment lost by the synthetic executor.
+        host.cli(gateway.EXE, "commit", rid, "--lose-ack")
+        pending = call("get_status", req)
+        check(proposal, preview, pending, (2, "uncertain"))
+        host.cli(gateway.EXE, "reconcile", rid)
+        final = call("get_status", req)
+        check(proposal, preview, final, (0, "confirmed"))
+        self.assertEqual(pending["ok"]["reported"]["receipts"]["commitment"],
+                         final["ok"]["reported"]["receipts"]["commitment"])
+
+        revoked = propose()["request"]
+        host.cli(gateway.EXE, "review", revoked, answer="approve once\n")
+        host.cli(gateway.EXE, "grant", "revoke", "A")
+        self.assertCountEqual(SPEC["controls"]["after_write_revocation"]["tools"],
+                              call("list_capabilities", {})["ok"]["operations"])
+        self.assertEqual(failure("unavailable", -32602), call("commit_effect", {"request": revoked}))
+        self.assertEqual({"ok": SPEC["read_result"]}, call("project_status", READ))
+        self.assertEqual(2, len(list((host.root / "pilot-state").glob("draft-*"))))
+
+
+if __name__ == "__main__":
+    gateway.EXE = Path(sys.argv.pop(1)).resolve(strict=True)
+    unittest.main(verbosity=2)

@@ -28,6 +28,18 @@ jobs:
           python3 companion/test_gateway.py "$RUNNER_TEMP/caisson"
           python3 companion/test_registration.py "$RUNNER_TEMP/caisson"
           python3 tools/public_deps.py default
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Generate, package and test both SDKs as external consumers
+        run: |
+          python3 -I tools/generate_clients.py --check
+          python3 -m pip install --no-deps --only-binary=:all: --require-hashes -r sdk/build-requirements.txt
+          python3 -I tools/test_sdk.py "$RUNNER_TEMP/caisson"
+          python3 tools/public_deps.py default
 
   audit:
     runs-on: ubuntu-latest

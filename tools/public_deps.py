@@ -1,4 +1,4 @@
-"""Fail closed on changes to the reviewed Zig package graph (Python 3.9+)."""
+"""Check the reviewed Zig graph and SDK manifests (Python 3.9+)."""
 import argparse
 import hashlib
 import os
@@ -10,6 +10,19 @@ from pathlib import Path
 MANIFESTS = {
     "build.zig.zon": "211e83b7f7bcc53cad89d6feb0c1ea53ad45aee6d403bc1c112f594019bab134",
     "examples/consumer_smoke/build.zig.zon": "644167799a4ef07a88a45791abf08940c654a48f94718b261c7ec82a068e0774",
+    # SDK builds use only flit_core and TypeScript. Neither ships a runtime dependency.
+    "sdk/build-requirements.txt": "a00091e8ad959114008465bfa6a2198dade3e7af6d925ec817ee3d1a96d36d69",
+    "sdk/compiler/package-lock.json": "461300dd66fde90094b5442f87e751ee5b6b3601e8f85aef0baf83cd2693d2cc",
+    "sdk/compiler/package.json": "39cbc45c6f5ca71c6a1bddad15b7e4892729a6cdd83b18d68b3e0b8048588d10",
+    "sdk/python/pyproject.toml": "894f4d1753102220df3603abd32af42aeef126e54182db192767a75fb46d8049",
+    "sdk/typescript/package.json": "cda061dff035c1aab553be3f41bb8821f7d48944dfe5a31180e430b04e4f864e",
+    "sdk/typescript/tsconfig.json": "64a1a89c5f578fdf6d30244245a99b3d56ed69115b672788d70e11e1fa8f1de7",
+}
+
+SDK_MANIFESTS = {
+    "pyproject.toml", "setup.py", "setup.cfg", "Pipfile", "Pipfile.lock", "uv.lock", "poetry.lock",
+    "package.json", "package-lock.json", "npm-shrinkwrap.json", "tsconfig.json", ".npmrc",
+    "yarn.lock", "pnpm-lock.yaml",
 }
 
 # Zig verifies the content IDs in the pinned manifests. Check the actual resolved
@@ -47,7 +60,10 @@ def verify(root, profile):
     for path in entries(root):
         relative = path.relative_to(root)
         # Exclusions apply only to manifests. Inspect package trees everywhere.
-        if path.name == "build.zig.zon" and MANIFEST_EXCLUSIONS.isdisjoint(relative.parts):
+        sdk_file = relative.parts[0] == "sdk" and (
+            path.name in SDK_MANIFESTS or path.name.endswith("requirements.txt")
+        )
+        if sdk_file or (path.name == "build.zig.zon" and MANIFEST_EXCLUSIONS.isdisjoint(relative.parts)):
             manifests[relative.as_posix()] = hashlib.sha256(path.read_bytes()).hexdigest()
         if path.name == "zig-pkg" and not path.is_dir():
             raise SystemExit(f"Expected package directory: {path}")
@@ -60,7 +76,7 @@ def verify(root, profile):
             raise SystemExit(f"Unreviewed or missing package manifest: {name}")
     if resolved != PROFILES[profile]:
         raise SystemExit(f"Unexpected {profile} package graph difference: {sorted(resolved ^ PROFILES[profile])}")
-    print(f"Reviewed {profile} graph: {len(manifests)} manifests, {len(resolved)} external packages")
+    print(f"Reviewed {profile} graph: {len(manifests)} manifests, {len(resolved)} external Zig packages")
 
 
 if __name__ == "__main__":

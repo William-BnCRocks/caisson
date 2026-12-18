@@ -1,0 +1,16 @@
+{
+  "name": "@caisson/client",
+  "version": "0.1.0-dev.1",
+  "private": true,
+  "description": "Typed caller for the Caisson companion's v1 tracker example",
+  "license": "MIT",
+  "type": "module",
+  "files": ["dist"],
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "types": "./dist/index.d.ts"
+}

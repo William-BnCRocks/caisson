@@ -32,6 +32,26 @@ class PackagePolicy(unittest.TestCase):
         with self.assertRaisesRegex(SystemExit, "manifest"):
             gate.verify(self.root, "default")
 
+    def test_sdk_build_inputs(self):
+        for name in (path for path in gate.MANIFESTS if path.startswith("sdk/")):
+            with self.subTest(name=name):
+                path = self.root / name
+                original = path.read_bytes()
+                path.write_bytes(original + b" ")
+                with self.assertRaisesRegex(SystemExit, "manifest"):
+                    gate.verify(self.root, "default")
+                path.write_bytes(original)
+
+    def test_unexpected_sdk_dependency_sources(self):
+        extra = self.root / "sdk" / "additional"
+        extra.mkdir()
+        for name in ("pyproject.toml", "requirements.txt", "package.json", ".npmrc", "npm-shrinkwrap.json"):
+            with self.subTest(name=name):
+                (extra / name).touch()
+                with self.assertRaisesRegex(SystemExit, "manifest"):
+                    gate.verify(self.root, "default")
+                (extra / name).unlink()
+
     def test_unreadable_subtree_fails_closed(self):
         blocked = self.root / "examples" / "unreadable"
         (blocked / "zig-pkg" / "unreviewed").mkdir(parents=True)

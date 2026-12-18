@@ -1,0 +1,14 @@
+[build-system]
+requires = ["flit_core==3.12.0"]
+build-backend = "flit_core.buildapi"
+
+[project]
+name = "caisson-client"
+version = "0.1.0.dev1"
+description = "Typed caller for the Caisson companion's v1 tracker example"
+requires-python = ">=3.11"
+license = "MIT"
+dependencies = []
+
+[tool.flit.module]
+name = "caisson_client"
