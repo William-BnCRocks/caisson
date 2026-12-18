@@ -15,6 +15,10 @@ only. The mock does not contact `tracker.temp.zone`.
 
 ## Follow one operation
 
+The [Python and TypeScript clients](../../sdk/README.md) wrap these tool calls
+for an existing authenticated MCP session. Use their `reported` object as the
+trace's `result`. Verify the signed record separately.
+
 1. Read `tools/list` for this login. The five tool input schemas in the example
    are closed objects with all listed properties required. The read uses grant
    B. The private draft uses A. When A is revoked, rediscovery leaves the read
