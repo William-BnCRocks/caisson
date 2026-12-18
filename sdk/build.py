@@ -1,5 +1,6 @@
 """Build local SDK packages from a clean source copy. No registry publication."""
 from importlib.metadata import version
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -9,8 +10,8 @@ import tempfile
 SDK = Path(__file__).resolve().parent
 
 
-def run(*args, cwd):
-    subprocess.run(args, cwd=cwd, check=True, timeout=120)
+def run(*args, cwd, env=None):
+    subprocess.run(args, cwd=cwd, env=env, check=True, timeout=120)
 
 
 def build(out, scratch):
@@ -37,8 +38,12 @@ def build(out, scratch):
     tsc = scratch / "compiler/node_modules/typescript/bin/tsc"
     run("node", tsc, "-p", "tsconfig.json", cwd=scratch / "typescript")
     run(npm, "pack", "--offline", "--ignore-scripts", "--pack-destination", out, cwd=scratch / "typescript")
+    # File mtimes vary across checkouts. Use the ZIP epoch unless the caller
+    # supplies the release timestamp.
+    env = os.environ.copy()
+    env.setdefault("SOURCE_DATE_EPOCH", "315532800")
     run(sys.executable, "-I", "-m", "pip", "wheel", "--no-build-isolation", "--no-deps",
-        "--no-index", "--no-cache-dir", "--wheel-dir", out, ".", cwd=scratch / "python")
+        "--no-index", "--no-cache-dir", "--wheel-dir", out, ".", cwd=scratch / "python", env=env)
     return tsc
 
 

@@ -6,6 +6,16 @@ import sys
 from caisson_client import Caisson, CaissonError
 
 
+class ToolResult:
+    def __init__(self, content):
+        self.content = content
+
+    def model_dump(self, *, by_alias, mode, exclude_none):
+        if self.content is None:
+            raise ValueError("private host context")
+        return self.content
+
+
 async def call_tool(name, arguments):
     print(json.dumps({"call": {"name": name, "arguments": arguments}}), flush=True)
     response = json.loads(input())
@@ -15,6 +25,8 @@ async def call_tool(name, arguments):
         exc = RuntimeError("private host context")
         exc.code = response["error"]["code"]
         raise exc
+    if "serialize" in response:
+        return ToolResult(response["serialize"])
     return response["result"]
 
 

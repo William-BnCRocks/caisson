@@ -18,6 +18,7 @@ sys.path.insert(0, str(ROOT / "companion"))
 sys.path.insert(0, str(ROOT))
 import test_gateway as gateway
 from sdk import build
+from tools import generate_clients
 
 SPEC = gateway.contract()
 FIXTURE = json.loads((gateway.CONSUMER / "confirmed.json").read_text())
@@ -34,10 +35,17 @@ def package_consumers(directory):
     archive, = out.glob("*.tgz")
     with zipfile.ZipFile(wheel) as z:
         meta, = [name for name in z.namelist() if name.endswith(".dist-info/METADATA")]
-        if BytesParser().parsebytes(z.read(meta)).get_all("Requires-Dist") or "caisson_client/py.typed" not in z.namelist():
+        metadata = BytesParser().parsebytes(z.read(meta))
+        if metadata.get_all("Requires-Dist") or "caisson_client/py.typed" not in z.namelist():
             raise AssertionError("unexpected Python dependency or missing type marker")
+        if metadata.get("Name") != "caisson-client" or metadata.get("License-Expression") != "MIT":
+            raise AssertionError("unexpected wheel identity")
+        if not any(name.endswith(".dist-info/licenses/LICENSE") for name in z.namelist()):
+            raise AssertionError("missing wheel license")
     with tarfile.open(archive) as tar:
         package = json.load(tar.extractfile("package/package.json"))
+        if package["name"] != "@caisson/client" or "package/LICENSE" not in tar.getnames():
+            raise AssertionError("unexpected npm identity or missing license")
         if any(package.get(k) for k in ("dependencies", "optionalDependencies", "peerDependencies", "scripts")):
             raise AssertionError("unexpected npm dependency or lifecycle script")
 
@@ -119,6 +127,27 @@ class Clients(unittest.TestCase):
                     proc.kill()
                     proc.communicate()
 
+    def test_generation_guards(self):
+        # Examples, output records and authorization data are outside the generator.
+        self.assertEqual(generate_clients.render(SPEC),
+                         generate_clients.render({"version": 1, "input_properties": TOOLS}))
+        for bad in (True, 1.5, 0, 65536):
+            modified = copy.deepcopy(SPEC)
+            modified["input_properties"]["propose_effect"]["estimate_minutes"]["minimum"] = bad
+            with self.assertRaises(ValueError):
+                generate_clients.render(modified)
+        modified = copy.deepcopy(SPEC)
+        modified["input_properties"]["commit_effect"]["owner"] = {"type": "string"}
+        with self.assertRaises(ValueError):
+            generate_clients.render(modified)
+
+    def test_python_host_serialization(self):
+        self.command = self.consumers["Python"]
+        self.assertEqual({"ok": SPEC["read_result"]},
+                         self.invoke("project_status", READ, {"serialize": tool(SPEC["read_result"])["result"]}))
+        self.assertEqual(failure("uncertain"),
+                         self.invoke("commit_effect", {"request": "17"}, {"serialize": None}))
+
     def test_shared_contract(self):
         for language, self.command in self.consumers.items():
             with self.subTest(language=language):
@@ -128,6 +157,9 @@ class Clients(unittest.TestCase):
                     self.invoke("project_status", args, None)
                 for invalid in ("", "0", "01", "1\n", "1" * 17, 17, None):
                     self.invoke("commit_effect", {"request": invalid}, None)
+                # A syntactically valid wire ID may exceed JavaScript's safe integer range.
+                large = {"request": "9999999999999999", "status": "needs_approval"}
+                self.assertEqual(report(large), self.invoke("get_status", {"request": large["request"]}, tool(large)))
                 for minutes in (1, 65535):
                     self.assertEqual({"ok": FIXTURE["proposal"]},
                                      self.invoke("propose_effect", {**DRAFT, "estimate_minutes": minutes},
@@ -145,6 +177,8 @@ class Clients(unittest.TestCase):
                                  self.invoke("get_status", request, {"error": {"code": -32603}}))
                 self.assertEqual(failure("uncertain", -32603),
                                  self.invoke("commit_effect", request, {"error": {"code": -32603}}))
+                self.assertEqual(failure("unavailable", -32602),
+                                 self.invoke("commit_effect", request, {"result": {"error": {"code": -32602}}}))
                 for response in ({"disconnect": True}, {"result": {}}, tool(result, error=True),
                                  tool({**request, "status": "confirmed"}), tool({**result, "request": "17"})):
                     self.assertEqual(failure("uncertain"), self.invoke("commit_effect", request, response))
@@ -155,6 +189,47 @@ class Clients(unittest.TestCase):
                 self.assertEqual(report(altered), answer)
                 bad = {**FIXTURE, "result": answer["ok"]["reported"]}
                 self.assertEqual((1, ""), gateway.check_trace(SPEC["sample_public_key"], bad))
+
+    def test_interrupted_commit(self):
+        for language, self.command in self.consumers.items():
+            with self.subTest(language=language), isolated_gateway() as host:
+                login = host.login()
+
+                def call(name, args):
+                    return host.call(login, name, **args)
+
+                def approve():
+                    proposal = self.invoke("propose_effect", DRAFT, call)["ok"]
+                    rid = proposal["request"]
+                    preview = host.cli(gateway.EXE, "review", rid, answer="approve once\n").splitlines()[0]
+                    return proposal, preview
+
+                def drop_reply(name, args):
+                    result = call(name, args)["result"]
+                    self.assertFalse(result["isError"])
+                    self.assertEqual("confirmed", result["structuredContent"]["status"])
+                    return {"disconnect": True}
+
+                proposal, preview = approve()
+                req = {"request": proposal["request"]}
+                self.assertEqual(failure("uncertain"), self.invoke("commit_effect", req, drop_reply))
+                status = self.invoke("get_status", req, call)["ok"]["reported"]
+                trace = dict(operation=SPEC["write"], proposal=proposal, preview=preview, result=status)
+                self.assertEqual((0, "confirmed"), gateway.check_trace(host.key, trace))
+
+                # A different approved request loses access to its authority.
+                # Neither uncertain commit may be retried.
+                other, _ = approve()
+                ledger = host.root / "pilot-state/authority.json"
+                offline = ledger.with_suffix(".offline")
+                ledger.rename(offline)
+                try:
+                    self.assertEqual(failure("paused"), self.invoke("project_status", READ, call))
+                    self.assertEqual(failure("uncertain"),
+                                     self.invoke("commit_effect", {"request": other["request"]}, call))
+                finally:
+                    offline.rename(ledger)
+                self.assertEqual(1, len(list((host.root / "pilot-state").glob("draft-*"))))
 
     def test_loopback(self):
         for language, self.command in self.consumers.items():
@@ -205,14 +280,6 @@ class Clients(unittest.TestCase):
         rid = proposal["request"]
         req = {"request": rid}
         preview = host.cli(gateway.EXE, "review", rid, answer="approve once\n").splitlines()[0]
-        ledger = host.root / "pilot-state/authority.json"
-        offline = ledger.with_suffix(".offline")
-        ledger.rename(offline)
-        try:
-            self.assertEqual(failure("paused"), call("project_status", READ))
-            self.assertEqual(failure("uncertain"), call("commit_effect", req))
-        finally:
-            offline.rename(ledger)
         # Simulate an upstream acknowledgment lost by the synthetic executor.
         host.cli(gateway.EXE, "commit", rid, "--lose-ack")
         pending = call("get_status", req)

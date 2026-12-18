@@ -54,6 +54,14 @@ See [the standalone Zig consumer](https://github.com/William-BnCRocks/caisson/tr
 
 CI checks the reviewed package manifests and resolved Zig package IDs in clean builds. The default library, CLI and consumer require no external packages. The optional HTTPS build adds Sluice, ztls and AWS-LC. The optional differential test uses Sinebar. When changing a manifest, review its full dependency graph and update the digest in `tools/public_deps.py` with SHA-256 of the LF checkout. Keep UI dependencies out of headless targets.
 
+### Call the companion from Python or TypeScript
+
+Use the [Python and TypeScript clients](sdk/README.md) with your application's
+authenticated MCP session. The local packages expose five typed calls for the
+synthetic tracker. Read a project, propose a private draft, let the owner
+decide separately, submit once and check the [signed result](examples/service_consumer/README.md).
+Both packages are source previews with no runtime dependencies.
+
 ### Embed Caisson in C or C++ (source preview)
 
 The optional [C header](client/c/caisson.h) exposes four operations on public

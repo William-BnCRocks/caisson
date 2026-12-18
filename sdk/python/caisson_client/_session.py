@@ -64,9 +64,13 @@ def _failure(tool: str, reason: str, code: object = None) -> CaissonError:
 
 def _decode(tool: str, expected: object, result: Any) -> dict[str, Any]:
     # Accept a Python MCP CallToolResult or its JSON representation.
-    if not isinstance(result, dict) and callable(getattr(result, "model_dump", None)):
-        result = result.model_dump(by_alias=True, mode="json", exclude_none=True)
     invalid = _failure(tool, "invalid_response")
+    if not isinstance(result, dict):
+        try:
+            result = result.model_dump(by_alias=True, mode="json", exclude_none=True)
+        except Exception:
+            # A host that cannot serialize the response may already have sent the commit.
+            raise invalid from None
     if not isinstance(result, dict):
         raise invalid
     if "error" in result:
@@ -84,7 +88,8 @@ def _decode(tool: str, expected: object, result: Any) -> dict[str, Any]:
         raise invalid
     if tool == "list_capabilities":
         ops = data.get("operations")
-        if data.get("connection") == "tracker" and isinstance(ops, list) and all(isinstance(s, str) for s in ops):
+        if (data.get("connection") == "tracker" and isinstance(ops, list)
+                and all(isinstance(s, str) for s in ops)):
             return data
     elif tool == "project_status":
         if data.get("project") == expected and status == "green":
