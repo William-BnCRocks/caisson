@@ -213,10 +213,13 @@ class Remote(unittest.TestCase):
             props = spec["input_properties"][tool["name"]]
             schema = tool["inputSchema"]
             self.assertEqual({"type", "required", "properties", "additionalProperties"}, set(schema))
+            self.assertIsInstance(schema["required"], list)
             self.assertCountEqual(props, schema["required"])
             self.assertIs(schema["additionalProperties"], False)
             self.assertEqual("object", schema["type"])
-            self.assertEqual(props, schema["properties"])
+            # Python equates True with 1, but they are distinct JSON schema values.
+            self.assertEqual(json.dumps(props, sort_keys=True),
+                             json.dumps(schema["properties"], sort_keys=True))
         read = spec["read"]
         self.assertEqual({"project": "kiwi", "status": "green"}, spec["read_result"])
         self.assertEqual(spec["read_result"], self.data(token, read["name"], **read["arguments"]))
