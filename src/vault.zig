@@ -714,8 +714,8 @@ test "sealRecordDeterministic and unsealRecordXWing round-trip with content-hash
     };
     defer rec.deinit();
     try rec.setTitle("Gmail Personal");
-    try rec.setUsername("user@example.com");
-    try rec.setUrl("https://mail.google.com");
+    try rec.setUsername("user@temp.zone");
+    try rec.setUrl("https://mail.temp.zone");
     try rec.setTags("email,personal");
     try rec.secret.set("super-secret-password");
     try rec.otp_uri.set("otpauth://totp/Gmail?secret=JBSWY3DPEHPK3PXP");

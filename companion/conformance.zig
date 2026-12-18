@@ -108,7 +108,7 @@ fn runCase(host: Host, op: Op, condition: Condition) !void {
     var service: MockService = .{ .lose_ack = condition == .missing_ack };
     if (op == .write) {
         var preview: [256]u8 = undefined;
-        try std.testing.expectEqualStrings("owner=Ada caller=robin grant=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa request=17 deadline=400 connection=tracker POST tracker.example/projects/kiwi/drafts private draft title=Review estimate=30 minutes", try original.preview(&preview));
+        try std.testing.expectEqualStrings("owner=Ada caller=robin grant=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa request=17 deadline=400 connection=tracker.temp.zone POST tracker.temp.zone/projects/kiwi/drafts private draft title=Review estimate=30 minutes", try original.preview(&preview));
         proposal.approved = condition != .denied;
     } else auth.permitted = condition != .denied;
     try equal(0, service.calls);
@@ -198,7 +198,7 @@ test "approval cannot be transferred or extended" {
     const auth: pilot.Authority = .{ .key = key, .handle = try issue(a, &buf), .current = &store };
     var proposal: pilot.Proposal = .{ .original = a, .approved = true };
     var service: MockService = .{};
-    var edits: [7]pilot.Intent = @splat(a);
+    var edits: [8]pilot.Intent = @splat(a);
     edits[0].owner = .Sam;
     edits[1].caller = .jay;
     edits[2].request += 1;
@@ -206,8 +206,42 @@ test "approval cannot be transferred or extended" {
     edits[4].grant = grant_b;
     edits[5].call.action.draft_issue.title = .Revised;
     edits[6].call.action = .project_status;
+    edits[7].connection = .tracker;
     for (edits) |edited| try equal(pilot.Decision.denied, proposal.commit(edited, 200, auth, &service).decision);
     try equal(0, service.calls);
+}
+
+test "old and current mock handles never authorize the other destination" {
+    const current = try fixture(.gateway, .write);
+    var legacy = current;
+    legacy.connection = .tracker;
+    const store: caisson.revocation.RevocationStore = .{};
+    for ([_]pilot.Intent{ current, legacy }, [_]pilot.Intent{ legacy, current }) |bound, other| {
+        var buf: [cap.MAX_HANDLE_LEN]u8 = undefined;
+        const auth: pilot.Authority = .{ .key = key, .handle = try issue(bound, &buf), .current = &store };
+        try expect(pilot.Proposal.checkGrant(bound, 200, auth) == null);
+        try equal(pilot.Decision.denied, pilot.Proposal.checkGrant(other, 200, auth).?.decision);
+    }
+}
+
+test "owner status distinguishes expired grants from saved revocations" {
+    const db = @import("store.zig");
+    // Status uses just the signed state and the capability key, with no I/O.
+    var store: db.Store = undefined;
+    store.capability_key = key;
+    store.state = .{ .grants = undefined };
+    for (std.enums.values(db.Grant)) |grant| {
+        const access = &store.state.grants[@backingInt(grant)];
+        access.* = .{ .token = undefined };
+        _ = try issue(grant.intent(0, 400, 1), &access.token);
+    }
+    for (std.enums.values(db.Grant)) |grant| {
+        try store.grantStatus(grant, 699);
+        try std.testing.expectError(error.Expired, store.grantStatus(grant, 700));
+        store.state.grants[@backingInt(grant)].revoked = true;
+        try std.testing.expectError(error.Revoked, store.grantStatus(grant, 699));
+        try std.testing.expectError(error.Revoked, store.grantStatus(grant, 700));
+    }
 }
 
 test "a read result cannot confirm a write" {

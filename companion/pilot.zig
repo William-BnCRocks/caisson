@@ -12,7 +12,9 @@ pub const Call = struct { project: Project, action: Action };
 pub const Intent = struct {
     owner: enum { Ada, Sam } = .Ada,
     caller: enum { robin, jay } = .robin,
-    connection: enum { tracker } = .tracker,
+    // The signed connection identifies the mock destination. Keep the old tag
+    // readable so previous approvals and receipts retain their exact target.
+    connection: enum { tracker, @"tracker.temp.zone" } = .@"tracker.temp.zone",
     grant: caisson.revocation.CapsuleId,
     request: u64,
     deadline: u64,
@@ -33,7 +35,10 @@ pub const Intent = struct {
 
     pub fn scope(self: Intent) cap.Scope {
         return .{
-            .host = "tracker.example",
+            .host = switch (self.connection) {
+                .tracker => "tracker.example", // Immutable pre-dev.8 handle scope.
+                .@"tracker.temp.zone" => "tracker.temp.zone",
+            },
             .method_mask = switch (self.call.action) {
                 .project_status => .{ .get = true },
                 .draft_issue => .{ .post = true },

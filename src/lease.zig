@@ -858,7 +858,7 @@ test "Manifest parse/encode round-trip across all 4 lease kinds and external_loc
         \\# Runner capability manifest
         \\runner = runner-ci-01
         \\lease ephemeral_token gh_app_token env=GITHUB_TOKEN ttl=900
-        \\lease brokered_origin service_api env=SERVICE_API_KEY origin=API.Service.Example:443 ttl=1800
+        \\lease brokered_origin service_api env=SERVICE_API_KEY origin=API.Service.Temp.Zone:443 ttl=1800
         \\lease signing_handle git_push_key handle=github-ed25519 ttl=600
         \\lease external_local_only local_runner_login ttl=3600
     ;
@@ -869,7 +869,7 @@ test "Manifest parse/encode round-trip across all 4 lease kinds and external_loc
     try std.testing.expectEqual(@as(usize, 4), m.entry_count);
 
     // Origin normalized to lowercase
-    try std.testing.expectEqualStrings("api.service.example:443", m.entries[1].originSlice());
+    try std.testing.expectEqualStrings("api.service.temp.zone:443", m.entries[1].originSlice());
 
     // First 3 kinds allow vault sync; external_local_only structurally refuses vault sync
     try m.entries[0].assertVaultSyncAllowed();
@@ -907,11 +907,11 @@ test "Manifest rejects malformed origins, forbidden fields, duplicates, and miss
     // Origin with scheme or path rejected
     try std.testing.expectError(
         error.InvalidOrigin,
-        Manifest.parse("runner = r1\nlease brokered_origin k env=KEY origin=https://api.example.com ttl=60\n", &m),
+        Manifest.parse("runner = r1\nlease brokered_origin k env=KEY origin=https://api.temp.zone ttl=60\n", &m),
     );
     try std.testing.expectError(
         error.InvalidOrigin,
-        Manifest.parse("runner = r1\nlease brokered_origin k env=KEY origin=api.example.com/v1 ttl=60\n", &m),
+        Manifest.parse("runner = r1\nlease brokered_origin k env=KEY origin=api.temp.zone/v1 ttl=60\n", &m),
     );
 
     // external_local_only with env or origin rejected
@@ -941,7 +941,7 @@ test "LeaseTable enforces brokered origin binding, signing handle checks, expiry
     const raw =
         \\runner = runner-01
         \\lease ephemeral_token gh_tok env=GITHUB_TOKEN ttl=300
-        \\lease brokered_origin llm_key env=PROVIDER_API_KEY origin=api.example.com ttl=600
+        \\lease brokered_origin llm_key env=PROVIDER_API_KEY origin=api.temp.zone ttl=600
         \\lease signing_handle git_sig handle=ed25519-main ttl=600
         \\lease external_local_only local_cli ttl=600
     ;
@@ -972,11 +972,11 @@ test "LeaseTable enforces brokered origin binding, signing handle checks, expiry
     // Brokered placeholder matches exact origin (case-insensitive) and rejects mismatched origin
     const ph = l1.placeholderSlice().?;
     try std.testing.expectEqualStrings("caisson_ph_000102030405060708090a0b0c0d0e0f", ph);
-    var resolved = try table.resolveBrokeredPlaceholder(ph, "API.EXAMPLE.COM", now + 100);
+    var resolved = try table.resolveBrokeredPlaceholder(ph, "API.TEMP.ZONE", now + 100);
     defer resolved.deinit();
     try std.testing.expectEqualStrings("llm_key", resolved.itemNameSlice());
-    try std.testing.expectError(error.OriginMismatch, table.resolveBrokeredPlaceholder(ph, "evil.example.com", now + 100));
-    try std.testing.expectError(error.LeaseExpired, table.resolveBrokeredPlaceholder(ph, "api.example.com", now + 600));
+    try std.testing.expectError(error.OriginMismatch, table.resolveBrokeredPlaceholder(ph, "evil.temp.zone", now + 100));
+    try std.testing.expectError(error.LeaseExpired, table.resolveBrokeredPlaceholder(ph, "api.temp.zone", now + 600));
 
     // Signing handle verification
     var sig = try table.verifySigningHandle(&id2, "ed25519-main", now + 100);
@@ -992,7 +992,7 @@ test "LeaseTable enforces brokered origin binding, signing handle checks, expiry
     const wiped = try table.revokeRunner("runner-01");
     try std.testing.expectEqual(@as(usize, 4), wiped);
     table.assertInvariants();
-    try std.testing.expectError(error.LeaseNotFound, table.resolveBrokeredPlaceholder(ph, "api.example.com", now + 100));
+    try std.testing.expectError(error.LeaseNotFound, table.resolveBrokeredPlaceholder(ph, "api.temp.zone", now + 100));
     try std.testing.expectError(error.LeaseNotFound, table.verifyActiveLease(&id3, now + 100));
 
     const id_new: [LEASE_ID_LEN]u8 = @splat(0x99);
@@ -1008,7 +1008,7 @@ test "LeaseTable seeded DST chaos driver preserves invariants and error-path ato
     const rng = prng.random();
 
     const runners = [_][]const u8{ "runner-a", "runner-b", "runner-c", "runner-d" };
-    const origins = [_][]const u8{ "api.alpha.example", "api.beta.example", "api.gamma.example" };
+    const origins = [_][]const u8{ "api.alpha.temp.zone", "api.beta.temp.zone", "api.gamma.temp.zone" };
 
     var known_ids: [MAX_LEASES][LEASE_ID_LEN]u8 = @splat(@splat(0));
     var known_phs: [MAX_LEASES][PLACEHOLDER_LEN]u8 = @splat(@splat(0));
@@ -1137,8 +1137,8 @@ test "LeaseTable seeded DST chaos driver preserves invariants and error-path ato
 test "LeaseTable wipes active leases at 64-tombstone boundary and pruneExpired reclaims full-table slots" {
     // 1. Nondecimal port spellings rejected
     var norm_buf: [MAX_ORIGIN_LEN]u8 = undefined;
-    try std.testing.expectError(error.InvalidOrigin, normalizeOrigin("api.example.com:+443", &norm_buf));
-    try std.testing.expectError(error.InvalidOrigin, normalizeOrigin("api.example.com:4_43", &norm_buf));
+    try std.testing.expectError(error.InvalidOrigin, normalizeOrigin("api.temp.zone:+443", &norm_buf));
+    try std.testing.expectError(error.InvalidOrigin, normalizeOrigin("api.temp.zone:4_43", &norm_buf));
 
     // 2. Oversized struct length fields fail closed without trapping
     var bad_entry: ManifestEntry = .{

@@ -220,7 +220,7 @@ test "checkSource rejects forbidden std kernel tokens and allows unrelated field
     try std.testing.expectEqual(@as(usize, 1), try checkSource("src/bad.zig", "pub fn f() void { std.process.exit(1); }\n", true, &w));
 
     w = .fixed(&out_buf);
-    try std.testing.expectEqual(@as(usize, 1), try checkSource("src/bad.zig", "const u = \"https://example.com\"; std.fs.cwd();\n", true, &w));
+    try std.testing.expectEqual(@as(usize, 1), try checkSource("src/bad.zig", "const u = \"https://temp.zone\"; std.fs.cwd();\n", true, &w));
 
     w = .fixed(&out_buf);
     try std.testing.expectEqual(@as(usize, 1), try checkSource("src/bad.zig", "const a = std.heap.page_allocator;\n", true, &w));
@@ -248,5 +248,5 @@ test "checkSource rejects workaround comments across line, container-doc, BOM, a
     try std.testing.expectEqual(@as(usize, 1), try checkSource("src/bad.zig", "const x = @;\n", true, &w));
 
     w = .fixed(&out_buf);
-    try std.testing.expectEqual(@as(usize, 0), try checkSource("src/good.zig", "const u = \"https://hack.example.com\";\n", true, &w));
+    try std.testing.expectEqual(@as(usize, 0), try checkSource("src/good.zig", "const u = \"https://hack.temp.zone\";\n", true, &w));
 }

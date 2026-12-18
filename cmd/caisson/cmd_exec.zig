@@ -1973,18 +1973,18 @@ test "parseExecArgs rejects non-loopback upstream and option-shaped passphrase e
 }
 
 test "parseGitCredentialRequest and formatGitCredentialResponse enforce https and reject injection" {
-    const req = try parseGitCredentialRequest("protocol=https\nhost=Git.Example.COM\nusername=bot\n\n");
-    try std.testing.expectEqualStrings("git.example.com", req.hostSlice());
+    const req = try parseGitCredentialRequest("protocol=https\nhost=Git.Temp.ZONE\nusername=bot\n\n");
+    try std.testing.expectEqualStrings("git.temp.zone", req.hostSlice());
     try std.testing.expectEqualStrings("bot", req.usernameSlice());
 
     var out: [512]u8 = undefined;
     const resp = try formatGitCredentialResponse(&req, "bot", "ghp_ephemeral_token", &out);
     try std.testing.expectEqualStrings(
-        "protocol=https\nhost=git.example.com\nusername=bot\npassword=ghp_ephemeral_token\n\n",
+        "protocol=https\nhost=git.temp.zone\nusername=bot\npassword=ghp_ephemeral_token\n\n",
         resp,
     );
 
-    try std.testing.expectError(error.UnsupportedProtocol, parseGitCredentialRequest("protocol=http\nhost=git.example.com\n"));
+    try std.testing.expectError(error.UnsupportedProtocol, parseGitCredentialRequest("protocol=http\nhost=git.temp.zone\n"));
     try std.testing.expectError(error.InvalidCredentialResponse, formatGitCredentialResponse(&req, "bot\npassword=evil", "tok", &out));
     try std.testing.expectError(error.InvalidCredentialResponse, formatGitCredentialResponse(&req, "bot", "tok\r\n", &out));
 }
@@ -1997,7 +1997,7 @@ test "rewriteBrokeredHttpRequest substitutes bound origin, strips hop-by-hop, an
     defer secrets.deinit();
     var m: caisson.lease.Manifest = .{};
     try caisson.lease.Manifest.parse(
-        "runner=runner-exec-1\nlease brokered_origin api_service env=API_SECRET_KEY origin=api.example.com ttl=60\n",
+        "runner=runner-exec-1\nlease brokered_origin api_service env=API_SECRET_KEY origin=api.temp.zone ttl=60\n",
         &m,
     );
     const lid: [caisson.lease.LEASE_ID_LEN]u8 = @splat(0x21);
@@ -2010,17 +2010,17 @@ test "rewriteBrokeredHttpRequest substitutes bound origin, strips hop-by-hop, an
     var req_buf: [512]u8 = undefined;
     const good_req = try std.fmt.bufPrint(
         &req_buf,
-        "GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1:9999\r\nX-Caisson-Origin: API.EXAMPLE.COM\r\nTE: trailers\r\nUpgrade: h2c\r\nAuthorization: Bearer {s}\r\n\r\n",
+        "GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1:9999\r\nX-Caisson-Origin: API.TEMP.ZONE\r\nTE: trailers\r\nUpgrade: h2c\r\nAuthorization: Bearer {s}\r\n\r\n",
         .{ph},
     );
 
     var out: [1024]u8 = undefined;
     defer caisson.wipe.array(out.len, &out);
     const rw = try rewriteBrokeredHttpRequest(good_req, &table, &secrets, 120, &out);
-    try std.testing.expectEqualStrings("api.example.com", rw.targetOriginSlice());
+    try std.testing.expectEqualStrings("api.temp.zone", rw.targetOriginSlice());
     try std.testing.expectEqual(@as(usize, 1), rw.substituted_count);
     try std.testing.expect(std.mem.indexOf(u8, out[0..rw.wire_len], "Authorization: Bearer sk-real-secret-999\r\n") != null);
-    try std.testing.expect(std.mem.indexOf(u8, out[0..rw.wire_len], "Host: api.example.com\r\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out[0..rw.wire_len], "Host: api.temp.zone\r\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, out[0..rw.wire_len], "X-Caisson-Origin") == null);
     try std.testing.expect(std.mem.indexOf(u8, out[0..rw.wire_len], "TE:") == null);
     try std.testing.expect(std.mem.indexOf(u8, out[0..rw.wire_len], "Upgrade:") == null);
@@ -2029,14 +2029,14 @@ test "rewriteBrokeredHttpRequest substitutes bound origin, strips hop-by-hop, an
     var bad_buf: [512]u8 = undefined;
     const chunked_req = try std.fmt.bufPrint(
         &bad_buf,
-        "POST /v1 HTTP/1.1\r\nX-Caisson-Origin: api.example.com\r\nTransfer-Encoding: chunked\r\nAuthorization: Bearer {s}\r\n\r\n",
+        "POST /v1 HTTP/1.1\r\nX-Caisson-Origin: api.temp.zone\r\nTransfer-Encoding: chunked\r\nAuthorization: Bearer {s}\r\n\r\n",
         .{ph},
     );
     try std.testing.expectError(error.UnsupportedTransferEncoding, rewriteBrokeredHttpRequest(chunked_req, &table, &secrets, 120, &out));
 
     const dup_cl_req = try std.fmt.bufPrint(
         &bad_buf,
-        "POST /v1 HTTP/1.1\r\nX-Caisson-Origin: api.example.com\r\nContent-Length: 0\r\nContent-Length: 0\r\nAuthorization: Bearer {s}\r\n\r\n",
+        "POST /v1 HTTP/1.1\r\nX-Caisson-Origin: api.temp.zone\r\nContent-Length: 0\r\nContent-Length: 0\r\nAuthorization: Bearer {s}\r\n\r\n",
         .{ph},
     );
     try std.testing.expectError(error.DuplicateContentLength, rewriteBrokeredHttpRequest(dup_cl_req, &table, &secrets, 120, &out));
@@ -2044,7 +2044,7 @@ test "rewriteBrokeredHttpRequest substitutes bound origin, strips hop-by-hop, an
     // Wrong origin and expired lease must fail closed
     const evil_req = try std.fmt.bufPrint(
         &bad_buf,
-        "GET /steal HTTP/1.1\r\nHost: 127.0.0.1:9999\r\nX-Caisson-Origin: evil.example.net\r\nAuthorization: Bearer {s}\r\n\r\n",
+        "GET /steal HTTP/1.1\r\nHost: 127.0.0.1:9999\r\nX-Caisson-Origin: evil.temp.zone\r\nAuthorization: Bearer {s}\r\n\r\n",
         .{ph},
     );
     try std.testing.expectError(error.OriginMismatch, rewriteBrokeredHttpRequest(evil_req, &table, &secrets, 120, &out));
@@ -2063,7 +2063,7 @@ test "LoopbackBroker and SshAgentListener handle framing attacks and non-blockin
 
     var m: caisson.lease.Manifest = .{};
     try caisson.lease.Manifest.parse(
-        "runner=runner-live\nlease brokered_origin api_key env=API_TOKEN origin=api.example.com ttl=60\n",
+        "runner=runner-live\nlease brokered_origin api_key env=API_TOKEN origin=api.temp.zone ttl=60\n",
         &m,
     );
     const lid: [caisson.lease.LEASE_ID_LEN]u8 = @splat(0x31);
@@ -2134,7 +2134,7 @@ test "LoopbackBroker and SshAgentListener handle framing attacks and non-blockin
         var wb: [512]u8 = undefined;
         var w = s.writer(io, &wb);
         try w.interface.print(
-            "GET /v1 HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nX-Caisson-Origin: api.example.com\r\nAuthorization: Bearer {s}\r\n\r\n",
+            "GET /v1 HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nX-Caisson-Origin: api.temp.zone\r\nAuthorization: Bearer {s}\r\n\r\n",
             .{ broker.port, ph },
         );
         try w.interface.flush();
@@ -2152,7 +2152,7 @@ test "LoopbackBroker and SshAgentListener handle framing attacks and non-blockin
         var wb: [512]u8 = undefined;
         var w = s.writer(io, &wb);
         try w.interface.print(
-            "GET /steal HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nX-Caisson-Origin: evil.example.net\r\nAuthorization: Bearer {s}\r\n\r\n",
+            "GET /steal HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nX-Caisson-Origin: evil.temp.zone\r\nAuthorization: Bearer {s}\r\n\r\n",
             .{ broker.port, ph },
         );
         try w.interface.flush();
@@ -2169,7 +2169,7 @@ test "LoopbackBroker and SshAgentListener handle framing attacks and non-blockin
         var wb: [512]u8 = undefined;
         var w = s.writer(io, &wb);
         try w.interface.writeAll(
-            "POST /v1 HTTP/1.1\r\nHost: api.example.com\r\nContent-Length: 18446744073709551615\r\n\r\n",
+            "POST /v1 HTTP/1.1\r\nHost: api.temp.zone\r\nContent-Length: 18446744073709551615\r\n\r\n",
         );
         try w.interface.flush();
         var rb: [512]u8 = undefined;
@@ -2185,7 +2185,7 @@ test "LoopbackBroker and SshAgentListener handle framing attacks and non-blockin
         var wb: [512]u8 = undefined;
         var w = s.writer(io, &wb);
         try w.interface.writeAll(
-            "POST /v1 HTTP/1.1\r\nHost: api.example.com\r\nTransfer-Encoding: chunked\r\n\r\n",
+            "POST /v1 HTTP/1.1\r\nHost: api.temp.zone\r\nTransfer-Encoding: chunked\r\n\r\n",
         );
         try w.interface.flush();
         var rb: [512]u8 = undefined;
@@ -2295,7 +2295,7 @@ test "caisson exec and git-credential end-to-end with CSK1 unlock, passphrase st
     try addRecord(gpa, io, vault_dir, index, &recipients, "ephem_tok", .api_token, "", "tok-ephemeral-1");
     try addRecord(gpa, io, vault_dir, index, &recipients, "api_key", .api_token, "", "sk-brokered-secret-42");
     try addRecord(gpa, io, vault_dir, index, &recipients, "deploy_ssh", .ssh_key, "", ssh_seed_hex);
-    try addRecord(gpa, io, vault_dir, index, &recipients, "git:git.example.com", .api_token, "ci-bot", "ghp-git-secret-99");
+    try addRecord(gpa, io, vault_dir, index, &recipients, "git:git.temp.zone", .api_token, "ci-bot", "ghp-git-secret-99");
     try store.saveVaultIndex(gpa, io, vault_dir, index, &recipients, false);
 
     var env_map: std.process.Environ.Map = .init(gpa);
@@ -2312,11 +2312,11 @@ test "caisson exec and git-credential end-to-end with CSK1 unlock, passphrase st
         io,
         &env_map,
         &.{ "caisson", "git-credential", "--dir", vault_dir, "-k", id_path, "--passphrase-env", "TEST_CAISSON_PASS", "get" },
-        "protocol=https\nhost=git.example.com\n\n",
+        "protocol=https\nhost=git.temp.zone\n\n",
         &git_out,
     );
     try std.testing.expectEqualStrings(
-        "protocol=https\nhost=git.example.com\nusername=ci-bot\npassword=ghp-git-secret-99\n\n",
+        "protocol=https\nhost=git.temp.zone\nusername=ci-bot\npassword=ghp-git-secret-99\n\n",
         git_out.buffered(),
     );
 
@@ -2326,7 +2326,7 @@ test "caisson exec and git-credential end-to-end with CSK1 unlock, passphrase st
         io,
         &env_map,
         &.{ "caisson", "git-credential", "get", "--dir", vault_dir, "-k", id_path, "--passphrase-env", "TEST_CAISSON_PASS" },
-        "protocol=https\nhost=git.example.com\nusername=other-user\n\n",
+        "protocol=https\nhost=git.temp.zone\nusername=other-user\n\n",
         &git_out,
     );
     try std.testing.expectEqual(@as(usize, 0), git_out.buffered().len);
@@ -2336,7 +2336,7 @@ test "caisson exec and git-credential end-to-end with CSK1 unlock, passphrase st
     const manifest_text =
         "runner=runner-e2e\n" ++
         "lease ephemeral_token ephem_tok env=EPHEM_TOKEN ttl=60\n" ++
-        "lease brokered_origin api_key env=API_TOKEN origin=api.example.com ttl=60\n" ++
+        "lease brokered_origin api_key env=API_TOKEN origin=api.temp.zone ttl=60\n" ++
         "lease signing_handle deploy_ssh handle=deploy-key ttl=60\n" ++
         "lease external_local_only local_cli ttl=60\n";
     const manifest_path = try std.fs.path.join(gpa, &.{ tmp_path, "manifest.txt" });

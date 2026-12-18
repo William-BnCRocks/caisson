@@ -6,6 +6,29 @@ tracker. The optional [HTTPS gateway](GATEWAY.md) connects MCP clients to
 that same authority through a pre-registered OAuth client. The core CLI and
 library have no dependency on the companion.
 
+## Mock destination compatibility
+
+The tracker is local. The companion never resolves or contacts its example
+host. Starting with `0.1.0-dev.8`, new directories bind the grant and signed
+intent to `tracker.temp.zone`. Existing directories retain their original
+destination, including on renewal.
+
+Use dev.8 or newer for both administration and offline verification of the
+new destination. If an older verifier reports `InvalidEnumTag`, verify the
+original, unmodified bundle with the newer binary and the same pinned public
+key. An unreadable receipt does not justify repeating a write.
+
+Do not downgrade a directory initialized on dev.8. A dev.7 binary cannot
+exercise its grants. With a new-format request in the live snapshot, it
+cannot even load the ledger to revoke a grant. If that happens, stop the
+gateway and reopen the same directory with dev.8. For a write revocation,
+run `./caisson grant revoke A` and wait for the saved acknowledgment
+(`revoked A`). Then run `./caisson grant status A` in a fresh process.
+It must report `Revoked` on stderr and exit with status 1 before you resume
+service. This check reports a saved revocation even after expiry. `Expired`
+alone does not confirm revocation. Substitute B for a read revocation.
+Revoking a gateway login or compacting the ledger cannot replace this step.
+
 ## Run a local approval
 
 From the repository root on Linux, use Zig 0.17.1 and a private temporary
@@ -87,7 +110,7 @@ use disk space until the owner retires this pilot directory.
 
 ## Written expectations for fixture v1
 
-Owner Ada permits caller robin on connection tracker at tracker.example to
+Owner Ada permits caller robin on the mock connection `tracker.temp.zone` to
 read project kiwi's status with grant B or propose one draft with grant A.
 The mock issuer opens both grants at second 100 and expires them at 700
 (exclusive). Request 17 expires at second 400. Normal calls occur at 200.
