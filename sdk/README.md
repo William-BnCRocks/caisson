@@ -95,6 +95,12 @@ Both methods return a report with `verified` set to `false`. Use
 TypeScript. Only an `approved` status is eligible for submission. Each
 commit is explicit. A prior decision can still be revoked.
 
+The clients check the receipt fields, signature byte arrays and request IDs
+before returning a report. A refusal from the gateway contains only a status
+in `structuredContent`. A refusal with extra fields or an incomplete receipt
+makes a commit uncertain. Preserve the original request and check its status.
+These checks do not authenticate a signature.
+
 Treat a reported `confirmed` result as a claim. To check the 30-minute example,
 save a trace with the original `operation`, `proposal`, independently captured
 `preview`, and the exact `reported` object as `result`. Run the

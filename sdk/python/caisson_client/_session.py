@@ -62,6 +62,63 @@ def _failure(tool: str, reason: str, code: object = None) -> CaissonError:
     return CaissonError(reason, code=number)
 
 
+def _fields(value: Any, *keys: str) -> bool:
+    return isinstance(value, dict) and value.keys() == set(keys)
+
+
+def _octets(value: Any, size: int) -> bool:
+    return (isinstance(value, list) and len(value) == size
+            and all(type(n) is int and 0 <= n < 256 for n in value))
+
+
+def _uint(value: Any) -> bool:
+    return type(value) is int and 0 <= value < 2**64
+
+
+def _payload(record: Any) -> Any:
+    if _fields(record, "payload", "signature") and _octets(record["signature"], 64):
+        return record["payload"]
+    return None
+
+
+def _receipt_shape(data: dict[str, Any]) -> bool:
+    # Check the dev.8 wire structure and request identity. Only the independent
+    # verifier authenticates the records and compares them to the owner preview.
+    bundle = data.get("receipts")
+    if not _fields(data, "request", "status", "receipts") or not _fields(bundle, "commitment", "outcome"):
+        return False
+    commit = _payload(bundle["commitment"])
+    if not (_fields(commit, "intent", "approved_at", "committed_at")
+            and _uint(commit["approved_at"]) and _uint(commit["committed_at"])):
+        return False
+    intent = commit["intent"]
+    if not (_fields(intent, "owner", "caller", "connection", "grant", "request", "deadline", "call")
+            and all(isinstance(intent[k], str) for k in ("owner", "caller", "connection"))
+            and _octets(intent["grant"], 16) and _uint(intent["deadline"])
+            and _uint(intent["request"]) and str(intent["request"]) == data["request"]):
+        return False
+    call = intent["call"]
+    if not (_fields(call, "project", "action") and isinstance(call["project"], str)
+            and _fields(call["action"], "draft_issue")):
+        return False
+    draft = call["action"]["draft_issue"]
+    if not (_fields(draft, "title", "minutes") and isinstance(draft["title"], str)
+            and _uint(draft["minutes"]) and draft["minutes"] < 2**16):
+        return False
+    if data["status"] == "uncertain":
+        return bundle["outcome"] is None
+    outcome = _payload(bundle["outcome"])
+    if not (_fields(outcome, "commitment_signature", "observed_at", "evidence")
+            and _octets(outcome["commitment_signature"], 64) and _uint(outcome["observed_at"])):
+        return False
+    evidence = outcome["evidence"]
+    return (_fields(evidence, "request", "project", "title", "private", "estimate_seconds", "draft_id")
+            and _uint(evidence["request"]) and evidence["request"] == intent["request"]
+            and isinstance(evidence["project"], str) and isinstance(evidence["title"], str)
+            and type(evidence["private"]) is bool and _uint(evidence["draft_id"])
+            and _uint(evidence["estimate_seconds"]) and evidence["estimate_seconds"] < 2**32)
+
+
 def _decode(tool: str, expected: object, result: Any) -> dict[str, Any]:
     # Accept a Python MCP CallToolResult or its JSON representation.
     invalid = _failure(tool, "invalid_response")
@@ -83,7 +140,7 @@ def _decode(tool: str, expected: object, result: Any) -> dict[str, Any]:
         raise invalid
     status = data.get("status")
     if result["isError"]:
-        if status in _REFUSALS:
+        if _fields(data, "status") and status in _REFUSALS and not (tool == "commit_effect" and status == "paused"):
             raise CaissonError(status)
         raise invalid
     if tool == "list_capabilities":
@@ -99,12 +156,7 @@ def _decode(tool: str, expected: object, result: Any) -> dict[str, Any]:
             return data
     elif data.get("request") == expected:
         if status in ("confirmed", "uncertain"):
-            bundle = data.get("receipts")
-            if not isinstance(bundle, dict) or not isinstance(bundle.get("commitment"), dict):
-                raise invalid
-            if status == "confirmed" and not isinstance(bundle.get("outcome"), dict):
-                raise invalid
-            if status == "uncertain" and ("outcome" not in bundle or bundle["outcome"] is not None):
+            if not _receipt_shape(data):
                 raise invalid
         elif tool != "get_status" or status not in _DECISIONS or "receipts" in data:
             raise invalid

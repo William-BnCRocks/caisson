@@ -190,6 +190,58 @@ class Clients(unittest.TestCase):
                 bad = {**FIXTURE, "result": answer["ok"]["reported"]}
                 self.assertEqual((1, ""), gateway.check_trace(SPEC["sample_public_key"], bad))
 
+    def test_receipt_structure(self):
+        result = FIXTURE["result"]
+        request = {"request": result["request"]}
+        receipts = result["receipts"]
+        pending = {**result, "status": "uncertain", "receipts": {**receipts, "outcome": None}}
+        for language, self.command in self.consumers.items():
+            with self.subTest(language=language, case="pending"):
+                self.assertEqual(report(pending), self.invoke("get_status", request, tool(pending)))
+                for invalid in (tool({**pending, "status": "confirmed"}),
+                                tool({**result, "status": "uncertain"}),
+                                tool({**pending, "receipts": {"commitment": receipts["commitment"]}})):
+                    self.assertEqual(failure("uncertain"), self.invoke("commit_effect", request, invalid))
+            for path, replacement in (
+                (("commitment",), {}),
+                (("outcome",), {}),
+                (("commitment", "payload"), {}),
+                (("outcome", "payload"), []),
+                (("commitment", "signature"), [0] * 63),
+                (("outcome", "signature"), [0] * 63 + [True]),
+                (("outcome", "payload", "commitment_signature"), [256] * 64),
+                (("commitment", "payload", "intent", "request"), 17),
+                (("commitment", "payload", "intent", "call", "action"), {}),
+                (("commitment", "payload", "approved_at"), True),
+                (("outcome", "payload", "evidence", "request"), 17),
+                (("outcome", "payload", "evidence", "private"), 1),
+            ):
+                with self.subTest(language=language, field=path):
+                    broken = copy.deepcopy(result)
+                    parent = broken["receipts"]
+                    for key in path[:-1]:
+                        parent = parent[key]
+                    parent[path[-1]] = replacement
+                    self.assertEqual(failure("uncertain"), self.invoke("commit_effect", request, tool(broken)))
+                    self.assertEqual(failure("invalid_response"), self.invoke("get_status", request, tool(broken)))
+
+    def test_commit_refusals(self):
+        request = {"request": "17"}
+        for language, self.command in self.consumers.items():
+            with self.subTest(language=language, case="authority unavailable"):
+                paused = tool({"status": "paused"}, error=True)
+                self.assertEqual(failure("paused"), self.invoke("get_status", request, paused))
+                self.assertEqual(failure("uncertain"), self.invoke("commit_effect", request, paused))
+            for status in ("denied", "needs_approval", "expired", "revoked", "consumed", "uncertain"):
+                with self.subTest(language=language, status=status):
+                    self.assertEqual(failure(status),
+                                     self.invoke("commit_effect", request, tool({"status": status}, error=True)))
+            for extra in ({"request": "18"}, request, {"receipts": FIXTURE["result"]["receipts"]}):
+                with self.subTest(language=language, field=extra.get("request", "receipts")):
+                    reply = tool({"status": "denied", **extra}, error=True)
+                    self.assertEqual(failure("uncertain"), self.invoke("commit_effect", request, reply))
+                    self.assertEqual(failure("invalid_response"), self.invoke("get_status", request, reply))
+
     def test_interrupted_commit(self):
         for language, self.command in self.consumers.items():
             with self.subTest(language=language), isolated_gateway() as host:
