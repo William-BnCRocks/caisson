@@ -6,6 +6,26 @@ tracker. The optional [HTTPS gateway](GATEWAY.md) connects MCP clients to
 that same authority through a pre-registered OAuth client. The core CLI and
 library have no dependency on the companion.
 
+## Mock destination compatibility
+
+The tracker is local. The companion never resolves or contacts its example
+host. Starting with `0.1.0-dev.8`, new directories bind the grant and signed
+intent to `tracker.temp.zone`. Existing directories retain their original
+destination, including on renewal.
+
+Use dev.8 or newer for both administration and offline verification of the
+new destination. If an older verifier reports `InvalidEnumTag`, verify the
+original, unmodified bundle with the newer binary and the same pinned public
+key. An unreadable receipt does not justify repeating a write.
+
+Do not downgrade a directory initialized on dev.8. A dev.7 binary cannot
+exercise its grants. With a new-format request in the live snapshot, it
+cannot even load the ledger to revoke a grant. If that happens, stop the
+gateway, reopen the same directory with dev.8, repeat the intended revocation
+and check that `./caisson grant status A` reports `Revoked` for grant A
+before resuming service. Substitute B for a read revocation. Revoking a
+gateway login or compacting the ledger cannot replace this step.
+
 ## Run a local approval
 
 From the repository root on Linux, use Zig 0.17.1 and a private temporary
@@ -93,12 +113,6 @@ The mock issuer opens both grants at second 100 and expires them at 700
 (exclusive). Request 17 expires at second 400. Normal calls occur at 200.
 The read returns only the status. The owner approves the exact write once.
 Approval alone must leave the external service unchanged.
-
-The tracker is local. The companion never resolves or contacts the example
-host. Starting with dev.8, new directories bind the mock grant and signed
-intent to `tracker.temp.zone`. Existing directories retain their original
-destination, including on renewal. Older binaries cannot read a directory
-initialized with the new destination.
 
 | Tool | Input | Observable request | Permitted result |
 | --- | --- | --- | --- |

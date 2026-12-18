@@ -229,6 +229,9 @@ forwards the bearer token to the companion.
 
 Save the returned `structuredContent.receipts` object as compact JSON in
 the supplied field order and run `./caisson verify PINNED_PUBLIC_KEY FILE`.
+For new `tracker.temp.zone` receipts, use a dev.8 or newer verifier, including
+on a separate machine. See [mock destination compatibility](README.md#mock-destination-compatibility)
+before changing the version used for owner commands.
 Check the request ID and expected effect as well as the signature. If a result
 is uncertain, query status. The local owner can run `./caisson reconcile 123`
 to read back the draft. Never repeat the write to resolve uncertainty.
