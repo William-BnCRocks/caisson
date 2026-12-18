@@ -22,6 +22,69 @@ CALLBACK = "https://client.temp.zone/callback"
 VERSION = "2025-11-25"
 FORM = {"Content-Type": "application/x-www-form-urlencoded"}
 DRAFT = {"project": "kiwi", "title": "Review", "estimate_minutes": 30}
+CONSUMER = GATEWAY.parents[1] / "examples" / "service_consumer"
+
+
+def contract():
+    return json.loads((CONSUMER / "v1.json").read_text())
+
+
+def check_trace(key, trace):
+    # Hand the external process only the public trace and a separately pinned key.
+    with tempfile.TemporaryDirectory() as directory:
+        path = Path(directory) / "trace.json"
+        path.write_text(json.dumps(trace, sort_keys=True))
+        checked = subprocess.run([sys.executable, "-I", CONSUMER / "verify.py", key, path],
+                                 cwd=directory, capture_output=True, text=True, timeout=12)
+        if checked.returncode == 1 and not checked.stderr.startswith("verification failed"):
+            raise AssertionError(checked.stderr)
+        return checked.returncode, checked.stdout.strip()
+
+
+class PublicExample(unittest.TestCase):
+    def test_offline_fixture(self):
+        fixture = json.loads((CONSUMER / "confirmed.json").read_text())
+        key = contract()["sample_public_key"]
+        self.assertEqual((0, "confirmed"), check_trace(key, fixture))
+        with tempfile.TemporaryDirectory() as directory:
+            bundle = Path(directory) / "receipts.json"
+            bundle.write_text(json.dumps(fixture["result"]["receipts"], separators=(",", ":")))
+            verified = subprocess.run([EXE, "verify", key, bundle], cwd=directory, check=True,
+                                      capture_output=True, text=True, timeout=12)
+            self.assertEqual("verified confirmed request=9007199254740991", verified.stdout.strip())
+        # The sample must fail with a different pin.
+        self.assertEqual((1, ""), check_trace("01" * 32, fixture))
+        fixture["result"]["receipts"]["outcome"] = None
+        self.assertEqual((1, ""), check_trace(key, fixture))
+        fixture["result"]["status"] = "uncertain"
+        self.assertEqual((2, "uncertain"), check_trace(key, fixture))
+
+    def test_independent_changes_fail(self):
+        raw = (CONSUMER / "confirmed.json").read_text()
+        key = contract()["sample_public_key"]
+        for field, value in (
+            ("operation.arguments.estimate_minutes", 31),
+            ("proposal.request", 9007199254740991),
+            ("result.request", "17"),
+            ("result.receipts.commitment.payload.intent.caller", "jay"),
+            ("result.receipts.commitment.payload.intent.deadline", 199),
+            ("result.receipts.commitment.signature", [0] * 64),
+            ("result.receipts.outcome.payload.commitment_signature", [0] * 64),
+            ("result.receipts.outcome.payload.evidence.private", 1),
+            ("result.receipts.outcome.payload.evidence.estimate_seconds", 31),
+            ("result.receipts.outcome.signature", [0] * 64),
+        ):
+            with self.subTest(field=field):
+                changed = json.loads(raw)
+                obj = changed
+                *prefix, leaf = field.split(".")
+                for part in prefix:
+                    obj = obj[part]
+                obj[leaf] = value
+                self.assertEqual((1, ""), check_trace(key, changed))
+        changed = json.loads(raw)
+        changed["preview"] = changed["preview"].replace("/kiwi/", "/lime/")
+        self.assertEqual((1, ""), check_trace(key, changed))
 
 
 class Remote(unittest.TestCase):
@@ -141,11 +204,27 @@ class Remote(unittest.TestCase):
         auth = json.loads(self.http("/.well-known/oauth-authorization-server")[1])
         self.assertEqual(["S256"], auth["code_challenge_methods_supported"])
         token = self.login()
+        spec = contract()
+        tools = self.rpc(token, "tools/list")["result"]["tools"]
         self.assertEqual({"project_status", "propose_effect", "commit_effect", "get_status",
-                          "list_capabilities"}, self.tools(token))
-        self.assertEqual("green", self.data(token, "project_status", project="kiwi")["status"])
+                          "list_capabilities"}, set(spec["input_properties"]))
+        self.assertCountEqual(spec["input_properties"], [tool["name"] for tool in tools])
+        for tool in tools:
+            props = spec["input_properties"][tool["name"]]
+            schema = tool["inputSchema"]
+            self.assertEqual({"type", "required", "properties", "additionalProperties"}, set(schema))
+            self.assertCountEqual(props, schema["required"])
+            self.assertIs(schema["additionalProperties"], False)
+            self.assertEqual("object", schema["type"])
+            self.assertEqual(props, schema["properties"])
+        read = spec["read"]
+        self.assertEqual({"project": "kiwi", "status": "green"}, spec["read_result"])
+        self.assertEqual(spec["read_result"], self.data(token, read["name"], **read["arguments"]))
         print(f"Automated discovery to first authorized read: {time.monotonic()-start:.2f}s", flush=True)
-        rid = self.data(token, "propose_effect", **DRAFT)["request"]
+        write = spec["write"]
+        self.assertEqual(DRAFT, write["arguments"])
+        proposal = self.data(token, write["name"], **write["arguments"])
+        rid = proposal["request"]
         self.assertEqual("needs_approval", self.data(token, "get_status", request=rid)["status"])
         self.assertTrue(self.call(token, "commit_effect", request=rid)["result"]["isError"])
         preview = self.cli(EXE, "review", rid, answer="approve once\n")
@@ -154,6 +233,9 @@ class Remote(unittest.TestCase):
         result = self.data(token, "commit_effect", request=rid)
         self.assertEqual("confirmed", result["status"])
         self.assertEqual(result, self.data(token, "get_status", request=rid))
+        self.assertEqual((0, "confirmed"), check_trace(self.key, {
+            "operation": write, "proposal": proposal, "preview": preview.splitlines()[0], "result": result,
+        }))
         evidence = result["receipts"]["outcome"]["payload"]["evidence"]
         self.assertEqual(1800, evidence["estimate_seconds"])
         bundle = self.root / "bundle"
@@ -166,6 +248,9 @@ class Remote(unittest.TestCase):
         token = self.login("draft.write")
         denied = self.data(token, "propose_effect", **DRAFT)["request"]
         self.cli(EXE, "review", denied, answer="deny\n")
+        failure = self.call(token, "commit_effect", request=denied)["result"]
+        self.assertTrue(failure["isError"])
+        self.assertEqual(contract()["controls"]["denied_commit"], failure["structuredContent"])
         done = self.data(token, "propose_effect", **DRAFT)["request"]
         self.cli(EXE, "review", done, answer="approve once\n")
         original = self.data(token, "commit_effect", request=done)
@@ -189,7 +274,9 @@ class Remote(unittest.TestCase):
             self.assertTrue(self.call(other, name, request=rid)["result"]["isError"])
         self.cli(EXE, "grant", "revoke", "A")
         self.assertEqual(self.tools(read), self.tools(writer))
-        self.assertIn("error", self.call(writer, "commit_effect", request=rid))
+        revoked = contract()["controls"]["after_write_revocation"]
+        self.assertCountEqual(revoked["tools"], self.tools(writer))
+        self.assertEqual(revoked["commit_error"], self.call(writer, "commit_effect", request=rid)["error"]["code"])
         self.assertEqual("green", self.data(writer, "project_status", project="kiwi")["status"])
         self.assertFalse(list((self.root / "pilot-state").glob("draft-*")))
         self.server.terminate()
@@ -217,13 +304,21 @@ class Remote(unittest.TestCase):
 
     def test_authority_loss_and_reconciliation(self):
         token = self.login()
-        rid = self.data(token, "propose_effect", **DRAFT)["request"]
-        self.cli(EXE, "review", rid, answer="approve once\n")
+        proposal = self.data(token, "propose_effect", **DRAFT)
+        rid = proposal["request"]
+        preview = self.cli(EXE, "review", rid, answer="approve once\n").splitlines()[0]
+        trace = {"operation": {"name": "propose_effect", "arguments": DRAFT},
+                 "proposal": proposal, "preview": preview}
         ledger = self.root / "pilot-state" / "authority.json"
         saved = ledger.with_suffix(".offline")
         ledger.rename(saved)
         self.assertIn("error", self.rpc(token, "tools/list"))
-        self.assertTrue(self.call(token, "commit_effect", request=rid)["result"]["isError"])
+        controls = contract()["controls"]
+        for name, args, expected in (("project_status", {"project": "kiwi"}, controls["offline_read"]),
+                                     ("commit_effect", {"request": rid}, controls["offline_commit"])):
+            failed = self.call(token, name, **args)["result"]
+            self.assertTrue(failed["isError"])
+            self.assertEqual(expected, failed["structuredContent"])
         self.assertFalse(list(ledger.parent.glob("draft-*")))
         saved.rename(ledger)
         # Simulate a lost upstream acknowledgment through the mock executor.
@@ -231,11 +326,13 @@ class Remote(unittest.TestCase):
         pending = self.data(token, "get_status", request=rid)
         self.assertEqual("uncertain", pending["status"])
         self.assertIsNone(pending["receipts"]["outcome"])
+        self.assertEqual((2, "uncertain"), check_trace(self.key, {**trace, "result": pending}))
         self.assertTrue(self.call(token, "commit_effect", request=rid)["result"]["isError"])
         self.cli(EXE, "reconcile", rid)
         final = self.data(token, "get_status", request=rid)
         self.assertEqual("confirmed", final["status"])
         self.assertEqual(pending["receipts"]["commitment"], final["receipts"]["commitment"])
+        self.assertEqual((0, "confirmed"), check_trace(self.key, {**trace, "result": final}))
         self.assertEqual(1, len(list(ledger.parent.glob("draft-*"))))
 
     def test_owner_consent_and_token_resource(self):

@@ -6,6 +6,11 @@ tracker. The optional [HTTPS gateway](GATEWAY.md) connects MCP clients to
 that same authority through a pre-registered OAuth client. The core CLI and
 library have no dependency on the companion.
 
+The [independent service example](../examples/service_consumer/README.md)
+checks a captured MCP proposal, the owner preview and both Ed25519 signatures.
+Run it offline with Python 3.11+ and OpenSSL 3. The gateway tests below use
+the same examples against a temporary HTTPS service.
+
 ## Mock destination compatibility
 
 The tracker is local. The companion never resolves or contacts its example
