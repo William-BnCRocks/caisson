@@ -1,0 +1,60 @@
+{
+  "operation": {
+    "name": "propose_effect",
+    "arguments": {
+      "project": "kiwi",
+      "title": "Review",
+      "estimate_minutes": 30
+    }
+  },
+  "proposal": {
+    "request": "9007199254740991",
+    "status": "needs_approval"
+  },
+  "preview": "owner=Ada caller=robin grant=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa request=9007199254740991 deadline=400 connection=tracker.temp.zone POST tracker.temp.zone/projects/kiwi/drafts private draft title=Review estimate=30 minutes",
+  "result": {
+    "request": "9007199254740991",
+    "status": "confirmed",
+    "receipts": {
+      "commitment": {
+        "payload": {
+          "intent": {
+            "owner": "Ada",
+            "caller": "robin",
+            "connection": "tracker.temp.zone",
+            "grant": [170, 170, 170, 170, 170, 170, 170, 170, 170, 170, 170, 170, 170, 170, 170, 170],
+            "request": 9007199254740991,
+            "deadline": 400,
+            "call": {
+              "project": "kiwi",
+              "action": {
+                "draft_issue": {
+                  "title": "Review",
+                  "minutes": 30
+                }
+              }
+            }
+          },
+          "approved_at": 200,
+          "committed_at": 201
+        },
+        "signature": [166, 3, 73, 71, 244, 223, 64, 117, 12, 1, 141, 34, 119, 62, 17, 113, 35, 165, 130, 239, 138, 30, 5, 122, 128, 128, 12, 151, 100, 95, 0, 56, 65, 1, 113, 6, 211, 14, 158, 49, 112, 212, 153, 234, 183, 78, 190, 147, 159, 152, 128, 123, 3, 188, 120, 185, 145, 223, 16, 239, 143, 78, 26, 0]
+      },
+      "outcome": {
+        "payload": {
+          "commitment_signature": [166, 3, 73, 71, 244, 223, 64, 117, 12, 1, 141, 34, 119, 62, 17, 113, 35, 165, 130, 239, 138, 30, 5, 122, 128, 128, 12, 151, 100, 95, 0, 56, 65, 1, 113, 6, 211, 14, 158, 49, 112, 212, 153, 234, 183, 78, 190, 147, 159, 152, 128, 123, 3, 188, 120, 185, 145, 223, 16, 239, 143, 78, 26, 0],
+          "observed_at": 202,
+          "evidence": {
+            "request": 9007199254740991,
+            "project": "kiwi",
+            "title": "Review",
+            "private": true,
+            "estimate_seconds": 1800,
+            "draft_id": 9007199254740991
+          }
+        },
+        "signature": [46, 93, 55, 147, 89, 86, 4, 118, 172, 107, 177, 34, 4, 104, 9, 65, 241, 22, 133, 26, 85, 52, 166, 87, 214, 24, 155, 120, 92, 248, 238, 150, 3, 236, 147, 5, 171, 15, 55, 231, 35, 224, 252, 106, 94, 79, 65, 146, 92, 125, 168, 13, 121, 244, 5, 134, 186, 148, 68, 56, 35, 45, 149, 6]
+      }
+    }
+  }
+}

@@ -1,0 +1,31 @@
+{
+  "version": 1,
+  "owner": "Ada",
+  "caller": "robin",
+  "connection": "tracker.temp.zone",
+  "grant": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "read": {"name": "project_status", "arguments": {"project": "kiwi"}},
+  "read_result": {"project": "kiwi", "status": "green"},
+  "write": {
+    "name": "propose_effect",
+    "arguments": {"project": "kiwi", "title": "Review", "estimate_minutes": 30}
+  },
+  "input_properties": {
+    "list_capabilities": {},
+    "project_status": {"project": {"type": "string", "enum": ["kiwi"]}},
+    "propose_effect": {
+      "project": {"type": "string", "enum": ["kiwi"]},
+      "title": {"type": "string", "enum": ["Review"]},
+      "estimate_minutes": {"type": "integer", "minimum": 1, "maximum": 65535}
+    },
+    "commit_effect": {"request": {"type": "string", "pattern": "^[1-9][0-9]{0,15}$"}},
+    "get_status": {"request": {"type": "string", "pattern": "^[1-9][0-9]{0,15}$"}}
+  },
+  "controls": {
+    "denied_commit": {"status": "denied"},
+    "offline_read": {"status": "paused"},
+    "offline_commit": {"status": "uncertain"},
+    "after_write_revocation": {"tools": ["list_capabilities", "project_status"], "commit_error": -32602}
+  },
+  "sample_public_key": "d7083c1fbc85c0d91f3fecd8273bbe46fe0754341ec9f7c2673df6843b002535"
+}
