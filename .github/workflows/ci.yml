@@ -46,6 +46,24 @@ jobs:
           python3 -B tools/test_public_deps.py
           zig build audit -j2 --summary all
           python3 tools/public_deps.py default
+      - name: Link external C and C++ consumers against the installed archive
+        run: |
+          for mode in Debug ReleaseSafe; do
+            prefix="$RUNNER_TEMP/caisson-c-$mode"
+            zig build c-abi -j2 -Doptimize="$mode" --prefix "$prefix"
+            (
+              cd "$RUNNER_TEMP"
+              cc -std=c11 -Wall -Wextra -Wpedantic -Werror -I"$prefix/include" \
+                "$GITHUB_WORKSPACE/examples/c_consumer/main.c" "$prefix/lib/libcaisson.a" -o vault-address
+              c++ -std=c++17 -Wall -Wextra -Wpedantic -Werror -I"$prefix/include" \
+                "$GITHUB_WORKSPACE/examples/c_consumer/contract.cpp" "$prefix/lib/libcaisson.a" -o contract
+              for app in vault-address contract; do
+                readelf -W -l "$app" | grep GNU_STACK | grep ' RW '
+                "./$app"
+              done
+            )
+          done
+          python3 tools/public_deps.py default
       - name: Verify optional Sluice HTTPS transport (-Dhttps=true)
         run: |
           zig build -Dhttps=true test-client test-cli -j2 --summary all
