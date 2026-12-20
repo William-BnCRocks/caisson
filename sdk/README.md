@@ -38,16 +38,36 @@ python3 -m venv "$work/build"
 
 The build writes a wheel and a tarball into the empty output directory.
 The wheel uses `SOURCE_DATE_EPOCH` when supplied and the ZIP epoch otherwise.
-In the same shell, use one of these commands in your application's environment.
-Use an activated Python virtual environment or a clean Node project.
-Restore any other npm dependencies [before going offline](releases/0.1.0.md#javascript-and-typescript).
-These commands install the local files without consulting a registry.
+In the same shell, change to the application directory. For Python, activate
+its virtual environment and install the local wheel.
 
 ```sh
-# Python
 python3 -m pip install --force-reinstall --no-index --no-deps "$work"/packages/caisson_client-*.whl
-# TypeScript or JavaScript (ES modules)
-npm install --offline --ignore-scripts --no-audit --no-fund "$work"/packages/caisson-client-*.tgz
+```
+
+For JavaScript or TypeScript, start in a clean standalone npm project.
+[Restore the project's other dependencies](releases/0.1.0.md#javascript-and-typescript)
+first. Use a fresh copy without an existing Caisson installation or tarball.
+npm records the tarball location in the project. Copy it out of the temporary
+build directory and commit the copy under `vendor/` along with `package.json`
+and `package-lock.json`.
+
+```sh
+(
+  set -eu
+  test -f package.json
+  test ! -L node_modules && test ! -L vendor || exit 1
+  test ! -e node_modules/caisson-client
+  test ! -L node_modules/caisson-client
+  set -- "$work"/packages/caisson-client-*.tgz
+  test "$#" -eq 1 && test -f "$1" || exit 1
+  file=${1##*/}
+  mkdir -p vendor
+  test ! -e "vendor/$file"
+  test ! -L "vendor/$file"
+  cp "$1" "vendor/$file"
+  npm install --save --offline --ignore-scripts --no-audit --no-fund "./vendor/$file"
+)
 ```
 
 ## Read and propose
