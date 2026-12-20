@@ -4,9 +4,8 @@ Call the five tools in Caisson's synthetic tracker example from an authenticated
 MCP session. This ES module includes TypeScript declarations and has no runtime
 dependencies. Your application supplies the MCP host and login.
 
-```sh
-npm install --save-exact caisson-client@0.1.0
-```
+Follow the [verified install for caisson-client 0.1.0](https://github.com/William-BnCRocks/caisson/blob/main/sdk/releases/0.1.0.md#javascript-and-typescript).
+It checks the archive against the release digest and installs that same file.
 
 ```js
 import { Caisson } from "caisson-client";

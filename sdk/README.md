@@ -18,18 +18,9 @@ The two distributions share the name `caisson-client`. Python imports
 `caisson-client`. When upgrading from the local preview, replace imports of
 `@caisson/client` and remove the old local dependency. Use a clean environment.
 
-For a published release, check that the registry links back to
-[William-BnCRocks/caisson](https://github.com/William-BnCRocks/caisson)
-and compare the downloaded archive with the SHA-256 in the corresponding
-main CI run. If the version is unavailable, use the local build below.
-
-```sh
-# Python 3.11+
-python3 -m pip install caisson-client==0.1.0
-
-# JavaScript or TypeScript, tested on Node.js 24
-npm install --save-exact caisson-client@0.1.0
-```
+Follow the [verified installation instructions for 0.1.0](releases/0.1.0.md).
+They download one package, check its SHA-256 against the reviewed release and
+install that file offline. If that version is unavailable, build locally.
 
 ## Build and install locally
 
@@ -169,33 +160,43 @@ zig build-exe --dep caisson -Mroot=companion/main.zig -Mcaisson=src/root.zig -OR
 
 ## Release checks for maintainers
 
-Use a successful push of the reviewed commit to `main`. The companion job
-retains the two tested files in `sdk-<commit>-<run attempt>` together with
-`SHA256SUMS`. Verify the commit, compare both hashes to an independent build,
-then check fresh installs and the signed example. Never replace an existing
-version or publish from a pull request. Change both package versions together
-for a new release and update the reviewed manifest hashes.
+Use one release coordinator for both registries. Change both versions
+together for new releases, update the reviewed manifest hashes and add a
+versioned install guide with the two independent archive digests. Preserve
+older guides. The companion job retains the tested files in
+`sdk-<commit>-<run attempt>` with `SHA256SUMS`. The release policy requires
+the entire main push CI run to succeed, including SDK retention, before any
+CLI or SDK publication. Re-run the full CI workflow if artifact retention
+fails. A partial rerun may lack the SDK archive for the new attempt.
 
-Run [the verification workflow](../.github/workflows/publish-sdk.yml) on
-`main` with the CI run ID, SDK version and both reviewed SHA-256 values.
-Leave publication off for the first run. The publishing job requires a
-`pypi` environment restricted to the main branch. Configure the PyPI
-[trusted publisher](https://docs.pypi.org/trusted-publishers/) for this
-repository, `publish-sdk.yml` and that environment. For an approved upload,
-repeat the same inputs with publication enabled. Only the verified wheel
-goes to PyPI.
-
-For npm, confirm the registry account with `npm whoami` and check the package
-name and current owners before publication. In the verified artifact
-directory, run the following with the approved version. Use the original
-tarball throughout.
+1. Check the reviewed commit is still `main`. Compare both CI files against
+   an independent build and the versioned guide. Test fresh installs and the
+   signed example. Keep this approved pair until both public copies match.
+2. Confirm both registry identities, package names and version availability.
+   Check the npm account with `npm whoami --registry=https://registry.npmjs.org/`.
+   Configure the PyPI [trusted publisher](https://docs.pypi.org/trusted-publishers/)
+   for this repository, `publish-sdk.yml` and the main-only `pypi` environment.
+3. Run [the SDK workflow](../.github/workflows/publish-sdk.yml) on `main`
+   with the CI run ID, version and independently verified hashes. Keep
+   publication off for the first run. After approval, use the same inputs
+   with publication enabled to upload the wheel first. Download it and verify
+   its hash and publisher before continuing.
+4. From the verified CI artifact directory, publish the retained npm file.
+   For version 0.1.0 use the commands below. Re-download and verify both
+   public files and try both clean installs before announcing the release.
 
 ```sh
-sha256sum --check SHA256SUMS
-npm publish ./caisson-client-0.1.0.tgz --ignore-scripts --access public --registry=https://registry.npmjs.org/
+sha256sum --check SHA256SUMS &&
+  npm publish ./caisson-client-0.1.0.tgz --ignore-scripts --access public --registry=https://registry.npmjs.org/
 ```
 
-Download both public files, verify their hashes and try both clean installs.
-If an upload was interrupted, check the remote version and digest before
-taking any further action. Leave a matching file in place, stop on a
-different digest and continue only the missing registry upload.
+### Recover an interrupted upload
+
+Check both registries before retrying. Never replace an existing version.
+Leave a matching file in place and stop on any unexpected digest or owner.
+If only npm is missing, use its retained, verified tarball even if main
+has since advanced. If only PyPI is missing and main has moved, a new
+reviewed main run must produce the same two hashes before retrying PyPI.
+If it cannot, record the incomplete release, withhold the announcement and
+prepare a new version for both registries. Never bypass the main check or
+reuse the version for different bytes.

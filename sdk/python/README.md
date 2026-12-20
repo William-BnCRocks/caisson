@@ -4,9 +4,8 @@ Call the five tools in Caisson's synthetic tracker example from an authenticated
 MCP session. This typed, asynchronous client requires Python 3.11 or newer and
 has no runtime dependencies. Your application supplies the MCP host and login.
 
-```sh
-python -m pip install caisson-client==0.1.0
-```
+Follow the [verified install for caisson-client 0.1.0](https://github.com/William-BnCRocks/caisson/blob/main/sdk/releases/0.1.0.md#python).
+It checks the archive against the release digest and installs that same file.
 
 ```python
 from caisson_client import Caisson
