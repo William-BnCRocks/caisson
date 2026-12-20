@@ -1,6 +1,6 @@
 // The parent owns the initialized MCP session. No token crosses this pipe.
 import { createInterface } from "node:readline";
-import { Caisson, CaissonError } from "@caisson/client";
+import { Caisson, CaissonError } from "caisson-client";
 
 const lines = createInterface({ input: process.stdin });
 const stream = lines[Symbol.asyncIterator]();

@@ -1,6 +1,6 @@
 # Use Caisson from an MCP application
 
-These preview clients wrap an **existing authenticated MCP session**. Each
+These clients wrap an **existing authenticated MCP session**. Each
 method calls one tool. Your application chooses the login, owns its credentials
 and decides when to submit an approved operation. It does not send credentials
 to the SDK constructor. Neither package has a runtime dependency.
@@ -11,9 +11,29 @@ tracker. It reads project `kiwi` and proposes a private draft titled
 `Review`. The mock makes no connection to `tracker.temp.zone`. The examples
 below use MCP 2025-11-25. They require a session initialized by your host.
 
+## Install version 0.1.0
+
+The two distributions share the name `caisson-client`. Python imports
+`caisson_client`. JavaScript and TypeScript import the ES module
+`caisson-client`. When upgrading from the local preview, replace imports of
+`@caisson/client` and remove the old local dependency. Use a clean environment.
+
+For a published release, check that the registry links back to
+[William-BnCRocks/caisson](https://github.com/William-BnCRocks/caisson)
+and compare the downloaded archive with the SHA-256 in the corresponding
+main CI run. If the version is unavailable, use the local build below.
+
+```sh
+# Python 3.11+
+python3 -m pip install caisson-client==0.1.0
+
+# JavaScript or TypeScript, tested on Node.js 24
+npm install --save-exact caisson-client@0.1.0
+```
+
 ## Build and install locally
 
-The packages are unpublished. Build both from the repository root on Linux
+Build both from the repository root on Linux
 with Python 3.11+ including venv and pip, Node.js 24 and npm. This downloads
 the pinned build tools, flit_core and TypeScript. A consumer needs only the
 package for its language and its existing MCP host.
@@ -28,7 +48,7 @@ python3 -m venv "$work/build"
 The build writes a wheel and a tarball into the empty output directory.
 The wheel uses `SOURCE_DATE_EPOCH` when supplied and the ZIP epoch otherwise.
 In the same shell, use one of these commands in your application's environment.
-Keep the filenames local to avoid resolving an unrelated package from a registry.
+These commands install the exact local files without consulting a registry.
 
 ```sh
 # Python
@@ -60,7 +80,7 @@ In TypeScript, pass a function that keeps the host's `this` binding. For
 example, use the initialized [TypeScript client](https://github.com/modelcontextprotocol/typescript-sdk) as `session`.
 
 ```ts
-import { Caisson } from "@caisson/client";
+import { Caisson } from "caisson-client";
 
 const client = new Caisson(input => session.callTool(input));
 const { operations } = await client.listCapabilities();
@@ -146,3 +166,36 @@ python3 tools/public_deps.py default
 zig build-exe --dep caisson -Mroot=companion/main.zig -Mcaisson=src/root.zig -OReleaseSafe -femit-bin="$work/caisson"
 "$work/build/bin/python" -I tools/test_sdk.py "$work/caisson"
 ```
+
+## Release checks for maintainers
+
+Use a successful push of the reviewed commit to `main`. The companion job
+retains the two tested files in `sdk-<commit>-<run attempt>` together with
+`SHA256SUMS`. Verify the commit, compare both hashes to an independent build,
+then check fresh installs and the signed example. Never replace an existing
+version or publish from a pull request. Change both package versions together
+for a new release and update the reviewed manifest hashes.
+
+Run [the verification workflow](../.github/workflows/publish-sdk.yml) on
+`main` with the CI run ID, SDK version and both reviewed SHA-256 values.
+Leave publication off for the first run. The publishing job requires a
+`pypi` environment restricted to the main branch. Configure the PyPI
+[trusted publisher](https://docs.pypi.org/trusted-publishers/) for this
+repository, `publish-sdk.yml` and that environment. For an approved upload,
+repeat the same inputs with publication enabled. Only the verified wheel
+goes to PyPI.
+
+For npm, confirm the registry account with `npm whoami` and check the package
+name and current owners before publication. In the verified artifact
+directory, run the following with the approved version. Use the original
+tarball throughout.
+
+```sh
+sha256sum --check SHA256SUMS
+npm publish ./caisson-client-0.1.0.tgz --ignore-scripts --access public --registry=https://registry.npmjs.org/
+```
+
+Download both public files, verify their hashes and try both clean installs.
+If an upload was interrupted, check the remote version and digest before
+taking any further action. Leave a matching file in place, stop on a
+different digest and continue only the missing registry upload.

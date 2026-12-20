@@ -1,0 +1,88 @@
+name: Verify SDK archives and optionally publish to PyPI
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: Successful main push CI run
+        type: string
+        required: true
+      version:
+        description: SDK version (X.Y.Z)
+        type: string
+        required: true
+      wheel_sha256:
+        description: Independently verified wheel SHA-256
+        type: string
+        required: true
+      npm_sha256:
+        description: Independently verified npm archive SHA-256
+        type: string
+        required: true
+      publish:
+        description: Publish the verified wheel to PyPI
+        type: boolean
+        default: false
+
+permissions: {}
+concurrency:
+  group: caisson-sdk-release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+    steps:
+      # Never check out, build, install or run package code in the publisher.
+      - name: Require the reviewed pair from current main push CI
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_ID: ${{ inputs.run_id }}
+          VERSION: ${{ inputs.version }}
+          WHEEL_HASH: ${{ inputs.wheel_sha256 }}
+          NPM_HASH: ${{ inputs.npm_sha256 }}
+        run: |
+          set -euo pipefail
+          [[ "$RUN_ID" =~ ^[1-9][0-9]*$ ]]
+          [[ "$VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
+          [[ "$WHEEL_HASH" =~ ^[0-9a-f]{64}$ && "$NPM_HASH" =~ ^[0-9a-f]{64}$ ]]
+          run="repos/$GH_REPO/actions/runs/$RUN_ID"
+          require_green_main() {
+            test "$(gh api "repos/$GH_REPO/commits/main" --jq .sha)" = "$GITHUB_SHA" || return 1
+            gh api "$run" | jq -er --arg sha "$GITHUB_SHA" --arg repo "$GH_REPO" '
+              select(.repository.full_name == $repo and .head_repository.full_name == $repo and
+                .event == "push" and .head_branch == "main" and .head_sha == $sha and
+                .path == ".github/workflows/ci.yml" and .status == "completed" and
+                .conclusion == "success") | .run_attempt'
+          }
+          attempt=$(require_green_main)
+          [[ "$attempt" =~ ^[1-9][0-9]*$ ]]
+          gh api "$run/jobs?per_page=100" | jq -e '
+            .total_count == (.jobs | length) and
+            all(.jobs[]; .conclusion == "success") and
+            ((["companion", "audit", "release-assets"] - [.jobs[].name]) == [])'
+
+          gh run download "$RUN_ID" --name "sdk-$GITHUB_SHA-$attempt" --dir archives
+          wheel="caisson_client-$VERSION-py3-none-any.whl"
+          npm="caisson-client-$VERSION.tgz"
+          (
+            cd archives
+            [[ -f "$wheel" && ! -L "$wheel" ]]
+            [[ -f "$npm" && ! -L "$npm" ]]
+            printf '%s  %s\n' "$WHEEL_HASH" "$wheel" "$NPM_HASH" "$npm" | diff -u - SHA256SUMS
+            sha256sum --strict --check SHA256SUMS
+          )
+          mkdir dist
+          cp -- "archives/$wheel" dist/
+          final_attempt=$(require_green_main)
+          test "$final_attempt" = "$attempt"
+      - name: Publish only the checked wheel via Trusted Publishing
+        if: inputs.publish
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
