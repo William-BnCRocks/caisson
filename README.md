@@ -57,10 +57,11 @@ CI checks the reviewed package manifests and resolved Zig package IDs in clean b
 ### Call the companion from Python or TypeScript
 
 Use the [Python and TypeScript clients](sdk/README.md) with your application's
-authenticated MCP session. The local packages expose five typed calls for the
+authenticated MCP session. The packages expose five typed calls for the
 synthetic tracker. Read a project, propose a private draft, let the owner
 decide separately, submit once and check the [signed result](examples/service_consumer/README.md).
-Both packages are source previews with no runtime dependencies.
+Both SDKs use the distribution name `caisson-client` and have no runtime dependencies.
+Their versions are independent of the CLI and companion.
 
 ### Embed Caisson in C or C++ (source preview)
 

@@ -1,5 +1,5 @@
 // Compile this file against the installed declarations, outside the source tree.
-import { Caisson, type CallTool, type Report } from "@caisson/client";
+import { Caisson, type CallTool, type Report } from "caisson-client";
 
 export async function inspect(call: CallTool) {
   const client = new Caisson(call);

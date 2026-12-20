@@ -14,8 +14,8 @@ MANIFESTS = {
     "sdk/build-requirements.txt": "a00091e8ad959114008465bfa6a2198dade3e7af6d925ec817ee3d1a96d36d69",
     "sdk/compiler/package-lock.json": "461300dd66fde90094b5442f87e751ee5b6b3601e8f85aef0baf83cd2693d2cc",
     "sdk/compiler/package.json": "39cbc45c6f5ca71c6a1bddad15b7e4892729a6cdd83b18d68b3e0b8048588d10",
-    "sdk/python/pyproject.toml": "894f4d1753102220df3603abd32af42aeef126e54182db192767a75fb46d8049",
-    "sdk/typescript/package.json": "cda061dff035c1aab553be3f41bb8821f7d48944dfe5a31180e430b04e4f864e",
+    "sdk/python/pyproject.toml": "2d89da278652330ed4ac1eb3cc836fd489a2bbfc63c3dd7e83d6695f38fb60ca",
+    "sdk/typescript/package.json": "e0c8e20ac222e2d1042c4aafafe5e40c2ff2554aa1546ccf7a8834fe820a8f4f",
     "sdk/typescript/tsconfig.json": "64a1a89c5f578fdf6d30244245a99b3d56ed69115b672788d70e11e1fa8f1de7",
 }
 

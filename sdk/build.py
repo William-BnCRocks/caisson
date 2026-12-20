@@ -37,7 +37,15 @@ def build(out, scratch):
         "--registry=https://registry.npmjs.org", cwd=scratch / "compiler")
     tsc = scratch / "compiler/node_modules/typescript/bin/tsc"
     run("node", tsc, "-p", "tsconfig.json", cwd=scratch / "typescript")
-    run(npm, "pack", "--offline", "--ignore-scripts", "--pack-destination", out, cwd=scratch / "typescript")
+    # npm records file modes. Normalize only the disposable copies of public
+    # files so restrictive checkout permissions and umasks produce the same tar.
+    package = scratch / "typescript"
+    for path in (package / "package.json", package / "README.md", package / "LICENSE",
+                 *(package / "dist").iterdir()):
+        if path.is_symlink() or not path.is_file():
+            raise ValueError(f"unexpected npm input: {path.name}")
+        path.chmod(0o644)
+    run(npm, "pack", "--offline", "--ignore-scripts", "--pack-destination", out, cwd=package)
     # File mtimes vary across checkouts. Use the ZIP epoch unless the caller
     # supplies the release timestamp.
     env = os.environ.copy()

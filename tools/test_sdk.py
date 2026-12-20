@@ -3,6 +3,7 @@ from contextlib import contextmanager
 import copy
 from email.parser import BytesParser
 import json
+import os
 from pathlib import Path
 import select
 import shutil
@@ -10,6 +11,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import tomllib
 import unittest
 import zipfile
 
@@ -28,25 +30,37 @@ READ = SPEC["read"]["arguments"]
 
 
 def package_consumers(directory):
-    out, app = directory / "packages", directory / "application"
+    # CI retains the actual archives installed by these tests.
+    out = Path(os.environ.get("CAISSON_SDK_OUT", directory / "packages")).resolve()
+    app = directory / "application"
     app.mkdir()
     compiler = build.build(out, directory / "build")
-    wheel, = out.glob("*.whl")
-    archive, = out.glob("*.tgz")
+    version = tomllib.loads((ROOT / "sdk/python/pyproject.toml").read_text())["project"]["version"]
+    wheel = out / f"caisson_client-{version}-py3-none-any.whl"
+    archive = out / f"caisson-client-{version}.tgz"
+    if set(out.iterdir()) != {wheel, archive}:
+        raise AssertionError("expected exactly one wheel and one npm archive at the same version")
     with zipfile.ZipFile(wheel) as z:
         meta, = [name for name in z.namelist() if name.endswith(".dist-info/METADATA")]
         metadata = BytesParser().parsebytes(z.read(meta))
         if metadata.get_all("Requires-Dist") or "caisson_client/py.typed" not in z.namelist():
             raise AssertionError("unexpected Python dependency or missing type marker")
+        if metadata.get("Version") != version or not metadata.get_payload().strip():
+            raise AssertionError("unexpected wheel version or missing project description")
         if metadata.get("Name") != "caisson-client" or metadata.get("License-Expression") != "MIT":
             raise AssertionError("unexpected wheel identity")
         if not any(name.endswith(".dist-info/licenses/LICENSE") for name in z.namelist()):
             raise AssertionError("missing wheel license")
     with tarfile.open(archive) as tar:
+        if any(not member.isfile() or member.mode != 0o644 for member in tar):
+            raise AssertionError("expected regular non-executable npm files with mode 0644")
         package = json.load(tar.extractfile("package/package.json"))
-        if package["name"] != "@caisson/client" or "package/LICENSE" not in tar.getnames():
-            raise AssertionError("unexpected npm identity or missing license")
-        if any(package.get(k) for k in ("dependencies", "optionalDependencies", "peerDependencies", "scripts")):
+        if package["name"] != "caisson-client" or package.get("private") or package["version"] != version:
+            raise AssertionError("unexpected npm identity, visibility or version")
+        if not {"package/LICENSE", "package/README.md"}.issubset(tar.getnames()):
+            raise AssertionError("missing npm license or readme")
+        if any(package.get(k) for k in ("dependencies", "optionalDependencies", "peerDependencies",
+                                        "bundledDependencies", "bundleDependencies", "scripts")):
             raise AssertionError("unexpected npm dependency or lifecycle script")
 
     # No index access is permitted when installing either consumer.

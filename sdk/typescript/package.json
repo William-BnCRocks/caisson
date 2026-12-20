@@ -1,7 +1,13 @@
 {
-  "name": "@caisson/client",
-  "version": "0.1.0-dev.1",
-  "private": true,
+  "name": "caisson-client",
+  "version": "0.1.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/William-BnCRocks/caisson.git",
+    "directory": "sdk/typescript"
+  },
+  "homepage": "https://github.com/William-BnCRocks/caisson/blob/main/sdk/README.md",
+  "bugs": "https://github.com/William-BnCRocks/caisson/issues",
   "description": "Typed caller for the Caisson companion's v1 tracker example",
   "license": "MIT",
   "type": "module",
