@@ -39,11 +39,13 @@ python3 -m venv "$work/build"
 The build writes a wheel and a tarball into the empty output directory.
 The wheel uses `SOURCE_DATE_EPOCH` when supplied and the ZIP epoch otherwise.
 In the same shell, use one of these commands in your application's environment.
-These commands install the exact local files without consulting a registry.
+Use an activated Python virtual environment or a clean Node project.
+Restore any other npm dependencies [before going offline](releases/0.1.0.md#javascript-and-typescript).
+These commands install the local files without consulting a registry.
 
 ```sh
 # Python
-python3 -m pip install --no-index --no-deps "$work"/packages/caisson_client-*.whl
+python3 -m pip install --force-reinstall --no-index --no-deps "$work"/packages/caisson_client-*.whl
 # TypeScript or JavaScript (ES modules)
 npm install --offline --ignore-scripts --no-audit --no-fund "$work"/packages/caisson-client-*.tgz
 ```
@@ -166,8 +168,14 @@ versioned install guide with the two independent archive digests. Preserve
 older guides. The companion job retains the tested files in
 `sdk-<commit>-<run attempt>` with `SHA256SUMS`. The release policy requires
 the entire main push CI run to succeed, including SDK retention, before any
-CLI or SDK publication. Re-run the full CI workflow if artifact retention
-fails. A partial rerun may lack the SDK archive for the new attempt.
+CLI or SDK publication.
+
+If retention fails, a partial rerun can lack the SDK pair for the new
+attempt. Retry the full workflow and verify all its outputs. CLI artifacts
+use fixed names. If a name conflicts, keep the original files and use a
+fresh CI run from the next reviewed push to main. Recheck both SDK hashes
+against that commit before publication. Never delete or overwrite a retained
+artifact to make a retry pass.
 
 1. Check the reviewed commit is still `main`. Compare both CI files against
    an independent build and the versioned guide. Test fresh installs and the
