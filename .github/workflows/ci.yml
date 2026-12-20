@@ -40,7 +40,7 @@ jobs:
         run: |
           python3 -I tools/generate_clients.py --check
           python3 -m pip install --no-deps --only-binary=:all: --require-hashes -r sdk/build-requirements.txt
-          python3 -I tools/test_sdk.py "$RUNNER_TEMP/caisson"
+          (umask 077 && python3 -I tools/test_sdk.py "$RUNNER_TEMP/caisson")
           python3 tools/public_deps.py default
           cd "$CAISSON_SDK_OUT"
           sha256sum -- *.whl *.tgz | tee SHA256SUMS

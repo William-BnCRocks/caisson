@@ -52,6 +52,8 @@ def package_consumers(directory):
         if not any(name.endswith(".dist-info/licenses/LICENSE") for name in z.namelist()):
             raise AssertionError("missing wheel license")
     with tarfile.open(archive) as tar:
+        if any(not member.isfile() or member.mode != 0o644 for member in tar):
+            raise AssertionError("expected regular non-executable npm files with mode 0644")
         package = json.load(tar.extractfile("package/package.json"))
         if package["name"] != "caisson-client" or package.get("private") or package["version"] != version:
             raise AssertionError("unexpected npm identity, visibility or version")
