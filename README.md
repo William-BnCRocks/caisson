@@ -67,11 +67,19 @@ zig build test
 ```
 
 While editing, run only the tests you need. `-Dtest-filter` matches part of a test
-name, can be repeated, and works with every test step. It fails if nothing matches.
-`zig build audit` refuses it, because the audit always runs every test.
+name, can be repeated, and works with `zig build test` and the `test-*` steps other
+than `test-mutants`. It fails if nothing matches, or if this machine cannot run the
+`-Dtarget` you chose. `zig build audit` refuses it, because the audit always runs every test.
 
 ```sh
 zig build test-cli -Dtest-filter=cmd_seal
+```
+
+`zig build test-mutants` ignores `-Dtest-filter`. It has its own filter, which matches
+part of a mutant ID:
+
+```sh
+zig build test-mutants -- --filter policy_skip
 ```
 
 A filtered `zig build test` leaves out the 24 MiB end-to-end test. Run that one with

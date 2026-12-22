@@ -5,6 +5,8 @@ const caisson = @import("caisson");
 const store = @import("vault_store.zig");
 
 const IO_BUFFER_LEN = 4096;
+/// The number of links Linux follows before it reports a loop.
+const MAX_SYMLINKS = 40;
 
 /// The input of a seal or unseal: a named file, or stdin.
 const Input = struct {
@@ -25,9 +27,22 @@ const Input = struct {
         self.owned = false;
     }
 
-    fn canRewind(self: *const Input, io: Io) bool {
-        const st = self.file.stat(io) catch return false;
+    /// Fails when the kind of input is unknown, so a regular file is never treated as a pipe.
+    fn canRewind(self: *const Input, io: Io) !bool {
+        const st = try self.file.stat(io);
         return st.kind == .file;
+    }
+
+    /// Fails when stdout is the file being read, under any name. Writing would then change the
+    /// input, and appending to it could go on until the disk is full.
+    fn rejectStdoutAlias(self: *const Input, io: Io) !void {
+        const in = try self.file.stat(io);
+        if (in.kind != .file) return;
+        const out = try Io.File.stdout().stat(io);
+        // `Stat` has no device number. Size and change time tell apart files on different
+        // filesystems that happen to share an inode number.
+        if (out.kind == .file and out.inode == in.inode and out.size == in.size and
+            out.ctime.nanoseconds == in.ctime.nanoseconds) return error.OutputIsInput;
     }
 
     /// Returns to where this process started reading, which is not always offset 0.
@@ -45,7 +60,12 @@ const SealOutput = union(enum) {
     fn open(gpa: std.mem.Allocator, io: Io, path: ?[]const u8) !SealOutput {
         const p = path orelse return .{ .direct = .{ .file = .stdout(), .owned = false } };
         const existing = Io.Dir.cwd().statFile(io, p, .{}) catch |err| switch (err) {
-            error.FileNotFound => return .{ .atomic = try .create(gpa, io, p, .default_file) },
+            error.FileNotFound => {
+                var arena: std.heap.ArenaAllocator = .init(gpa);
+                defer arena.deinit();
+                const target = try resolveMissing(arena.allocator(), io, p);
+                return .{ .atomic = try .create(gpa, io, target, .default_file) };
+            },
             else => return err,
         };
         if (existing.kind != .file) {
@@ -73,6 +93,25 @@ const SealOutput = union(enum) {
         }
     }
 };
+
+/// Follows symlinks from `path` to the name where the missing file belongs.
+fn resolveMissing(arena: std.mem.Allocator, io: Io, path: []const u8) ![]const u8 {
+    var current = path;
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    for (0..MAX_SYMLINKS) |_| {
+        const len = Io.Dir.cwd().readLink(io, current, &buf) catch |err| switch (err) {
+            error.FileNotFound, error.NotLink => return current,
+            else => return err,
+        };
+        const target = buf[0..len];
+        const link_dir = std.fs.path.dirname(current);
+        current = if (link_dir == null or std.fs.path.isAbsolute(target))
+            try arena.dupe(u8, target)
+        else
+            try std.fs.path.join(arena, &.{ link_dir.?, target });
+    }
+    return error.SymLinkLoop;
+}
 
 /// Replaces the generic reader and writer failures with the file error behind them.
 fn ioCause(err: anyerror, reader: *const Io.File.Reader, writer: ?*const Io.File.Writer) anyerror {
@@ -122,6 +161,7 @@ pub fn runSeal(gpa: std.mem.Allocator, io: Io, args: []const []const u8) !void {
     try input.open(io, in_path, &in_buf);
     defer input.close(io);
 
+    if (out_path == null) try input.rejectStdoutAlias(io);
     var output = try SealOutput.open(gpa, io, out_path);
     defer output.deinit(io);
     var out_buf: [IO_BUFFER_LEN]u8 = undefined;
@@ -212,9 +252,10 @@ pub fn runUnseal(
         return output.publish();
     }
 
+    try input.rejectStdoutAlias(io);
     // Stdout cannot be taken back, so authenticate the whole input first when it can be reread.
     // From a pipe, each chunk is released once it authenticates.
-    if (input.canRewind(io)) {
+    if (try input.canRewind(io)) {
         var discard: Io.Writer.Discarding = .init(&.{});
         caisson.bundle.unsealXWingStream(&input.reader.interface, &sk, policy, &discard.writer, scratch) catch |err|
             return ioCause(err, &input.reader, null);
@@ -344,6 +385,57 @@ test "seal replaces its own input and writes through a symlink" {
     try std.testing.expectEqual(Io.File.Kind.sym_link, link.kind);
     try files.unseal(gpa, std.testing.io, "target", "opened");
     try std.testing.expectEqualStrings("sealed in place", try files.read("opened"));
+}
+
+test "seal creates the missing target of a symlink" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest; // Creating symlinks needs extra privileges there.
+    const io = std.testing.io;
+    var files: TestFiles = undefined;
+    try files.init();
+    defer files.deinit();
+    const gpa = std.testing.allocator;
+
+    try files.write("data", "through the link");
+    try files.tmp.dir.createDir(io, "sub", .default_dir);
+    // One relative link in another directory, then one absolute link.
+    try files.tmp.dir.symLink(io, "sub/second", "first", .{});
+    try files.tmp.dir.symLink(io, "../third", "sub/second", .{});
+    try files.tmp.dir.symLink(io, try files.path("target"), "third", .{});
+    try files.seal(gpa, "data", "first");
+
+    for ([_][]const u8{ "first", "sub/second", "third" }) |name| {
+        const link = try files.tmp.dir.statFile(io, name, .{ .follow_symlinks = false });
+        try std.testing.expectEqual(Io.File.Kind.sym_link, link.kind);
+    }
+    try files.unseal(gpa, io, "target", "opened");
+    try std.testing.expectEqualStrings("through the link", try files.read("opened"));
+}
+
+test "unseal to stdout fails when it cannot tell a file from a pipe" {
+    const io = std.testing.io;
+    var files: TestFiles = undefined;
+    try files.init();
+    defer files.deinit();
+    // Not a sealed file, so a regression fails here without writing to the test's stdout.
+    try files.write("damaged", "not sealed");
+
+    var vtable = io.vtable.*;
+    vtable.fileStat = struct {
+        fn fail(_: ?*anyopaque, _: Io.File) Io.File.StatError!Io.File.Stat {
+            return error.AccessDenied;
+        }
+    }.fail;
+    const no_stat: Io = .{ .userdata = io.userdata, .vtable = &vtable };
+
+    var buf: [16]u8 = undefined;
+    var input: Input = undefined;
+    try input.open(io, try files.path("damaged"), &buf);
+    defer input.close(io);
+    try std.testing.expect(try input.canRewind(io));
+    try std.testing.expectError(error.AccessDenied, input.canRewind(no_stat));
+    try std.testing.expectError(error.AccessDenied, runUnseal(std.testing.allocator, no_stat, &files.env, &.{
+        "caisson", "unseal", "-k", try files.path("id.txt"), "-i", try files.path("damaged"),
+    }));
 }
 
 test "unseal never publishes partial plaintext when any write step fails" {

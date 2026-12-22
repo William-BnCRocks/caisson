@@ -1,5 +1,6 @@
 //! Drives the real `caisson` binary over a file larger than its memory budget.
 const std = @import("std");
+const builtin = @import("builtin");
 const Io = std.Io;
 const caisson = @import("caisson");
 const build_options = @import("build_options");
@@ -19,6 +20,7 @@ const Cli = struct {
     const Streams = struct {
         stdin: ?[]const u8 = null,
         stdout: ?[]const u8 = null,
+        truncate_stdout: bool = true,
     };
 
     /// Runs `caisson` in the test directory and returns whether it exited with 0.
@@ -29,7 +31,7 @@ const Cli = struct {
 
         const stdin: ?Io.File = if (streams.stdin) |p| try self.dir.openFile(self.io, p, .{}) else null;
         defer if (stdin) |f| f.close(self.io);
-        const stdout: ?Io.File = if (streams.stdout) |p| try self.dir.createFile(self.io, p, .{}) else null;
+        const stdout: ?Io.File = if (streams.stdout) |p| try self.dir.createFile(self.io, p, .{ .truncate = streams.truncate_stdout }) else null;
         defer if (stdout) |f| f.close(self.io);
 
         var child = try std.process.spawn(self.io, .{
@@ -68,6 +70,18 @@ const Cli = struct {
 
     fn size(self: Cli, path: []const u8) !u64 {
         return (try self.dir.statFile(self.io, path, .{})).size;
+    }
+
+    /// Reading `input` while stdout is `file`, the same file, must fail and change nothing.
+    /// Stdout starts at offset 0 here, so a regression ends instead of filling the disk.
+    fn expectAliasRejected(self: Cli, args: []const []const u8, input: []const u8, file: []const u8) !void {
+        const before = try self.hash(file);
+        try std.testing.expect(!try self.run(args, .{
+            .stdin = input,
+            .stdout = file,
+            .truncate_stdout = false,
+        }));
+        try std.testing.expectEqual(before, try self.hash(file));
     }
 
     /// A failed unseal must leave the old output alone and no temporary file behind.
@@ -149,6 +163,14 @@ test "CLI streams a file over 20 MiB in bounded memory and rejects a damaged tai
         .stdout = "stdout.bin",
     }));
     try std.testing.expectEqual(expected, try cli.hash("stdout.bin"));
+
+    // Stdout may not be the input, even through a hard link.
+    try cli.expectAliasRejected(&.{ "seal", "-r", recipient }, "big.bin", "big.bin");
+    try cli.expectAliasRejected(&.{ "unseal", "-k", "id.txt" }, "big.sealed", "big.sealed");
+    if (builtin.os.tag != .windows) {
+        try tmp.dir.hardLink("big.bin", tmp.dir, "big.hardlink", io, .{});
+        try cli.expectAliasRejected(&.{ "seal", "-r", recipient }, "big.hardlink", "big.bin");
+    }
 
     const sealed = try tmp.dir.openFile(io, "big.sealed", .{ .mode = .read_write });
     defer sealed.close(io);

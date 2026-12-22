@@ -606,29 +606,46 @@ test "proxy relays a 302 or 307 to another host without following it or sending 
     defer cdn.deinit(io);
     const cdn_port = cdn.socket.address.getPort();
 
-    // Answers `replies` in order, then stops. Counts the requests that carried the token.
+    // Answers every request, repeating the last reply, until `stop` connects. It never waits for
+    // an exact number of requests, so a proxy that sends too many or too few cannot hang the test.
     const Server = struct {
         srv: *Io.net.Server,
         io: Io,
         replies: []const []const u8,
+        requests: usize = 0,
         with_token: usize = 0,
 
+        const STOP_LINE = "STOP\r\n";
+
         fn run(ctx: *@This()) void {
-            for (ctx.replies) |reply| {
+            while (true) {
                 const conn = ctx.srv.accept(ctx.io) catch return;
                 defer conn.close(ctx.io);
                 var rbuf: [2048]u8 = undefined;
                 var r = conn.reader(ctx.io, &rbuf);
                 while (true) {
                     const line = r.interface.takeDelimiterInclusive('\n') catch break;
+                    if (std.mem.eql(u8, line, STOP_LINE)) return;
                     if (std.mem.indexOf(u8, line, "hf_gated_token") != null) ctx.with_token += 1;
                     if (std.mem.eql(u8, line, "\r\n")) break;
                 }
                 var wbuf: [512]u8 = undefined;
                 var w = conn.writer(ctx.io, &wbuf);
-                w.interface.writeAll(reply) catch {};
+                w.interface.writeAll(ctx.replies[@min(ctx.requests, ctx.replies.len - 1)]) catch {};
                 w.interface.flush() catch {};
+                ctx.requests += 1;
             }
+        }
+
+        /// Connections are accepted in order, so every earlier request is counted first.
+        fn stop(ctx: *@This(), thread: std.Thread) !void {
+            const addr: Io.net.IpAddress = .{ .ip4 = .loopback(ctx.srv.socket.address.getPort()) };
+            const conn = try addr.connect(ctx.io, .{ .mode = .stream });
+            defer conn.close(ctx.io);
+            var w = conn.writer(ctx.io, &.{});
+            try w.interface.writeAll(STOP_LINE);
+            try w.interface.flush();
+            thread.join();
         }
     };
 
@@ -640,12 +657,12 @@ test "proxy relays a 302 or 307 to another host without following it or sending 
             .{ status, cdn_port },
         );
     }
-    var hub_ctx: Server = .{ .srv = &hub, .io = io, .replies = &replies };
-    var hub_thread = try std.Thread.spawn(.{}, Server.run, .{&hub_ctx});
-    var cdn_ctx: Server = .{ .srv = &cdn, .io = io, .replies = &.{"cdn"} };
-    var cdn_thread = try std.Thread.spawn(.{}, Server.run, .{&cdn_ctx});
-
     const url = try std.fmt.allocPrint(arena, "http://127.0.0.1:{d}/org/model/weights", .{hub.socket.address.getPort()});
+    var hub_ctx: Server = .{ .srv = &hub, .io = io, .replies = &replies };
+    const hub_thread = try std.Thread.spawn(.{}, Server.run, .{&hub_ctx});
+    var cdn_ctx: Server = .{ .srv = &cdn, .io = io, .replies = &.{"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"} };
+    const cdn_thread = try std.Thread.spawn(.{}, Server.run, .{&cdn_ctx});
+
     var results: [2]anyerror!void = undefined;
     var outputs: [2][1024]u8 = undefined;
     var writers: [2]Io.Writer = undefined;
@@ -656,28 +673,16 @@ test "proxy relays a 302 or 307 to another host without following it or sending 
             "--allow-loopback", "--allow-http", "--allow-non-default-ports",
         }, w);
     }
-    hub_thread.join();
+    try hub_ctx.stop(hub_thread);
+    try cdn_ctx.stop(cdn_thread);
 
-    // If the proxy never dialed the redirect target, this is the target's first connection.
-    const cdn_addr: Io.net.IpAddress = .{ .ip4 = .loopback(cdn_port) };
-    const probe = try cdn_addr.connect(io, .{ .mode = .stream });
-    defer probe.close(io);
-    var probe_wbuf: [64]u8 = undefined;
-    var probe_w = probe.writer(io, &probe_wbuf);
-    try probe_w.interface.writeAll("GET /probe HTTP/1.1\r\n\r\n");
-    try probe_w.interface.flush();
-    var probe_rbuf: [16]u8 = undefined;
-    var probe_r = probe.reader(io, &probe_rbuf);
-    const probe_reply = probe_r.interface.takeArray(3);
-    cdn_thread.join();
-    try std.testing.expectEqualStrings("cdn", try probe_reply);
-
+    try std.testing.expectEqual(@as(usize, 0), cdn_ctx.requests);
     for (results, replies, &writers) |result, reply, *w| {
         try result;
         try std.testing.expectEqualStrings(reply, w.buffered());
     }
+    try std.testing.expectEqual(@as(usize, 2), hub_ctx.requests);
     try std.testing.expectEqual(@as(usize, 2), hub_ctx.with_token);
-    try std.testing.expectEqual(@as(usize, 0), cdn_ctx.with_token);
 }
 
 test "proxy CLI parsers validate IPs and headers" {

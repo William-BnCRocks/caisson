@@ -24,7 +24,18 @@ pub fn main(init: std.process.Init) !void {
             try filters.append(arena, args[i]);
             continue;
         }
-        for (try listTests(arena, io, args[i])) |name| {
+        const names = listTests(arena, io, args[i]) catch |err| switch (err) {
+            // What the OS reports for another platform's binary with no emulator registered.
+            error.InvalidExe => {
+                try stderr.print("test-filter: this machine cannot run {s}\n" ++
+                    "test-filter: -Dtest-filter does not support foreign targets, even with -fqemu or -fwine; " ++
+                    "remove the filter or -Dtarget\n", .{args[i]});
+                try stderr.flush();
+                std.process.exit(1);
+            },
+            else => return err,
+        };
+        for (names) |name| {
             try stderr.print("test-filter: {s}\n", .{name});
             total += 1;
         }
