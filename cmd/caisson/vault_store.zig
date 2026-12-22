@@ -89,6 +89,66 @@ pub fn readFileBoundedWiping(
     return readStreamBoundedWiping(gpa, io, file, max_bytes);
 }
 
+/// A file written under a temporary name in the destination directory. `path` changes only when
+/// `publish` renames the complete, synced file over it. `deinit` removes an unpublished file.
+pub const AtomicFile = struct {
+    gpa: std.mem.Allocator,
+    io: Io,
+    path: []u8,
+    tmp_path: []u8,
+    file: Io.File,
+    is_open: bool = true,
+    is_published: bool = false,
+
+    pub fn create(
+        gpa: std.mem.Allocator,
+        io: Io,
+        path: []const u8,
+        permissions: Io.File.Permissions,
+    ) !AtomicFile {
+        var rand_bytes: [8]u8 = undefined;
+        try io.randomSecure(&rand_bytes);
+        const hex = std.fmt.bytesToHex(rand_bytes, .lower);
+        const tmp_path = if (std.fs.path.dirname(path)) |d|
+            try std.fmt.allocPrint(gpa, "{s}/.caisson.tmp.{s}", .{ d, hex })
+        else
+            try std.fmt.allocPrint(gpa, ".caisson.tmp.{s}", .{hex});
+        errdefer gpa.free(tmp_path);
+        const owned_path = try gpa.dupe(u8, path);
+        errdefer gpa.free(owned_path);
+
+        const file = try Io.Dir.cwd().createFile(io, tmp_path, .{
+            .exclusive = true,
+            .permissions = permissions,
+        });
+        return .{ .gpa = gpa, .io = io, .path = owned_path, .tmp_path = tmp_path, .file = file };
+    }
+
+    pub fn publish(self: *AtomicFile) !void {
+        const io = self.io;
+        try self.file.sync(io);
+        self.file.close(io);
+        self.is_open = false;
+        try Io.Dir.cwd().rename(self.tmp_path, Io.Dir.cwd(), self.path, io);
+        self.is_published = true;
+
+        if (builtin.os.tag != .windows) {
+            const dir_name = std.fs.path.dirname(self.path) orelse ".";
+            var parent_dir = try Io.Dir.cwd().openDir(io, dir_name, .{ .iterate = true });
+            defer parent_dir.close(io);
+            const dir_file: Io.File = .{ .handle = parent_dir.handle, .flags = .{ .nonblocking = false } };
+            try dir_file.sync(io);
+        }
+    }
+
+    pub fn deinit(self: *AtomicFile) void {
+        if (self.is_open) self.file.close(self.io);
+        if (!self.is_published) Io.Dir.cwd().deleteFile(self.io, self.tmp_path) catch {};
+        self.gpa.free(self.tmp_path);
+        self.gpa.free(self.path);
+    }
+};
+
 pub fn writeAtomicFile(
     gpa: std.mem.Allocator,
     io: Io,
@@ -96,38 +156,10 @@ pub fn writeAtomicFile(
     data: []const u8,
     secret_mode: bool,
 ) !void {
-    var rand_bytes: [8]u8 = undefined;
-    try io.randomSecure(&rand_bytes);
-    const hex = std.fmt.bytesToHex(rand_bytes, .lower);
-    const dir_name = std.fs.path.dirname(path);
-    const tmp_path = if (dir_name) |d|
-        try std.fmt.allocPrint(gpa, "{s}/.caisson.tmp.{s}", .{ d, hex })
-    else
-        try std.fmt.allocPrint(gpa, ".caisson.tmp.{s}", .{hex});
-    defer gpa.free(tmp_path);
-
-    var file = try Io.Dir.cwd().createFile(io, tmp_path, .{
-        .exclusive = true,
-        .permissions = if (secret_mode) secretPerms() else .default_file,
-    });
-    var cleanup_tmp = true;
-    errdefer if (cleanup_tmp) Io.Dir.cwd().deleteFile(io, tmp_path) catch {};
-
-    {
-        defer file.close(io);
-        try file.writeStreamingAll(io, data);
-        try file.sync(io);
-    }
-
-    try Io.Dir.cwd().rename(tmp_path, Io.Dir.cwd(), path, io);
-    cleanup_tmp = false;
-
-    if (builtin.os.tag != .windows) {
-        var parent_dir = try Io.Dir.cwd().openDir(io, dir_name orelse ".", .{ .iterate = true });
-        defer parent_dir.close(io);
-        const dir_file: Io.File = .{ .handle = parent_dir.handle, .flags = .{ .nonblocking = false } };
-        try dir_file.sync(io);
-    }
+    var out: AtomicFile = try .create(gpa, io, path, if (secret_mode) secretPerms() else .default_file);
+    defer out.deinit();
+    try out.file.writeStreamingAll(io, data);
+    try out.publish();
 }
 
 pub fn writeAtomicFileExclusive(
@@ -239,6 +271,25 @@ pub fn loadIdentity(
     try parseIdentityText(raw, sk_out);
 }
 
+/// Parses one or more Bech32 PQ recipients from a recipients file's text
+/// (one per line, ignoring blank lines and `#` comments).
+pub fn parseRecipientsText(
+    text: []const u8,
+    out: []caisson.bundle.Recipient,
+    count_io: *usize,
+) !void {
+    var pos: usize = 0;
+    while (pos < text.len) {
+        const nl = std.mem.indexOfScalarPos(u8, text, pos, '\n') orelse text.len;
+        const line = std.mem.trim(u8, text[pos..nl], " \t\r");
+        pos = if (nl < text.len) nl + 1 else text.len;
+        if (line.len == 0 or line[0] == '#') continue;
+        if (count_io.* >= out.len) return error.TooManyRecipients;
+        out[count_io.*] = try caisson.bundle.Recipient.parse(line);
+        count_io.* += 1;
+    }
+}
+
 pub fn parseRecipientsFile(
     gpa: std.mem.Allocator,
     io: Io,
@@ -248,16 +299,7 @@ pub fn parseRecipientsFile(
 ) !void {
     const raw = try Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(MAX_RECIPIENTS_FILE_BYTES));
     defer gpa.free(raw);
-    var pos: usize = 0;
-    while (pos < raw.len) {
-        const nl = std.mem.indexOfScalarPos(u8, raw, pos, '\n') orelse raw.len;
-        const line = std.mem.trim(u8, raw[pos..nl], " \t\r");
-        pos = if (nl < raw.len) nl + 1 else raw.len;
-        if (line.len == 0 or line[0] == '#') continue;
-        if (count_io.* >= out.len) return error.TooManyRecipients;
-        out[count_io.*] = try caisson.bundle.Recipient.parse(line);
-        count_io.* += 1;
-    }
+    try parseRecipientsText(raw, out, count_io);
 }
 
 pub fn recipientEql(a: caisson.bundle.Recipient, b: caisson.bundle.Recipient) bool {

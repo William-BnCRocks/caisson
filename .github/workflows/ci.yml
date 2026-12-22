@@ -68,6 +68,7 @@ jobs:
         run: |
           python3 tools/public_deps.py default
           python3 -B tools/test_public_deps.py
+          python3 -B tools/test_pre_push.py
           zig build audit -j2 --summary all
           python3 tools/public_deps.py default
       - name: Link external C and C++ consumers against the installed archive

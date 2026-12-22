@@ -563,6 +563,128 @@ test "proxy forwards authorized HTTP request over loopback and honors --dry-run"
     try std.testing.expect(std.mem.indexOf(u8, audit_bytes, "\"status\":200") != null);
 }
 
+test "proxy relays a 302 or 307 to another host without following it or sending the credential on" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const tmp_path = dir_buf[0..try tmp.dir.realPath(io, &dir_buf)];
+
+    var sk: caisson.wipe.Secret(caisson.bech32.PQ_IDENTITY_SEED_LEN) = .empty;
+    defer sk.deinit();
+    @memset(sk.asMutSlice(), 0x35);
+    var pk: [caisson.hpke.XWing.PUBLIC_KEY_LEN]u8 = undefined;
+    try caisson.hpke.XWing.derivePublicKey(&sk, &pk);
+    var id_buf: [256]u8 = undefined;
+    const id_path = try std.fs.path.join(arena, &.{ tmp_path, "id.txt" });
+    try store.writeAtomicFile(gpa, io, id_path, try caisson.bech32.encodePqIdentity(&sk, &id_buf), true);
+    var rec_buf: [2048]u8 = undefined;
+    const recipient = try caisson.bech32.encodePqRecipient(&pk, &rec_buf);
+    const token_path = try std.fs.path.join(arena, &.{ tmp_path, "token.txt" });
+    try store.writeAtomicFile(gpa, io, token_path, "hf_gated_token", true);
+    const cap_path = try std.fs.path.join(arena, &.{ tmp_path, "cap.csn1" });
+
+    var env_map: std.process.Environ.Map = .init(gpa);
+    defer env_map.deinit();
+    var err_buf: [256]u8 = undefined;
+    var err_writer = Io.Writer.fixed(&err_buf);
+    try cmd_capsule.runGrant(gpa, io, &env_map, &.{
+        "caisson", "grant",     "-r",     recipient, "--runner", "r1",
+        "--host",  "127.0.0.1", "--path", "/org/",   "-i",       token_path,
+        "-o",      cap_path,
+    }, &err_writer);
+
+    const any_port: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var hub = try any_port.listen(io, .{});
+    defer hub.deinit(io);
+    var cdn = try any_port.listen(io, .{});
+    defer cdn.deinit(io);
+    const cdn_port = cdn.socket.address.getPort();
+
+    // Answers every request, repeating the last reply, until `stop` connects. It never waits for
+    // an exact number of requests, so a proxy that sends too many or too few cannot hang the test.
+    const Server = struct {
+        srv: *Io.net.Server,
+        io: Io,
+        replies: []const []const u8,
+        requests: usize = 0,
+        with_token: usize = 0,
+
+        const STOP_LINE = "STOP\r\n";
+
+        fn run(ctx: *@This()) void {
+            while (true) {
+                const conn = ctx.srv.accept(ctx.io) catch return;
+                defer conn.close(ctx.io);
+                var rbuf: [2048]u8 = undefined;
+                var r = conn.reader(ctx.io, &rbuf);
+                while (true) {
+                    const line = r.interface.takeDelimiterInclusive('\n') catch break;
+                    if (std.mem.eql(u8, line, STOP_LINE)) return;
+                    if (std.mem.indexOf(u8, line, "hf_gated_token") != null) ctx.with_token += 1;
+                    if (std.mem.eql(u8, line, "\r\n")) break;
+                }
+                var wbuf: [512]u8 = undefined;
+                var w = conn.writer(ctx.io, &wbuf);
+                w.interface.writeAll(ctx.replies[@min(ctx.requests, ctx.replies.len - 1)]) catch {};
+                w.interface.flush() catch {};
+                ctx.requests += 1;
+            }
+        }
+
+        /// Connections are accepted in order, so every earlier request is counted first.
+        fn stop(ctx: *@This(), thread: std.Thread) !void {
+            const addr: Io.net.IpAddress = .{ .ip4 = .loopback(ctx.srv.socket.address.getPort()) };
+            const conn = try addr.connect(ctx.io, .{ .mode = .stream });
+            defer conn.close(ctx.io);
+            var w = conn.writer(ctx.io, &.{});
+            try w.interface.writeAll(STOP_LINE);
+            try w.interface.flush();
+            thread.join();
+        }
+    };
+
+    var replies: [2][]const u8 = undefined;
+    for (&replies, [_][]const u8{ "302 Found", "307 Temporary Redirect" }) |*reply, status| {
+        reply.* = try std.fmt.allocPrint(
+            arena,
+            "HTTP/1.1 {s}\r\nLocation: http://127.0.0.1:{d}/blob?sig=presigned\r\nContent-Length: 0\r\n\r\n",
+            .{ status, cdn_port },
+        );
+    }
+    const url = try std.fmt.allocPrint(arena, "http://127.0.0.1:{d}/org/model/weights", .{hub.socket.address.getPort()});
+    var hub_ctx: Server = .{ .srv = &hub, .io = io, .replies = &replies };
+    const hub_thread = try std.Thread.spawn(.{}, Server.run, .{&hub_ctx});
+    var cdn_ctx: Server = .{ .srv = &cdn, .io = io, .replies = &.{"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"} };
+    const cdn_thread = try std.Thread.spawn(.{}, Server.run, .{&cdn_ctx});
+
+    var results: [2]anyerror!void = undefined;
+    var outputs: [2][1024]u8 = undefined;
+    var writers: [2]Io.Writer = undefined;
+    for (&results, &outputs, &writers) |*result, *buf, *w| {
+        w.* = .fixed(buf);
+        result.* = runProxy(gpa, io, &env_map, &.{
+            "caisson",          "proxy",        "--capsule",                 cap_path, "-k", id_path, "--url", url,
+            "--allow-loopback", "--allow-http", "--allow-non-default-ports",
+        }, w);
+    }
+    try hub_ctx.stop(hub_thread);
+    try cdn_ctx.stop(cdn_thread);
+
+    try std.testing.expectEqual(@as(usize, 0), cdn_ctx.requests);
+    for (results, replies, &writers) |result, reply, *w| {
+        try result;
+        try std.testing.expectEqualStrings(reply, w.buffered());
+    }
+    try std.testing.expectEqual(@as(usize, 2), hub_ctx.requests);
+    try std.testing.expectEqual(@as(usize, 2), hub_ctx.with_token);
+}
+
 test "proxy CLI parsers validate IPs and headers" {
     const v4 = try parseIpAddr("142.250.190.78");
     try std.testing.expectEqual(caisson.broker.IpAddr{ .v4 = .{ 142, 250, 190, 78 } }, v4);

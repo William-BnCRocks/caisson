@@ -308,15 +308,13 @@ pub fn parseManifest(
     return entries_out[0..count];
 }
 
-/// Seals `plaintext` into a standard C2SP age v1.3 blob for one or more PQ recipients.
-/// Callers MUST supply fresh CSPRNG `file_key`, `payload_nonce`, and per-recipient `encaps_seeds`
-/// for every seal outside fixed test vectors.
-pub fn sealDeterministic(
+/// Writes a complete age v1 header that wraps `file_key` for each recipient, including the MAC line.
+/// Callers MUST supply a fresh CSPRNG `file_key` and per-recipient `encaps_seeds` for every seal
+/// outside fixed test vectors. Wipes partial output on error.
+pub fn formatHeader(
     recipients: []const Recipient,
     file_key: *const wipe.Secret(stanza.FILE_KEY_LEN),
-    payload_nonce: *const [stream.NONCE_LEN]u8,
     encaps_seeds: []const wipe.Secret(ENCAPS_SEED_LEN),
-    plaintext: []const u8,
     out: []u8,
 ) Error![]u8 {
     if (recipients.len == 0) return error.NoRecipients;
@@ -325,17 +323,11 @@ pub fn sealDeterministic(
 
     if (slicesOverlap(out, std.mem.sliceAsBytes(recipients)) or
         slicesOverlap(out, std.mem.sliceAsBytes(encaps_seeds)) or
-        slicesOverlap(out, plaintext) or
-        slicesOverlap(out, payload_nonce) or
         slicesOverlap(out, file_key.asSlice()))
     {
         return error.OverlappingBuffers;
     }
-    for (encaps_seeds) |*seed| {
-        if (slicesOverlap(out, seed.asSlice())) return error.OverlappingBuffers;
-    }
 
-    const payload_len = try stream.encryptedPayloadLen(plaintext.len);
     var pos: usize = 0;
     errdefer wipe.slice(out[0..pos]);
 
@@ -370,8 +362,7 @@ pub fn sealDeterministic(
     const footer_len = stanza.FOOTER_PREFIX.len + stanza.MAC_B64_LEN + 1;
     const header_total = std.math.add(usize, pos, footer_len) catch return error.HeaderTooLarge;
     if (header_total > stanza.MAX_HEADER_LEN) return error.HeaderTooLarge;
-    const total_len = std.math.add(usize, header_total, payload_len) catch return error.StreamTooLong;
-    if (out.len < total_len) return error.OutputTooSmall;
+    if (out.len < header_total) return error.OutputTooSmall;
 
     @memcpy(out[pos..][0..3], "---");
     const mac_input = out[0 .. pos + 3];
@@ -386,11 +377,157 @@ pub fn sealDeterministic(
     out[pos] = '\n';
     pos += 1;
     std.debug.assert(pos == header_total);
-
-    const payload = try stream.encryptPayload(file_key, payload_nonce, plaintext, out[pos..]);
-    pos += payload.len;
-    std.debug.assert(pos == total_len);
     return out[0..pos];
+}
+
+/// Seals `plaintext` into a standard C2SP age v1.3 blob for one or more PQ recipients.
+/// Callers MUST supply fresh CSPRNG `file_key`, `payload_nonce`, and per-recipient `encaps_seeds`
+/// for every seal outside fixed test vectors.
+pub fn sealDeterministic(
+    recipients: []const Recipient,
+    file_key: *const wipe.Secret(stanza.FILE_KEY_LEN),
+    payload_nonce: *const [stream.NONCE_LEN]u8,
+    encaps_seeds: []const wipe.Secret(ENCAPS_SEED_LEN),
+    plaintext: []const u8,
+    out: []u8,
+) Error![]u8 {
+    if (slicesOverlap(out, plaintext) or slicesOverlap(out, payload_nonce)) {
+        return error.OverlappingBuffers;
+    }
+    const payload_len = try stream.encryptedPayloadLen(plaintext.len);
+
+    const header = try formatHeader(recipients, file_key, encaps_seeds, out);
+    errdefer wipe.slice(header);
+    const total_len = std.math.add(usize, header.len, payload_len) catch return error.StreamTooLong;
+    if (out.len < total_len) return error.OutputTooSmall;
+
+    const payload = try stream.encryptPayload(file_key, payload_nonce, plaintext, out[header.len..]);
+    std.debug.assert(header.len + payload.len == total_len);
+    return out[0..total_len];
+}
+
+pub const StreamError = Error || error{ ReadFailed, WriteFailed };
+
+/// Working memory for `sealStream` and `unsealXWingStream`. The size is fixed, whatever the
+/// stream length. Both functions wipe it before they return.
+pub const StreamScratch = struct {
+    /// One byte over the limit, so `parseHeader` can tell an oversized header from a short one.
+    header: [stanza.MAX_HEADER_LEN + 1]u8,
+    /// One byte over a chunk: reading it proves that the chunk before it is not the last.
+    input: [stream.ENCRYPTED_CHUNK_SIZE + 1]u8,
+    output: [stream.ENCRYPTED_CHUNK_SIZE]u8,
+
+    pub fn deinit(self: *StreamScratch) void {
+        wipe.slice(&self.header);
+        wipe.slice(&self.input);
+        wipe.slice(&self.output);
+    }
+};
+
+/// Seals everything left in `reader` into `writer`, one 64 KiB chunk at a time. The bytes are
+/// identical to `sealDeterministic`, and the same rules for fresh randomness apply.
+/// Does not flush `writer`.
+pub fn sealStream(
+    recipients: []const Recipient,
+    file_key: *const wipe.Secret(stanza.FILE_KEY_LEN),
+    payload_nonce: *const [stream.NONCE_LEN]u8,
+    encaps_seeds: []const wipe.Secret(ENCAPS_SEED_LEN),
+    reader: *std.Io.Reader,
+    writer: *std.Io.Writer,
+    scratch: *StreamScratch,
+) StreamError!void {
+    defer scratch.deinit();
+
+    try writer.writeAll(try formatHeader(recipients, file_key, encaps_seeds, &scratch.header));
+    try writer.writeAll(payload_nonce);
+
+    var enc: stream.Encryptor = .empty;
+    defer enc.deinit();
+    enc.init(file_key, payload_nonce);
+
+    const window = scratch.input[0 .. stream.CHUNK_SIZE + 1];
+    var filled: usize = 0;
+    while (true) {
+        filled += try reader.readSliceShort(window[filled..]);
+        const is_final = filled <= stream.CHUNK_SIZE;
+        const chunk = window[0..@min(filled, stream.CHUNK_SIZE)];
+        try writer.writeAll(try enc.encryptChunk(chunk, is_final, &scratch.output));
+        if (is_final) return;
+        window[0] = window[stream.CHUNK_SIZE];
+        filled = 1;
+    }
+}
+
+/// Reads one age header from `reader` into `buf` and leaves `reader` at the payload.
+/// Input without a complete header is returned as read, for `parseHeader` to reject.
+fn readHeader(reader: *std.Io.Reader, buf: []u8) error{ReadFailed}![]u8 {
+    var len: usize = 0;
+    var footer: ?usize = null;
+    while (len < buf.len) {
+        const available = reader.peekGreedy(1) catch |err| switch (err) {
+            error.EndOfStream => break,
+            error.ReadFailed => return error.ReadFailed,
+        };
+        const take = @min(available.len, buf.len - len);
+        @memcpy(buf[len..][0..take], available[0..take]);
+
+        const seen = buf[0 .. len + take];
+        const footer_marker = "\n" ++ stanza.FOOTER_PREFIX;
+        if (footer == null) {
+            const from = len -| (footer_marker.len - 1);
+            if (std.mem.indexOfPos(u8, seen, from, footer_marker)) |i| footer = i + 1;
+        }
+        if (footer) |start| {
+            if (std.mem.indexOfScalarPos(u8, seen, @max(start, len), '\n')) |nl| {
+                reader.toss(nl + 1 - len);
+                return buf[0 .. nl + 1];
+            }
+        }
+        reader.toss(take);
+        len += take;
+    }
+    return buf[0..len];
+}
+
+/// Unseals the age blob left in `reader` into `writer`, one 64 KiB chunk at a time, applying the
+/// same header and policy checks as `unsealXWingWithPolicy` before any payload is decrypted.
+///
+/// Each chunk is written as soon as it authenticates, so a stream that was cut short or altered
+/// part way fails after its earlier chunks were written. Only a successful return proves that the
+/// output is complete. `reader` needs a non-empty buffer. Does not flush `writer`.
+pub fn unsealXWingStream(
+    reader: *std.Io.Reader,
+    sk_r: *const wipe.Secret(hpke.XWing.SECRET_KEY_LEN),
+    policy: stanza.PqPolicy,
+    writer: *std.Io.Writer,
+    scratch: *StreamScratch,
+) StreamError!void {
+    defer scratch.deinit();
+
+    var file_key: wipe.Secret(stanza.FILE_KEY_LEN) = .empty;
+    defer file_key.deinit();
+    const header = try readHeader(reader, &scratch.header);
+    _ = try stanza.unwrapHeaderXWingWithPolicy(header, sk_r, policy, &file_key);
+
+    var nonce: [stream.NONCE_LEN]u8 = undefined;
+    if (try reader.readSliceShort(&nonce) < nonce.len) return error.InvalidStream;
+
+    var dec: stream.Decryptor = .empty;
+    defer dec.deinit();
+    dec.init(&file_key, &nonce);
+
+    const window = &scratch.input;
+    var filled: usize = 0;
+    while (true) {
+        filled += try reader.readSliceShort(window[filled..]);
+        if (filled < stream.TAG_LEN) return error.InvalidStream;
+        const is_final = filled <= stream.ENCRYPTED_CHUNK_SIZE;
+        const chunk = window[0..@min(filled, stream.ENCRYPTED_CHUNK_SIZE)];
+        try writer.writeAll(try dec.decryptChunk(chunk, is_final, &scratch.output));
+        if (is_final) return;
+        window[0] = window[stream.ENCRYPTED_CHUNK_SIZE];
+        filled = 1;
+    }
 }
 
 /// Unseals a C2SP age v1.4 blob using an X-Wing identity `sk_r` under `policy` into `out`.
@@ -625,4 +762,186 @@ test "multi-recipient PQ age seal/unseal manifest end-to-end and overlap/wipe gu
     );
     try std.testing.expect(wipe.isAllZero(&pt_scratch));
     try std.testing.expect(wipe.isAllZero(&storage_buf));
+}
+
+const StreamFixture = struct {
+    sk: wipe.Secret(hpke.XWing.SECRET_KEY_LEN) = .empty,
+    recipient: [1]Recipient = undefined,
+    file_key: wipe.Secret(stanza.FILE_KEY_LEN) = .empty,
+    nonce: [stream.NONCE_LEN]u8 = @splat(0x5c),
+    seeds: [1]wipe.Secret(ENCAPS_SEED_LEN) = .{.empty},
+
+    fn init(self: *StreamFixture) !void {
+        @memset(self.sk.asMutSlice(), 0x31);
+        @memset(self.file_key.asMutSlice(), 0x32);
+        @memset(self.seeds[0].asMutSlice(), 0x33);
+        var pk: [hpke.XWing.PUBLIC_KEY_LEN]u8 = undefined;
+        try hpke.XWing.derivePublicKey(&self.sk, &pk);
+        self.recipient = .{.{ .mlkem768_x25519 = pk }};
+    }
+
+    fn seal(self: *const StreamFixture, plaintext: []const u8, out: []u8) ![]u8 {
+        return sealDeterministic(&self.recipient, &self.file_key, &self.nonce, &self.seeds, plaintext, out);
+    }
+
+    /// Unseals `blob`, checking that nothing but a prefix of `plaintext` is ever written.
+    fn expectUnseal(
+        self: *const StreamFixture,
+        blob: []const u8,
+        plaintext: []const u8,
+        out: []u8,
+        scratch: *StreamScratch,
+    ) !void {
+        var reader: std.Io.Reader = .fixed(blob);
+        var writer: std.Io.Writer = .fixed(out);
+        const result = unsealXWingStream(&reader, &self.sk, .strict_pq, &writer, scratch);
+        try std.testing.expect(std.mem.startsWith(u8, plaintext, writer.buffered()));
+        try std.testing.expect(wipe.isAllZero(std.mem.asBytes(scratch)));
+        try result;
+        try std.testing.expectEqual(plaintext.len, writer.buffered().len);
+    }
+};
+
+test "sealStream and unsealXWingStream match the one-shot functions at every chunk boundary" {
+    const gpa = std.testing.allocator;
+    var fx: StreamFixture = .{};
+    try fx.init();
+    const scratch = try gpa.create(StreamScratch);
+    defer gpa.destroy(scratch);
+
+    const max_len = 2 * stream.CHUNK_SIZE + 17;
+    const plaintext = try gpa.alloc(u8, max_len);
+    defer gpa.free(plaintext);
+    for (plaintext, 0..) |*b, i| b.* = @truncate(i *% 167 +% (i >> 9));
+    const expected_buf = try gpa.alloc(u8, max_len + 4096);
+    defer gpa.free(expected_buf);
+    const actual_buf = try gpa.alloc(u8, max_len + 4096);
+    defer gpa.free(actual_buf);
+
+    for ([_]usize{
+        0,                     1,
+        stream.CHUNK_SIZE - 1, stream.CHUNK_SIZE,
+        stream.CHUNK_SIZE + 1, 2 * stream.CHUNK_SIZE,
+        max_len,
+    }) |len| {
+        const expected = try fx.seal(plaintext[0..len], expected_buf);
+
+        // Short reads, as from a pipe, must not move the chunk boundaries.
+        var read_buf: [64]u8 = undefined;
+        var source: std.testing.Reader = .init(&read_buf, &.{.{ .buffer = plaintext[0..len] }});
+        source.artificial_limit = .limited(1021);
+        var sealed: std.Io.Writer = .fixed(actual_buf);
+        try sealStream(&fx.recipient, &fx.file_key, &fx.nonce, &fx.seeds, &source.interface, &sealed, scratch);
+        try std.testing.expectEqualSlices(u8, expected, sealed.buffered());
+        try std.testing.expect(wipe.isAllZero(std.mem.asBytes(scratch)));
+
+        var blob: std.testing.Reader = .init(&read_buf, &.{.{ .buffer = expected }});
+        blob.artificial_limit = .limited(1021);
+        var opened: std.Io.Writer = .fixed(actual_buf);
+        try unsealXWingStream(&blob.interface, &fx.sk, .strict_pq, &opened, scratch);
+        try std.testing.expectEqualSlices(u8, plaintext[0..len], opened.buffered());
+    }
+}
+
+test "unsealXWingStream rejects truncated, altered, reordered, and extended streams" {
+    const gpa = std.testing.allocator;
+    var fx: StreamFixture = .{};
+    try fx.init();
+    const scratch = try gpa.create(StreamScratch);
+    defer gpa.destroy(scratch);
+
+    const plaintext = try gpa.alloc(u8, 2 * stream.CHUNK_SIZE + 100);
+    defer gpa.free(plaintext);
+    for (plaintext, 0..) |*b, i| b.* = @truncate(i *% 31 +% 7);
+    const buf = try gpa.alloc(u8, plaintext.len + 4096);
+    defer gpa.free(buf);
+    const out = try gpa.alloc(u8, plaintext.len + 4096);
+    defer gpa.free(out);
+
+    const blob = try fx.seal(plaintext, buf);
+    const payload = (try stanza.parseHeader(blob)).payload_offset;
+    const chunk0 = payload + stream.NONCE_LEN;
+    const chunk1 = chunk0 + stream.ENCRYPTED_CHUNK_SIZE;
+    const chunk2 = chunk1 + stream.ENCRYPTED_CHUNK_SIZE;
+
+    for ([_]struct { usize, StreamError }{
+        .{ 0, error.InvalidHeader },
+        .{ payload / 2, error.InvalidHeader },
+        .{ payload - 1, error.InvalidHeader },
+        .{ payload, error.InvalidStream },
+        .{ chunk0 - 1, error.InvalidStream },
+        .{ chunk0, error.InvalidStream },
+        .{ chunk0 + stream.TAG_LEN, error.AuthenticationFailed },
+        .{ chunk1 - 1, error.AuthenticationFailed },
+        .{ chunk1, error.AuthenticationFailed },
+        .{ chunk1 + 1, error.InvalidStream },
+        .{ chunk2, error.AuthenticationFailed },
+        .{ chunk2 + stream.TAG_LEN - 1, error.InvalidStream },
+        .{ chunk2 + stream.TAG_LEN, error.EmptyFinalChunk },
+        .{ blob.len - 1, error.AuthenticationFailed },
+    }) |case| {
+        try std.testing.expectError(case[1], fx.expectUnseal(blob[0..case[0]], plaintext, out, scratch));
+    }
+
+    for ([_]usize{ payload, chunk0, chunk1, chunk2, blob.len - 1 }) |at| {
+        blob[at] ^= 1;
+        defer blob[at] ^= 1;
+        try std.testing.expectError(error.AuthenticationFailed, fx.expectUnseal(blob, plaintext, out, scratch));
+    }
+
+    buf[blob.len] = 0;
+    try std.testing.expectError(
+        error.AuthenticationFailed,
+        fx.expectUnseal(buf[0 .. blob.len + 1], plaintext, out, scratch),
+    );
+
+    try fx.expectUnseal(blob, plaintext, out, scratch);
+    const first = blob[chunk0..chunk1];
+    for (first, blob[chunk1..chunk2]) |*a, *b| std.mem.swap(u8, a, b);
+    try std.testing.expectError(error.AuthenticationFailed, fx.expectUnseal(blob, plaintext, out, scratch));
+}
+
+test "unsealXWingStream applies header policy and size limits before any payload" {
+    const gpa = std.testing.allocator;
+    var fx: StreamFixture = .{};
+    try fx.init();
+    const scratch = try gpa.create(StreamScratch);
+    defer gpa.destroy(scratch);
+
+    var pq_stanza_buf: [4096]u8 = undefined;
+    var encaps_seed: wipe.Secret(hpke.XWing.ENCAPS_SEED_LEN) = .empty;
+    defer encaps_seed.deinit();
+    const pq_stanza = try stanza.formatMlKem768X25519Stanza(
+        &fx.recipient[0].mlkem768_x25519,
+        &fx.file_key,
+        &encaps_seed,
+        &pq_stanza_buf,
+    );
+    const classical_stanza = "-> X25519 AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\nAAAA\n";
+    const stanzas = try std.mem.concat(gpa, u8, &.{ pq_stanza, classical_stanza });
+    defer gpa.free(stanzas);
+
+    var blob: [8192]u8 = undefined;
+    const header = try stanza.buildHeader(stanzas, &fx.file_key, &blob);
+    const payload = try stream.encryptPayload(&fx.file_key, &fx.nonce, "mixed", blob[header.len..]);
+    const mixed = blob[0 .. header.len + payload.len];
+
+    var out: [64]u8 = undefined;
+    try std.testing.expectError(error.ClassicalRecipientPresent, fx.expectUnseal(mixed, "", &out, scratch));
+    var reader: std.Io.Reader = .fixed(mixed);
+    var writer: std.Io.Writer = .fixed(&out);
+    try unsealXWingStream(&reader, &fx.sk, .allow_mixed, &writer, scratch);
+    try std.testing.expectEqualStrings("mixed", writer.buffered());
+
+    // Endless input without a footer stops at the header limit, with the one-shot errors.
+    const endless = try gpa.alloc(u8, 2 * stanza.MAX_HEADER_LEN);
+    defer gpa.free(endless);
+    const line = "-> grease\n\n";
+    @memcpy(endless[0..stanza.VERSION_LINE.len], stanza.VERSION_LINE);
+    for (endless[stanza.VERSION_LINE.len..], 0..) |*b, i| b.* = line[i % line.len];
+    try std.testing.expectError(error.TooManyStanzas, unsealXWing(endless, &fx.sk, &out));
+    try std.testing.expectError(error.TooManyStanzas, fx.expectUnseal(endless, "", &out, scratch));
+    @memset(endless[stanza.VERSION_LINE.len + "-> ".len ..], 'x');
+    try std.testing.expectError(error.HeaderTooLarge, unsealXWing(endless, &fx.sk, &out));
+    try std.testing.expectError(error.HeaderTooLarge, fx.expectUnseal(endless, "", &out, scratch));
 }

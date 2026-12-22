@@ -79,6 +79,55 @@ fn parseCctvVector(raw: []const u8) !ParsedMeta {
     };
 }
 
+/// Runs `blob` through the streaming unseal with short reads and requires the one-shot result.
+fn expectStreamingMatches(
+    blob: []const u8,
+    sk: *const caisson.wipe.Secret(caisson.bech32.PQ_IDENTITY_SEED_LEN),
+    policy: caisson.stanza.PqPolicy,
+) !void {
+    const gpa = std.testing.allocator;
+    const one_shot_buf = try gpa.alloc(u8, blob.len);
+    defer gpa.free(one_shot_buf);
+    const streamed_buf = try gpa.alloc(u8, blob.len);
+    defer gpa.free(streamed_buf);
+    const scratch = try gpa.create(caisson.bundle.StreamScratch);
+    defer gpa.destroy(scratch);
+
+    var read_buf: [16]u8 = undefined;
+    var reader: std.testing.Reader = .init(&read_buf, &.{.{ .buffer = blob }});
+    reader.artificial_limit = .limited(7);
+    var writer: std.Io.Writer = .fixed(streamed_buf);
+    const streamed = caisson.bundle.unsealXWingStream(&reader.interface, sk, policy, &writer, scratch);
+
+    if (caisson.bundle.unsealXWingWithPolicy(blob, sk, policy, one_shot_buf)) |plaintext| {
+        try streamed;
+        try std.testing.expectEqualSlices(u8, plaintext, writer.buffered());
+    } else |err| {
+        try std.testing.expectError(err, streamed);
+    }
+}
+
+/// Puts a vector's payload behind a new PQ header for `file_key`, so that vectors written for
+/// other recipient types still exercise the streaming payload path.
+fn expectStreamingPayloadMatches(
+    file_key: *const caisson.wipe.Secret(caisson.stanza.FILE_KEY_LEN),
+    payload: []const u8,
+) !void {
+    var sk: caisson.wipe.Secret(caisson.bech32.PQ_IDENTITY_SEED_LEN) = .empty;
+    defer sk.deinit();
+    @memset(sk.asMutSlice(), 0x71);
+    var pk: [caisson.hpke.XWing.PUBLIC_KEY_LEN]u8 = undefined;
+    try caisson.hpke.XWing.derivePublicKey(&sk, &pk);
+    const seeds = [_]caisson.wipe.Secret(caisson.bundle.ENCAPS_SEED_LEN){.empty};
+
+    const gpa = std.testing.allocator;
+    const blob = try gpa.alloc(u8, 4096 + payload.len);
+    defer gpa.free(blob);
+    const header = try caisson.bundle.formatHeader(&.{.{ .mlkem768_x25519 = pk }}, file_key, &seeds, blob);
+    @memcpy(blob[header.len..][0..payload.len], payload);
+    try expectStreamingMatches(blob[0 .. header.len + payload.len], &sk, .strict_pq);
+}
+
 test "C2SP CCTV official age test vectors (mlkem768x25519, HMAC, STREAM)" {
     var raw_buf: [8192]u8 = undefined;
     var pt_buf: [64 * 1024]u8 = undefined;
@@ -94,6 +143,8 @@ test "C2SP CCTV official age test vectors (mlkem768x25519, HMAC, STREAM)" {
                 var sk: caisson.wipe.Secret(caisson.bech32.PQ_IDENTITY_SEED_LEN) = .empty;
                 defer sk.deinit();
                 try caisson.bech32.decodePqIdentity(id_str, &sk);
+                try expectStreamingMatches(meta.age_blob, &sk, .strict_pq);
+                try expectStreamingMatches(meta.age_blob, &sk, .allow_mixed);
 
                 if (std.mem.eql(u8, vec.name, "hybrid_and_x25519")) {
                     const info = try caisson.stanza.inspectHeader(meta.age_blob);
@@ -203,6 +254,7 @@ test "C2SP CCTV official age test vectors (mlkem768x25519, HMAC, STREAM)" {
                         defer fk.deinit();
                         fk.copyFrom(&fk_bytes);
                         try caisson.stanza.verifyHeaderMac(&fk, hdr.header_without_mac, &hdr.mac);
+                        try expectStreamingPayloadMatches(&fk, meta.age_blob[hdr.payload_offset..]);
                         const pt = try caisson.stream.decryptPayload(&fk, meta.age_blob[hdr.payload_offset..], &pt_buf);
                         if (meta.payload_sha256) |expected_hash| {
                             var actual_hash: [32]u8 = undefined;
@@ -217,6 +269,7 @@ test "C2SP CCTV official age test vectors (mlkem768x25519, HMAC, STREAM)" {
                         defer fk.deinit();
                         fk.copyFrom(&fk_bytes);
                         try caisson.stanza.verifyHeaderMac(&fk, hdr.header_without_mac, &hdr.mac);
+                        try expectStreamingPayloadMatches(&fk, meta.age_blob[hdr.payload_offset..]);
                         const dec_res = caisson.stream.decryptPayload(&fk, meta.age_blob[hdr.payload_offset..], &pt_buf);
                         if (dec_res) |_| {
                             return error.TestExpectedError;

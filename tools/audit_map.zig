@@ -67,6 +67,9 @@ fn mapSourceTarget(full_path: []const u8, default_target: []const u8) []const u8
     if (std.mem.eql(u8, full_path, "tests/oracle_age.zig")) {
         return "zig build oracle -Doracle=true";
     }
+    if (std.mem.eql(u8, full_path, "tests/stream_cli.zig")) {
+        return "zig build test-stream";
+    }
     if (std.mem.eql(u8, full_path, "tests/mobile_pic_probe.zig")) {
         return "zig build check-mobile-pic";
     }
@@ -225,6 +228,7 @@ test "mapSourceTarget maps each subsystem to its per-package test target" {
     try std.testing.expectEqualStrings("zig build test-oauth", mapSourceTarget("src/oauth.zig", "zig build test-core"));
     try std.testing.expectEqualStrings("zig build test-broker", mapSourceTarget("src/broker.zig", "zig build test-core"));
     try std.testing.expectEqualStrings("zig build test-broker", mapSourceTarget("src/capability_handle.zig", "zig build test-core"));
+    try std.testing.expectEqualStrings("zig build test-stream", mapSourceTarget("tests/stream_cli.zig", "zig build test-vectors"));
     try std.testing.expectEqualStrings("zig build test-core", mapSourceTarget("src/session.zig", "zig build test-core"));
     try std.testing.expectEqualStrings("zig build test-core", mapSourceTarget("src/root.zig", "zig build test-core"));
 }
