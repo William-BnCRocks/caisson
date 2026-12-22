@@ -38,6 +38,22 @@ The preflight checks OS randomness and an in-memory X-Wing round trip. It report
 
 **Upgrading from v0.4.1:** `unseal` and `run` now enforce strict post-quantum policy by default. Inspect existing inputs with `caisson inspect --strict file.age` before upgrading automated jobs. Header inspection alone does not authenticate ciphertext. The explicit `--allow-legacy-stanzas` option permits mixed inputs with a supported recipient. It does not implement unsupported recipient types.
 
+### Seal large files
+
+`caisson seal` and `caisson unseal` work in 64 KiB chunks, so memory use stays the
+same for any file size.
+
+```sh
+caisson seal -r age1pq1... -i backup.tar -o backup.tar.age
+caisson unseal -k identity.txt -i backup.tar.age -o backup.tar
+```
+
+With `-o`, `unseal` creates the output only after the whole file authenticates. A
+damaged or truncated input leaves an existing output unchanged. When it writes to
+stdout, it checks an input file in full before it writes anything, which means reading
+the file twice. Input from a pipe cannot be read twice. Each chunk is then written
+once it authenticates, so discard the output if `unseal` exits nonzero.
+
 ### Build from source
 
 ```sh
@@ -49,6 +65,21 @@ python3 examples/quickstart.py ./zig-out/bin/caisson
 zig build audit -j2 --summary all
 zig build test
 ```
+
+While editing, run only the tests you need. `-Dtest-filter` matches part of a test
+name, can be repeated, and works with every test step. It fails if nothing matches.
+`zig build audit` refuses it, because the audit always runs every test.
+
+```sh
+zig build test-cli -Dtest-filter=cmd_seal
+```
+
+A filtered `zig build test` leaves out the 24 MiB end-to-end test. Run that one with
+`zig build test-stream`.
+
+Run `git config core.hooksPath .githooks` once to enable the hooks. The pre-push hook
+audits the commits you push. It rejects a push while the working tree has
+uncommitted or untracked files.
 
 See [the standalone Zig consumer](https://github.com/William-BnCRocks/caisson/tree/v0.5.0/examples/consumer_smoke) for a working build using both public modules. From a source checkout run `zig build consumer-smoke`.
 
@@ -122,6 +153,10 @@ const sealed = try caisson.bundle.sealDeterministic(
 );
 const opened = try caisson.bundle.unsealXWing(sealed, &secret_key, pt_buf);
 ```
+
+For large inputs, `caisson.bundle.sealStream` and `unsealXWingStream` read from a
+`std.Io.Reader` and write to a `std.Io.Writer` with one fixed `StreamScratch`. The
+unsealed output is complete only if `unsealXWingStream` returns without an error.
 
 ## Roadmap
 

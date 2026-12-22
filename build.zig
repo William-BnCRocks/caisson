@@ -69,20 +69,82 @@ pub fn createClientModule(
     return mod;
 }
 
-fn addFileTestRun(
+/// Test artifacts and steps that share one `-Dtest-filter` selection.
+const TestSuite = struct {
     b: *std.Build,
-    path: []const u8,
     target: std.Build.ResolvedTarget,
     optimize: std.builtin.OptimizeMode,
-) *std.Build.Step.Run {
-    const t = b.addTest(.{
+    filters: []const []const u8,
+    filter_gate: *std.Build.Step.Compile,
+
+    fn addTest(self: TestSuite, root_module: *std.Build.Module) *std.Build.Step.Run {
+        return self.b.addRunArtifact(self.b.addTest(.{
+            .root_module = root_module,
+            .filters = self.filters,
+        }));
+    }
+
+    fn addFileTest(self: TestSuite, path: []const u8) *std.Build.Step.Run {
+        return self.addTest(self.b.createModule(.{
+            .root_source_file = self.b.path(path),
+            .target = self.target,
+            .optimize = self.optimize,
+        }));
+    }
+
+    /// Adds a step that runs `runs`. A filtered step fails when none of its test binaries
+    /// contains a match, because Zig itself reports zero matching tests as success.
+    fn addStep(
+        self: TestSuite,
+        name: []const u8,
+        description: []const u8,
+        runs: []const *std.Build.Step.Run,
+    ) *std.Build.Step {
+        const step = self.b.step(name, description);
+        for (runs) |run| step.dependOn(&run.step);
+        if (self.filters.len > 0) {
+            const gate = self.b.addRunArtifact(self.filter_gate);
+            gate.has_side_effects = true;
+            for (self.filters) |filter| gate.addArgs(&.{ "--filter", filter });
+            for (runs) |run| gate.addArtifactArg(run.producer.?);
+            step.dependOn(&gate.step);
+        }
+        return step;
+    }
+};
+
+/// The CLI built ReleaseSafe for `target`, without the optional HTTPS client.
+fn addSafeCli(b: *std.Build, target: std.Build.ResolvedTarget) *std.Build.Step.Compile {
+    const options = b.addOptions();
+    options.addOption(bool, "enable_https", false);
+    const options_mod = options.createModule();
+    const caisson_mod = b.createModule(.{
+        .root_source_file = b.path("src/root.zig"),
+        .target = target,
+        .optimize = .ReleaseSafe,
+    });
+    const client_mod = b.createModule(.{
+        .root_source_file = b.path("client/caisson_client.zig"),
+        .target = target,
+        .optimize = .ReleaseSafe,
+        .imports = &.{
+            .{ .name = "caisson", .module = caisson_mod },
+            .{ .name = "build_options", .module = options_mod },
+        },
+    });
+    return b.addExecutable(.{
+        .name = "caisson",
         .root_module = b.createModule(.{
-            .root_source_file = b.path(path),
+            .root_source_file = b.path("cmd/caisson/main.zig"),
             .target = target,
-            .optimize = optimize,
+            .optimize = .ReleaseSafe,
+            .imports = &.{
+                .{ .name = "caisson", .module = caisson_mod },
+                .{ .name = "caisson_client", .module = client_mod },
+                .{ .name = "build_options", .module = options_mod },
+            },
         }),
     });
-    return b.addRunArtifact(t);
 }
 
 pub fn build(b: *std.Build) void {
@@ -94,6 +156,12 @@ pub fn build(b: *std.Build) void {
         "https",
         "Enable outbound HTTPS via Sluice TLS 1.3 client (fetches lazy sluice dependency)",
     ) orelse false;
+
+    const test_filters = b.option(
+        []const []const u8,
+        "test-filter",
+        "Run only tests whose name contains this text (repeatable; fails if nothing matches)",
+    ) orelse &.{};
 
     const client_options = b.addOptions();
     client_options.addOption(bool, "enable_https", enable_https);
@@ -168,96 +236,116 @@ pub fn build(b: *std.Build) void {
     const run_step = b.step("run", "Run the caisson CLI");
     run_step.dependOn(&run_cmd.step);
 
+    const filter_gate_mod = b.createModule(.{
+        .root_source_file = b.path("tools/test_filter_gate.zig"),
+        .target = b.graph.host,
+        .optimize = .Debug,
+    });
+    const suite: TestSuite = .{
+        .b = b,
+        .target = target,
+        .optimize = optimize,
+        .filters = test_filters,
+        .filter_gate = b.addExecutable(.{ .name = "test_filter_gate", .root_module = filter_gate_mod }),
+    };
+
     // Core umbrella and per-subsystem test steps
-    const run_core_tests = addFileTestRun(b, "src/root.zig", target, optimize);
-    const test_core_step = b.step("test-core", "Run all core library unit tests");
-    test_core_step.dependOn(&run_core_tests.step);
-
-    const test_age_step = b.step("test-age", "Run post-quantum age v1.3 kernel tests");
-    for ([_][]const u8{
-        "src/wipe.zig",
-        "src/bech32.zig",
-        "src/hpke.zig",
-        "src/stanza.zig",
-        "src/stream.zig",
-        "src/bundle.zig",
-    }) |p| {
-        test_age_step.dependOn(&addFileTestRun(b, p, target, optimize).step);
-    }
-
-    const test_otp_step = b.step("test-otp", "Run HOTP/TOTP and otpauth URI tests");
-    test_otp_step.dependOn(&addFileTestRun(b, "src/otp.zig", target, optimize).step);
-
-    const test_vault_step = b.step("test-vault", "Run blind-blob vault and encrypted index tests");
-    test_vault_step.dependOn(&addFileTestRun(b, "src/vault.zig", target, optimize).step);
-    test_vault_step.dependOn(&addFileTestRun(b, "src/vault_index.zig", target, optimize).step);
-
-    const test_capsule_step = b.step("test-capsule", "Run action capsule and revocation store tests");
-    test_capsule_step.dependOn(&addFileTestRun(b, "src/capsule.zig", target, optimize).step);
-    test_capsule_step.dependOn(&addFileTestRun(b, "src/revocation.zig", target, optimize).step);
-
-    const test_oauth_step = b.step("test-oauth", "Run OAuth refresh lease and audit log tests");
-    test_oauth_step.dependOn(&addFileTestRun(b, "src/oauth.zig", target, optimize).step);
-    test_oauth_step.dependOn(&addFileTestRun(b, "src/audit_log.zig", target, optimize).step);
-
-    const test_broker_step = b.step("test-broker", "Run sans-IO capability broker tests");
-    test_broker_step.dependOn(&addFileTestRun(b, "src/broker.zig", target, optimize).step);
-    test_broker_step.dependOn(&addFileTestRun(b, "src/capability_handle.zig", target, optimize).step);
-
-    const cli_tests = b.addTest(.{
-        .root_module = cli_exe.root_module,
+    const run_core_tests = suite.addFileTest("src/root.zig");
+    _ = suite.addStep("test-core", "Run all core library unit tests", &.{run_core_tests});
+    _ = suite.addStep("test-age", "Run post-quantum age v1.3 kernel tests", &.{
+        suite.addFileTest("src/wipe.zig"),
+        suite.addFileTest("src/bech32.zig"),
+        suite.addFileTest("src/hpke.zig"),
+        suite.addFileTest("src/stanza.zig"),
+        suite.addFileTest("src/stream.zig"),
+        suite.addFileTest("src/bundle.zig"),
     });
-    const run_cli_tests = b.addRunArtifact(cli_tests);
-    const test_cli_step = b.step("test-cli", "Run CLI unit tests");
-    test_cli_step.dependOn(&run_cli_tests.step);
-
-    const client_tests = b.addTest(.{
-        .root_module = caisson_client_mod,
+    _ = suite.addStep("test-otp", "Run HOTP/TOTP and otpauth URI tests", &.{
+        suite.addFileTest("src/otp.zig"),
     });
-    const run_client_tests = b.addRunArtifact(client_tests);
-    const test_client_step = b.step("test-client", "Run caisson_client unit tests");
-    test_client_step.dependOn(&run_client_tests.step);
+    _ = suite.addStep("test-vault", "Run blind-blob vault and encrypted index tests", &.{
+        suite.addFileTest("src/vault.zig"),
+        suite.addFileTest("src/vault_index.zig"),
+    });
+    _ = suite.addStep("test-capsule", "Run action capsule and revocation store tests", &.{
+        suite.addFileTest("src/capsule.zig"),
+        suite.addFileTest("src/revocation.zig"),
+    });
+    _ = suite.addStep("test-oauth", "Run OAuth refresh lease and audit log tests", &.{
+        suite.addFileTest("src/oauth.zig"),
+        suite.addFileTest("src/audit_log.zig"),
+    });
+    _ = suite.addStep("test-broker", "Run sans-IO capability broker tests", &.{
+        suite.addFileTest("src/broker.zig"),
+        suite.addFileTest("src/capability_handle.zig"),
+    });
+
+    const run_cli_tests = suite.addTest(cli_exe.root_module);
+    _ = suite.addStep("test-cli", "Run CLI unit tests", &.{run_cli_tests});
+
+    const run_client_tests = suite.addTest(caisson_client_mod);
+    _ = suite.addStep("test-client", "Run caisson_client unit tests", &.{run_client_tests});
 
     // Offline C2SP/CCTV official test vectors
-    const vector_tests = b.addTest(.{
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("tests/c2sp_vectors.zig"),
-            .target = target,
-            .optimize = optimize,
-            .imports = &.{
-                .{ .name = "caisson", .module = caisson_mod },
-            },
-        }),
+    const run_vector_tests = suite.addTest(b.createModule(.{
+        .root_source_file = b.path("tests/c2sp_vectors.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "caisson", .module = caisson_mod },
+        },
+    }));
+    _ = suite.addStep("test-vectors", "Run official C2SP/CCTV age test vectors", &.{run_vector_tests});
+
+    // Windows cross-compile check (offline, zero C deps)
+    const windows_target = b.resolveTargetQuery(.{
+        .cpu_arch = .x86_64,
+        .os_tag = .windows,
+        .abi = .gnu,
     });
-    const run_vector_tests = b.addRunArtifact(vector_tests);
-    const test_vectors_step = b.step("test-vectors", "Run official C2SP/CCTV age test vectors");
-    test_vectors_step.dependOn(&run_vector_tests.step);
+    const windows_cli_exe = addSafeCli(b, windows_target);
+
+    // Drives the real CLI over a file larger than its memory budget. The CLI is optimized
+    // because Debug ChaCha20 would take over a minute here. Windows shares the build above.
+    const stream_cli = if (target.result.os.tag == .windows and target.result.cpu.arch == .x86_64)
+        windows_cli_exe
+    else
+        addSafeCli(b, target);
+    const stream_options = b.addOptions();
+    stream_options.addOptionPath("caisson_exe", stream_cli.getEmittedBin());
+    const run_stream_tests = suite.addTest(b.createModule(.{
+        .root_source_file = b.path("tests/stream_cli.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "caisson", .module = caisson_mod },
+            .{ .name = "build_options", .module = stream_options.createModule() },
+        },
+    }));
+    _ = suite.addStep("test-stream", "Seal and unseal a file over 20 MiB with the real CLI", &.{run_stream_tests});
 
     // Opt-in Sinebar differential oracle (uses lazy sinebar dep only when requested)
     const with_oracle = b.option(bool, "oracle", "Enable Sinebar differential oracle step") orelse false;
-    const oracle_step = b.step("oracle", "Run Sinebar differential oracle against stock age (pass -Doracle=true)");
+    const oracle_description = "Run Sinebar differential oracle against stock age (pass -Doracle=true)";
     if (with_oracle) {
         if (b.lazyDependency("sinebar", .{
             .target = target,
             .optimize = optimize,
         })) |sinebar_dep| {
-            const oracle_tests = b.addTest(.{
-                .root_module = b.createModule(.{
-                    .root_source_file = b.path("tests/oracle_age.zig"),
-                    .target = target,
-                    .optimize = optimize,
-                    .imports = &.{
-                        .{ .name = "caisson", .module = caisson_mod },
-                        .{ .name = "sinebar", .module = sinebar_dep.module("sinebar") },
-                    },
-                }),
-            });
-            const run_oracle_tests = b.addRunArtifact(oracle_tests);
-            oracle_step.dependOn(&run_oracle_tests.step);
+            const run_oracle_tests = suite.addTest(b.createModule(.{
+                .root_source_file = b.path("tests/oracle_age.zig"),
+                .target = target,
+                .optimize = optimize,
+                .imports = &.{
+                    .{ .name = "caisson", .module = caisson_mod },
+                    .{ .name = "sinebar", .module = sinebar_dep.module("sinebar") },
+                },
+            }));
+            _ = suite.addStep("oracle", oracle_description, &.{run_oracle_tests});
         }
     } else {
         const fail_oracle = b.addFail("oracle step requires -Doracle=true (fetches lazy sinebar dependency and requires stock `age` v1.3+ on PATH)");
-        oracle_step.dependOn(&fail_oracle.step);
+        b.step("oracle", oracle_description).dependOn(&fail_oracle.step);
     }
 
     // Host tools: audit-boundaries and audit-map
@@ -273,14 +361,10 @@ pub fn build(b: *std.Build) void {
         .root_module = audit_boundaries_mod,
     });
     const run_audit_boundaries = b.addRunArtifact(audit_boundaries_exe);
-    const audit_boundaries_tests = b.addTest(.{
-        .root_module = audit_boundaries_mod,
-    });
-    const run_audit_boundaries_tests = b.addRunArtifact(audit_boundaries_tests);
+    const run_audit_boundaries_tests = suite.addTest(audit_boundaries_mod);
 
-    const audit_boundaries_step = b.step("audit-boundaries", "Enforce kernel purity and comment boundaries");
+    const audit_boundaries_step = suite.addStep("audit-boundaries", "Enforce kernel purity and comment boundaries", &.{run_audit_boundaries_tests});
     audit_boundaries_step.dependOn(&run_audit_boundaries.step);
-    audit_boundaries_step.dependOn(&run_audit_boundaries_tests.step);
 
     const audit_map_mod = b.createModule(.{
         .root_source_file = b.path("tools/audit_map.zig"),
@@ -292,14 +376,10 @@ pub fn build(b: *std.Build) void {
         .root_module = audit_map_mod,
     });
     const run_audit_map = b.addRunArtifact(audit_map_exe);
-    const audit_map_tests = b.addTest(.{
-        .root_module = audit_map_mod,
-    });
-    const run_audit_map_tests = b.addRunArtifact(audit_map_tests);
+    const run_audit_map_tests = suite.addTest(audit_map_mod);
 
-    const audit_map_step = b.step("audit-map", "Print live file-to-test-target inventory");
+    const audit_map_step = suite.addStep("audit-map", "Print live file-to-test-target inventory", &.{run_audit_map_tests});
     audit_map_step.dependOn(&run_audit_map.step);
-    audit_map_step.dependOn(&run_audit_map_tests.step);
 
     const mutant_audit_mod = b.createModule(.{
         .root_source_file = b.path("tools/mutant_audit.zig"),
@@ -313,10 +393,7 @@ pub fn build(b: *std.Build) void {
     const run_mutant_audit = b.addRunArtifact(mutant_audit_exe);
     run_mutant_audit.addArg(b.graph.zig_exe);
     run_mutant_audit.addPassthruArgs();
-    const mutant_audit_tests = b.addTest(.{
-        .root_module = mutant_audit_mod,
-    });
-    const run_mutant_audit_tests = b.addRunArtifact(mutant_audit_tests);
+    const run_mutant_audit_tests = suite.addTest(mutant_audit_mod);
     for ([_][]const u8{
         "src/stanza.zig",
         "src/stream.zig",
@@ -335,14 +412,18 @@ pub fn build(b: *std.Build) void {
     const test_mutants_step = b.step("test-mutants", "Run AST-anchored security-boundary and crypto-break mutant audit");
     test_mutants_step.dependOn(&run_mutant_audit.step);
 
-    const test_step = b.step("test", "Run all unit tests");
-    test_step.dependOn(&run_core_tests.step);
-    test_step.dependOn(&run_cli_tests.step);
-    test_step.dependOn(&run_client_tests.step);
-    test_step.dependOn(&run_vector_tests.step);
-    test_step.dependOn(&run_audit_boundaries_tests.step);
-    test_step.dependOn(&run_audit_map_tests.step);
-    test_step.dependOn(&run_mutant_audit_tests.step);
+    const unit_tests = [_]*std.Build.Step.Run{
+        run_core_tests,
+        run_cli_tests,
+        run_client_tests,
+        run_vector_tests,
+        run_audit_boundaries_tests,
+        run_audit_map_tests,
+        run_mutant_audit_tests,
+    };
+    const test_step = suite.addStep("test", "Run all tests", &unit_tests);
+    // A filtered run is for quick iteration, so it does not wait for the optimized CLI build.
+    if (test_filters.len == 0) test_step.dependOn(&run_stream_tests.step);
 
     // Consumer smoke check (offline isolated cache, 1 MB stack)
     const consumer_smoke_cmd = b.addSystemCommand(&.{
@@ -404,44 +485,6 @@ pub fn build(b: *std.Build) void {
             .optimize = .ReleaseSafe,
             .imports = &.{
                 .{ .name = "caisson", .module = freestanding_caisson_mod },
-            },
-        }),
-    });
-
-    // Windows cross-compile check (offline, zero C deps)
-    const windows_target = b.resolveTargetQuery(.{
-        .cpu_arch = .x86_64,
-        .os_tag = .windows,
-        .abi = .gnu,
-    });
-    const win_options = b.addOptions();
-    win_options.addOption(bool, "enable_https", false);
-    const win_options_mod = win_options.createModule();
-
-    const windows_caisson_mod = b.createModule(.{
-        .root_source_file = b.path("src/root.zig"),
-        .target = windows_target,
-        .optimize = .ReleaseSafe,
-    });
-    const windows_caisson_client_mod = b.createModule(.{
-        .root_source_file = b.path("client/caisson_client.zig"),
-        .target = windows_target,
-        .optimize = .ReleaseSafe,
-        .imports = &.{
-            .{ .name = "caisson", .module = windows_caisson_mod },
-            .{ .name = "build_options", .module = win_options_mod },
-        },
-    });
-    const windows_cli_exe = b.addExecutable(.{
-        .name = "caisson",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("cmd/caisson/main.zig"),
-            .target = windows_target,
-            .optimize = .ReleaseSafe,
-            .imports = &.{
-                .{ .name = "caisson", .module = windows_caisson_mod },
-                .{ .name = "caisson_client", .module = windows_caisson_client_mod },
-                .{ .name = "build_options", .module = win_options_mod },
             },
         }),
     });
@@ -555,6 +598,11 @@ pub fn build(b: *std.Build) void {
 
     // Umbrella mechanical audit gate
     const audit_step = b.step("audit", "Run full deterministic verification gate");
+    if (test_filters.len > 0) {
+        const fail_filtered_audit = b.addFail("audit always runs every test; remove -Dtest-filter");
+        audit_step.dependOn(&fail_filtered_audit.step);
+        return;
+    }
     audit_step.dependOn(&fmt_check.step);
     audit_step.dependOn(&run_audit_boundaries.step);
     audit_step.dependOn(&run_audit_boundaries_tests.step);
@@ -565,6 +613,7 @@ pub fn build(b: *std.Build) void {
     audit_step.dependOn(&run_cli_tests.step);
     audit_step.dependOn(&run_client_tests.step);
     audit_step.dependOn(&run_vector_tests.step);
+    audit_step.dependOn(&run_stream_tests.step);
     audit_step.dependOn(&run_core_tests_safe.step);
     audit_step.dependOn(&freestanding_obj.step);
     audit_step.dependOn(&windows_cli_exe.step);

@@ -3,6 +3,7 @@ const builtin = @import("builtin");
 const Io = std.Io;
 const caisson = @import("caisson");
 const vault_store = @import("vault_store.zig");
+const cmd_seal = @import("cmd_seal.zig");
 const cmd_vault = @import("cmd_vault.zig");
 const cmd_capsule = @import("cmd_capsule.zig");
 const cmd_proxy = @import("cmd_proxy.zig");
@@ -11,9 +12,24 @@ const cmd_exec = @import("cmd_exec.zig");
 const cmd_serve = @import("cmd_serve.zig");
 const win_platform = @import("win_platform.zig");
 
-const MAX_CLI_INPUT_BYTES: usize = 16 * 1024 * 1024;
+comptime {
+    // Reference every file with tests here. Inside a test block, a test filter would hide them.
+    if (builtin.is_test) {
+        _ = vault_store;
+        _ = cmd_seal;
+        _ = cmd_vault;
+        _ = cmd_capsule;
+        _ = cmd_proxy;
+        _ = adapters;
+        _ = cmd_exec;
+        _ = cmd_serve;
+        _ = win_platform;
+        _ = @import("vfs_fault_test.zig");
+        _ = @import("chaos_clock_ipc_test.zig");
+    }
+}
+
 const MAX_IDENTITY_FILE_BYTES: usize = 64 * 1024;
-const MAX_RECIPIENTS_FILE_BYTES: usize = 256 * 1024;
 
 pub const Command = enum {
     check,
@@ -404,25 +420,6 @@ pub fn parseIdentityText(
     return error.MissingIdentity;
 }
 
-/// Parses one or more Bech32 PQ recipients from a recipients file's text
-/// (one per line, ignoring blank lines and `#` comments).
-pub fn parseRecipientsText(
-    text: []const u8,
-    out: []caisson.bundle.Recipient,
-    count_io: *usize,
-) !void {
-    var pos: usize = 0;
-    while (pos < text.len) {
-        const nl = std.mem.indexOfScalarPos(u8, text, pos, '\n') orelse text.len;
-        const line = std.mem.trim(u8, text[pos..nl], " \t\r");
-        pos = if (nl < text.len) nl + 1 else text.len;
-        if (line.len == 0 or line[0] == '#') continue;
-        if (count_io.* >= out.len) return error.TooManyRecipients;
-        out[count_io.*] = try caisson.bundle.Recipient.parse(line);
-        count_io.* += 1;
-    }
-}
-
 fn secretFilePermissions() Io.File.Permissions {
     return if (builtin.os.tag == .windows) .default_file else .fromMode(0o600);
 }
@@ -473,15 +470,6 @@ fn readAllBoundedWiping(
         gpa.free(buf);
     }
     return exact;
-}
-
-fn readInputBytes(gpa: std.mem.Allocator, io: Io, path: ?[]const u8, max_bytes: usize) ![]u8 {
-    if (path) |p| {
-        var file = try Io.Dir.cwd().openFile(io, p, .{});
-        defer file.close(io);
-        return readAllBoundedWiping(gpa, io, file, max_bytes);
-    }
-    return readAllBoundedWiping(gpa, io, .stdin(), max_bytes);
 }
 
 fn readHeaderPrefixFromFile(gpa: std.mem.Allocator, io: Io, file: Io.File) ![]u8 {
@@ -542,60 +530,22 @@ fn readHeaderPrefix(gpa: std.mem.Allocator, io: Io, path: ?[]const u8) ![]u8 {
     return readHeaderPrefixFromFile(gpa, io, .stdin());
 }
 
-fn writeOutputBytes(
-    gpa: std.mem.Allocator,
-    io: Io,
-    path: ?[]const u8,
-    data: []const u8,
-    secret_mode: bool,
-    no_replace: bool,
-) !void {
+/// Writes a new identity to `path`, refusing to replace an existing file, or to stdout.
+fn writeNewIdentity(io: Io, path: ?[]const u8, data: []const u8) !void {
     if (path) |p| {
-        if (!secret_mode) {
-            try Io.Dir.cwd().writeFile(io, .{ .sub_path = p, .data = data });
-            return;
-        }
-        if (no_replace) {
-            var file = try Io.Dir.cwd().createFile(io, p, .{
-                .exclusive = true,
-                .permissions = secretFilePermissions(),
-            });
-            errdefer Io.Dir.cwd().deleteFile(io, p) catch {};
-            defer file.close(io);
-            try file.writeStreamingAll(io, data);
-            try file.sync(io);
-            return;
-        }
-        var rand_bytes: [8]u8 = undefined;
-        try io.randomSecure(&rand_bytes);
-        const dir_name = std.fs.path.dirname(p);
-        const hex = std.fmt.bytesToHex(rand_bytes, .lower);
-        const tmp_path = if (dir_name) |d|
-            try std.fmt.allocPrint(gpa, "{s}/.caisson.tmp.{s}", .{ d, hex })
-        else
-            try std.fmt.allocPrint(gpa, ".caisson.tmp.{s}", .{hex});
-        defer gpa.free(tmp_path);
-
-        var file = try Io.Dir.cwd().createFile(io, tmp_path, .{
+        var file = try Io.Dir.cwd().createFile(io, p, .{
             .exclusive = true,
             .permissions = secretFilePermissions(),
         });
-        var cleanup_tmp = true;
-        errdefer if (cleanup_tmp) Io.Dir.cwd().deleteFile(io, tmp_path) catch {};
-
-        {
-            defer file.close(io);
-            try file.writeStreamingAll(io, data);
-            try file.sync(io);
-        }
-
-        try Io.Dir.cwd().rename(tmp_path, Io.Dir.cwd(), p, io);
-        cleanup_tmp = false;
+        errdefer Io.Dir.cwd().deleteFile(io, p) catch {};
+        defer file.close(io);
+        try file.writeStreamingAll(io, data);
+        try file.sync(io);
         return;
     }
 
     var stdout_buf: [4096]u8 = undefined;
-    defer if (secret_mode) caisson.wipe.array(stdout_buf.len, &stdout_buf);
+    defer caisson.wipe.array(stdout_buf.len, &stdout_buf);
     var stdout_fw: Io.File.Writer = .init(.stdout(), io, &stdout_buf);
     try stdout_fw.interface.writeAll(data);
     try stdout_fw.interface.flush();
@@ -631,7 +581,7 @@ fn loadIdentityFile(
     try parseIdentityText(raw, sk_out);
 }
 
-fn runKeygen(gpa: std.mem.Allocator, io: Io, args: []const []const u8, stderr: *Io.Writer) !void {
+fn runKeygen(io: Io, args: []const []const u8, stderr: *Io.Writer) !void {
     var out_path: ?[]const u8 = null;
     var i: usize = 2;
     while (i < args.len) {
@@ -662,132 +612,11 @@ fn runKeygen(gpa: std.mem.Allocator, io: Io, args: []const []const u8, stderr: *
     defer caisson.wipe.array(file_buf.len, &file_buf);
     const formatted = try std.fmt.bufPrint(&file_buf, "# public key: {s}\n{s}\n", .{ pub_str, sec_str });
 
-    try writeOutputBytes(gpa, io, out_path, formatted, true, true);
+    try writeNewIdentity(io, out_path, formatted);
     if (out_path != null) {
         try stderr.print("Public key: {s}\n", .{pub_str});
         try stderr.flush();
     }
-}
-
-fn runSeal(gpa: std.mem.Allocator, io: Io, args: []const []const u8) !void {
-    var recipients: [caisson.bundle.MAX_RECIPIENTS]caisson.bundle.Recipient = undefined;
-    var rec_count: usize = 0;
-    var in_path: ?[]const u8 = null;
-    var out_path: ?[]const u8 = null;
-
-    var i: usize = 2;
-    while (i < args.len) {
-        const arg = args[i];
-        if (std.mem.eql(u8, arg, "-r") or std.mem.eql(u8, arg, "--recipient")) {
-            if (i + 1 >= args.len) return error.MissingFlagValue;
-            if (rec_count >= recipients.len) return error.TooManyRecipients;
-            recipients[rec_count] = try caisson.bundle.Recipient.parse(args[i + 1]);
-            rec_count += 1;
-            i += 2;
-        } else if (std.mem.eql(u8, arg, "-R") or std.mem.eql(u8, arg, "--recipients-file")) {
-            if (i + 1 >= args.len) return error.MissingFlagValue;
-            const raw_recs = try Io.Dir.cwd().readFileAlloc(io, args[i + 1], gpa, .limited(MAX_RECIPIENTS_FILE_BYTES));
-            defer gpa.free(raw_recs);
-            try parseRecipientsText(raw_recs, &recipients, &rec_count);
-            i += 2;
-        } else if (std.mem.eql(u8, arg, "-i") or std.mem.eql(u8, arg, "--input")) {
-            if (i + 1 >= args.len) return error.MissingFlagValue;
-            in_path = args[i + 1];
-            i += 2;
-        } else if (std.mem.eql(u8, arg, "-o") or std.mem.eql(u8, arg, "--output")) {
-            if (i + 1 >= args.len) return error.MissingFlagValue;
-            out_path = args[i + 1];
-            i += 2;
-        } else {
-            return error.UnknownFlag;
-        }
-    }
-    if (rec_count == 0) return error.NoRecipients;
-
-    const plaintext = try readInputBytes(gpa, io, in_path, MAX_CLI_INPUT_BYTES);
-    defer {
-        caisson.wipe.slice(plaintext);
-        gpa.free(plaintext);
-    }
-
-    var file_key: caisson.wipe.Secret(caisson.stanza.FILE_KEY_LEN) = .empty;
-    defer file_key.deinit();
-    try io.randomSecure(file_key.asMutSlice());
-
-    var payload_nonce: [caisson.stream.NONCE_LEN]u8 = undefined;
-    defer caisson.wipe.array(payload_nonce.len, &payload_nonce);
-    try io.randomSecure(&payload_nonce);
-
-    var seeds: [caisson.bundle.MAX_RECIPIENTS]caisson.wipe.Secret(caisson.bundle.ENCAPS_SEED_LEN) = @splat(.empty);
-    defer for (&seeds) |*s| s.deinit();
-    for (0..rec_count) |idx| {
-        try io.randomSecure(seeds[idx].asMutSlice());
-    }
-
-    const payload_len = try caisson.stream.encryptedPayloadLen(plaintext.len);
-    const out_cap = caisson.stanza.MAX_HEADER_LEN + payload_len;
-    const out_buf = try gpa.alloc(u8, out_cap);
-    defer gpa.free(out_buf);
-
-    const sealed = try caisson.bundle.sealDeterministic(
-        recipients[0..rec_count],
-        &file_key,
-        &payload_nonce,
-        seeds[0..rec_count],
-        plaintext,
-        out_buf,
-    );
-    try writeOutputBytes(gpa, io, out_path, sealed, false, false);
-}
-
-fn runUnseal(gpa: std.mem.Allocator, io: Io, env_map: *const std.process.Environ.Map, args: []const []const u8) !void {
-    var identity_path: ?[]const u8 = null;
-    var in_path: ?[]const u8 = null;
-    var out_path: ?[]const u8 = null;
-    var allow_legacy_stanzas = false;
-
-    var i: usize = 2;
-    while (i < args.len) {
-        const arg = args[i];
-        if (std.mem.eql(u8, arg, "-k") or std.mem.eql(u8, arg, "--identity")) {
-            if (i + 1 >= args.len) return error.MissingFlagValue;
-            identity_path = args[i + 1];
-            i += 2;
-        } else if (std.mem.eql(u8, arg, "-i") or std.mem.eql(u8, arg, "--input")) {
-            if (i + 1 >= args.len) return error.MissingFlagValue;
-            in_path = args[i + 1];
-            i += 2;
-        } else if (std.mem.eql(u8, arg, "-o") or std.mem.eql(u8, arg, "--output")) {
-            if (i + 1 >= args.len) return error.MissingFlagValue;
-            out_path = args[i + 1];
-            i += 2;
-        } else if (std.mem.eql(u8, arg, "--allow-legacy-stanzas")) {
-            allow_legacy_stanzas = true;
-            i += 1;
-        } else {
-            return error.UnknownFlag;
-        }
-    }
-
-    const resolved_id = try resolveIdentityPath(gpa, env_map, identity_path);
-    defer if (resolved_id.owned) gpa.free(resolved_id.path);
-
-    var sk_r: caisson.wipe.Secret(caisson.bech32.PQ_IDENTITY_SEED_LEN) = .empty;
-    defer sk_r.deinit();
-    try loadIdentityFile(gpa, io, resolved_id.path, &sk_r);
-
-    const age_blob = try readInputBytes(gpa, io, in_path, MAX_CLI_INPUT_BYTES + caisson.stanza.MAX_HEADER_LEN);
-    defer gpa.free(age_blob);
-
-    const out_buf = try gpa.alloc(u8, age_blob.len);
-    defer {
-        caisson.wipe.slice(out_buf);
-        gpa.free(out_buf);
-    }
-
-    const policy: caisson.stanza.PqPolicy = if (allow_legacy_stanzas) .allow_mixed else .strict_pq;
-    const plaintext = try caisson.bundle.unsealXWingWithPolicy(age_blob, &sk_r, policy, out_buf);
-    try writeOutputBytes(gpa, io, out_path, plaintext, true, false);
 }
 
 pub const InspectArgs = struct {
@@ -1007,17 +836,17 @@ pub fn main(init: std.process.Init) !void {
             try stdout.flush();
         },
         .help => try printHelp(stdout),
-        .keygen => runKeygen(gpa, io, args, stderr) catch |err| {
+        .keygen => runKeygen(io, args, stderr) catch |err| {
             try stderr.print("caisson keygen: {s}\n", .{@errorName(err)});
             try stderr.flush();
             std.process.exit(1);
         },
-        .seal => runSeal(gpa, io, args) catch |err| {
+        .seal => cmd_seal.runSeal(gpa, io, args) catch |err| {
             try stderr.print("caisson seal: {s}\n", .{@errorName(err)});
             try stderr.flush();
             std.process.exit(1);
         },
-        .unseal => runUnseal(gpa, io, init.environ_map, args) catch |err| {
+        .unseal => cmd_seal.runUnseal(gpa, io, init.environ_map, args) catch |err| {
             try stderr.print("caisson unseal: {s}\n", .{@errorName(err)});
             try stderr.flush();
             std.process.exit(1);
@@ -1272,7 +1101,7 @@ test "parseIdentityText and parseRecipientsText skip comments and decode PQ keys
 
     var recs: [4]caisson.bundle.Recipient = undefined;
     var count: usize = 0;
-    try parseRecipientsText(rec_text, &recs, &count);
+    try vault_store.parseRecipientsText(rec_text, &recs, &count);
     try std.testing.expectEqual(@as(usize, 1), count);
 }
 
@@ -1288,6 +1117,7 @@ test "parseCommand recognizes Stage 2 commands and references submodules" {
     try std.testing.expectEqual(Command.serve, parseCommand(&.{ "caisson", "serve" }));
     try std.testing.expectEqual(Command.git_credential, parseCommand(&.{ "caisson", "git-credential" }));
     std.testing.refAllDecls(vault_store);
+    std.testing.refAllDecls(cmd_seal);
     std.testing.refAllDecls(cmd_vault);
     std.testing.refAllDecls(cmd_capsule);
     std.testing.refAllDecls(cmd_proxy);
@@ -1478,7 +1308,7 @@ test "readHeaderPrefix stops at header footer without reading trailing payload" 
         var f = try Io.Dir.cwd().createFile(io, file_path, .{});
         defer f.close(io);
         try f.writeStreamingAll(io, hdr);
-        // Append 17 MiB of trailing payload (exceeds MAX_CLI_INPUT_BYTES) to prove header-only stop.
+        // Append 17 MiB of trailing payload to prove header-only stop.
         const zero_block: [64 * 1024]u8 = @splat(0);
         for (0..272) |_| {
             try f.writeStreamingAll(io, &zero_block);

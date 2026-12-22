@@ -1,4 +1,53 @@
 #!/usr/bin/env bash
+# Audits the exact commits being pushed. Git passes one line per ref on stdin:
+#   <local ref> <local object> <remote ref> <remote object>
 set -euo pipefail
 
-zig build audit -j2 --summary all
+root="$(git rev-parse --show-toplevel)"
+cd "$root"
+
+commits=()
+while read -r local_ref local_object _ _; do
+  [[ "$local_object" =~ ^0+$ ]] && continue # Deleting a remote ref pushes no code.
+  if ! commit="$(git rev-parse --verify --quiet "$local_object^{commit}")"; then
+    echo "pre-push: $local_ref does not point to a commit, so it cannot be audited" >&2
+    exit 1
+  fi
+  [[ " ${commits[*]-} " == *" $commit "* ]] || commits+=("$commit")
+done
+[[ ${#commits[@]} -gt 0 ]] || exit 0
+
+require_clean_tree() {
+  local changes
+  changes="$(git status --porcelain --untracked-files=normal)"
+  [[ -z "$changes" ]] && return
+  echo "pre-push: $1" >&2
+  echo "$changes" >&2
+  exit 1
+}
+
+audit_other_commit() (
+  tmp="$(mktemp -d)"
+  trap 'git -C "$root" worktree remove --force "$tmp/tree" >/dev/null 2>&1 || true; rm -rf "$tmp"' EXIT
+  git worktree add --quiet --detach "$tmp/tree" "$1"
+  cd "$tmp/tree"
+  # Git points hooks at the original repository; the audit must see only this checkout.
+  unset $(git rev-parse --local-env-vars)
+  zig build audit -j2 --summary all
+)
+
+require_clean_tree "commit, stash or remove these changes first; the audit must match the push:"
+head="$(git rev-parse HEAD)"
+for commit in "${commits[@]}"; do
+  echo "pre-push: auditing $commit" >&2
+  if [[ "$commit" == "$head" ]]; then
+    zig build audit -j2 --summary all
+    require_clean_tree "the working tree changed during the audit; push again:"
+    if [[ "$(git rev-parse HEAD)" != "$head" ]]; then
+      echo "pre-push: HEAD moved during the audit; push again" >&2
+      exit 1
+    fi
+  else
+    audit_other_commit "$commit"
+  fi
+done
