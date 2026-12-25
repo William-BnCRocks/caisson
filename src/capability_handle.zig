@@ -564,7 +564,7 @@ test "verify enforces time window, hierarchical revocations, and confused-deputy
 
     // Confused-deputy checks: host, method, path, inject mode, runner_id, class_tags.
     try std.testing.expectError(error.ScopeMismatch, verify(&key, handle, .{
-        .host = "evil.temp.zone",
+        .host = "evil.example.com",
         .method_mask = scope.method_mask,
         .path_prefix = scope.path_prefix,
         .inject_mode = scope.inject_mode,
@@ -722,7 +722,7 @@ test "extractAndVerifyFromHeaders handles Bearer (1*SP), custom headers, and rej
 test "mint rejects invalid prefixes, epoch 0, wildcards, traversal paths, bad time ranges, small/overlapping buffers" {
     const key: [KEY_LEN]u8 = @splat(0x77);
     const valid_scope: Scope = .{
-        .host = "api.temp.zone",
+        .host = "api.example.com",
         .method_mask = .{ .get = true },
         .path_prefix = "/v1/",
         .inject_mode = .bearer_header,
@@ -758,14 +758,14 @@ test "mint rejects invalid prefixes, epoch 0, wildcards, traversal paths, bad ti
     // Wildcard host, traversal paths, query/fragment, encoded separators, empty runner_id.
     const bad_scopes = [_]Scope{
         .{ .host = "*", .method_mask = .{ .get = true }, .path_prefix = "/v1/", .inject_mode = .bearer_header, .runner_id = "runner-1" },
-        .{ .host = "*.temp.zone", .method_mask = .{ .get = true }, .path_prefix = "/v1/", .inject_mode = .bearer_header, .runner_id = "runner-1" },
-        .{ .host = "api.temp.zone", .method_mask = .{ .get = true }, .path_prefix = "/v1/../admin", .inject_mode = .bearer_header, .runner_id = "runner-1" },
-        .{ .host = "api.temp.zone", .method_mask = .{ .get = true }, .path_prefix = "/v1/%2e%2e/admin", .inject_mode = .bearer_header, .runner_id = "runner-1" },
-        .{ .host = "api.temp.zone", .method_mask = .{ .get = true }, .path_prefix = "/v1/items?a=1", .inject_mode = .bearer_header, .runner_id = "runner-1" },
-        .{ .host = "api.temp.zone", .method_mask = .{ .get = true }, .path_prefix = "/v1/items#frag", .inject_mode = .bearer_header, .runner_id = "runner-1" },
-        .{ .host = "api.temp.zone", .method_mask = .{ .get = true }, .path_prefix = "/v1\\admin", .inject_mode = .bearer_header, .runner_id = "runner-1" },
-        .{ .host = "api.temp.zone", .method_mask = .{}, .path_prefix = "/v1/", .inject_mode = .bearer_header, .runner_id = "runner-1" },
-        .{ .host = "api.temp.zone", .method_mask = .{ .get = true }, .path_prefix = "/v1/", .inject_mode = .bearer_header, .runner_id = "" },
+        .{ .host = "*.example.com", .method_mask = .{ .get = true }, .path_prefix = "/v1/", .inject_mode = .bearer_header, .runner_id = "runner-1" },
+        .{ .host = "api.example.com", .method_mask = .{ .get = true }, .path_prefix = "/v1/../admin", .inject_mode = .bearer_header, .runner_id = "runner-1" },
+        .{ .host = "api.example.com", .method_mask = .{ .get = true }, .path_prefix = "/v1/%2e%2e/admin", .inject_mode = .bearer_header, .runner_id = "runner-1" },
+        .{ .host = "api.example.com", .method_mask = .{ .get = true }, .path_prefix = "/v1/items?a=1", .inject_mode = .bearer_header, .runner_id = "runner-1" },
+        .{ .host = "api.example.com", .method_mask = .{ .get = true }, .path_prefix = "/v1/items#frag", .inject_mode = .bearer_header, .runner_id = "runner-1" },
+        .{ .host = "api.example.com", .method_mask = .{ .get = true }, .path_prefix = "/v1\\admin", .inject_mode = .bearer_header, .runner_id = "runner-1" },
+        .{ .host = "api.example.com", .method_mask = .{}, .path_prefix = "/v1/", .inject_mode = .bearer_header, .runner_id = "runner-1" },
+        .{ .host = "api.example.com", .method_mask = .{ .get = true }, .path_prefix = "/v1/", .inject_mode = .bearer_header, .runner_id = "" },
     };
     for (bad_scopes) |bad| {
         try std.testing.expectError(error.InvalidScope, mint(&key, .{

@@ -488,13 +488,13 @@ test "VaultIndex LWW conflict resolution, tombstone hiding, search, and encrypte
     var r1: vault.Record = .{ .id = @splat(0xaa), .lamport = 1, .updated_at = 100, .kind = .login };
     defer r1.deinit();
     try r1.setTitle("GitHub Personal");
-    try r1.setUrl("https://git.temp.zone");
+    try r1.setUrl("https://git.example.com");
     try r1.setTags("dev,git");
 
     var r1_newer: vault.Record = .{ .id = @splat(0xaa), .lamport = 2, .updated_at = 200, .kind = .login };
     defer r1_newer.deinit();
     try r1_newer.setTitle("GitHub Work");
-    try r1_newer.setUrl("https://git.temp.zone/org");
+    try r1_newer.setUrl("https://git.example.com/org");
     try r1_newer.setTags("work,git");
 
     var r2_tombstone: vault.Record = .{ .id = @splat(0xbb), .lamport = 1, .updated_at = 300, .kind = .tombstone };

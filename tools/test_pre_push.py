@@ -37,7 +37,7 @@ class PrePush(unittest.TestCase):
         self.git("init", "--quiet", "--initial-branch=main")
         for key, value in (
             ("user.name", "test"),
-            ("user.email", "test@temp.zone"),
+            ("user.email", "test@example.com"),
             ("core.hooksPath", (root / "hooks").as_posix()),
         ):
             self.git("config", key, value)
