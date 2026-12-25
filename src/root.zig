@@ -87,7 +87,7 @@ pub const limits = struct {
     pub const CAP_HANDLE_MAC_LEN: usize = capability_handle.MAC_LEN;
 };
 
-pub const version = "0.5.0";
+pub const version = "0.6.0";
 
 /// Returns the semantic version string of the Caisson kernel.
 pub fn versionSlice() []const u8 {
@@ -96,7 +96,7 @@ pub fn versionSlice() []const u8 {
 
 test "caisson root compiles and exposes version" {
     const std = @import("std");
-    try std.testing.expectEqualStrings("0.5.0", versionSlice());
+    try std.testing.expectEqualStrings("0.6.0", versionSlice());
 }
 
 test "caisson.limits re-exports match submodule constants" {

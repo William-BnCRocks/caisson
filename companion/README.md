@@ -38,7 +38,7 @@ Revoking a gateway login or compacting the ledger cannot replace this step.
 
 From the repository root on Linux, use Zig 0.17.1 and a private temporary
 directory on a local filesystem. The executable below is the companion build
-of `caisson`. The published v0.5.0 CLI does not provide these commands.
+of `caisson`. The published v0.6.0 CLI does not provide these commands.
 
 ```sh
 demo=$(mktemp -d)

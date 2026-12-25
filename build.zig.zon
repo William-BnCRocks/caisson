@@ -1,17 +1,17 @@
 .{
     .name = .caisson,
-    .version = "0.5.0",
+    .version = "0.6.0",
     .fingerprint = 0x17eaa289edde5bf1,
     .minimum_zig_version = "0.17.1",
     .dependencies = .{
         .sinebar = .{
-            .url = "https://github.com/William-BnCRocks/sinebar/archive/refs/tags/v0.1.0.tar.gz",
-            .hash = "sinebar-0.1.0-X9PGUZVJCwCBFnPInKTPe68JhRE5IL7-TOsySPr80kKC",
+            .url = "https://github.com/William-BnCRocks/sinebar/archive/refs/tags/v0.2.0.tar.gz",
+            .hash = "sinebar-0.2.0-X9PGUchHHQDFapNBSFnS5Rco1_pngcxJVVt1A2P4g3Ae",
             .lazy = true,
         },
         .sluice = .{
-            .url = "https://github.com/William-BnCRocks/sluice/archive/refs/tags/v0.3.0.tar.gz",
-            .hash = "sluice-0.3.0-ZuzMs5MqKwAcJWmrFGY_G5QH3NFeKOIoU9ZOXwNucfjP",
+            .url = "https://github.com/William-BnCRocks/sluice/archive/refs/tags/v0.4.0.tar.gz",
+            .hash = "sluice-0.4.0-ZuzMs6d-UAA0ja4vNAbQM-YKpQGyT_vI6LNWNk3AlcE2",
             .lazy = true,
         },
     },

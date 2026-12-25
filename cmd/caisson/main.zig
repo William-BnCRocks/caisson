@@ -750,7 +750,7 @@ fn runExec(gpa: std.mem.Allocator, io: Io, env_map: *const std.process.Environ.M
 
 fn printHelp(stdout: *Io.Writer) !void {
     try stdout.print(
-        "caisson {s} — post-quantum age v1.4 sealing kernel & capability vault\n" ++
+        "caisson {s}: post-quantum age v1.4 sealing kernel & capability vault\n" ++
             "usage:\n" ++
             "  caisson check [--require-https]  (offline installation self-test)\n" ++
             "  caisson keygen [-o <identity-file>]\n" ++

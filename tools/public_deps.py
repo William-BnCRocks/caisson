@@ -8,7 +8,7 @@ from pathlib import Path
 # Review the complete manifest, including URLs, lazy dependencies and local paths,
 # before changing a digest. All shipped targets are headless. No UI dependencies.
 MANIFESTS = {
-    "build.zig.zon": "211e83b7f7bcc53cad89d6feb0c1ea53ad45aee6d403bc1c112f594019bab134",
+    "build.zig.zon": "2c2673f092a1f5c3a82574f4cfad4472eaab5cfd951b7ca1c2003a8ede47cab4",
     "examples/consumer_smoke/build.zig.zon": "644167799a4ef07a88a45791abf08940c654a48f94718b261c7ec82a068e0774",
     # SDK builds use only flit_core and TypeScript. Neither ships a runtime dependency.
     "sdk/build-requirements.txt": "a00091e8ad959114008465bfa6a2198dade3e7af6d925ec817ee3d1a96d36d69",
@@ -27,8 +27,8 @@ SDK_MANIFESTS = {
 
 # Zig verifies the content IDs in the pinned manifests. Check the actual resolved
 # packages as well, including transitive dependencies, without trusting aliases.
-SINEBAR = "sinebar-0.1.0-X9PGUZVJCwCBFnPInKTPe68JhRE5IL7-TOsySPr80kKC"
-SLUICE = "sluice-0.3.0-ZuzMs5MqKwAcJWmrFGY_G5QH3NFeKOIoU9ZOXwNucfjP"
+SINEBAR = "sinebar-0.2.0-X9PGUchHHQDFapNBSFnS5Rco1_pngcxJVVt1A2P4g3Ae"
+SLUICE = "sluice-0.4.0-ZuzMs6d-UAA0ja4vNAbQM-YKpQGyT_vI6LNWNk3AlcE2"
 ZTLS = "ztls-0.3.0-kXOuzj8SDAB7mQ_mZkFaaacBRjQeumq5V_ijzOmmEaF_"
 AWS_LC = "N-V-__8AAE0N8hJ-yPwU2dYxwjVeQQ_kykYVjkm_BxpoLzF2"
 PROFILES = {
