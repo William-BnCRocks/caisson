@@ -21,7 +21,7 @@ class PackagePolicy(unittest.TestCase):
     def test_changed_manifest(self):
         gate.verify(self.root, "default")
         manifest = self.root / "build.zig.zon"
-        manifest.write_bytes(manifest.read_bytes().replace(b"/sluice/", b"/burin/"))
+        manifest.write_bytes(manifest.read_bytes().replace(b"/sluice/", b"/example/"))
         with self.assertRaisesRegex(SystemExit, "manifest"):
             gate.verify(self.root, "default")
 

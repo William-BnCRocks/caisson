@@ -1327,7 +1327,7 @@ test "discoverDefaultEndpoint rejects symlinked or world-accessible directories 
     const root_path = try tmp.dir.realPathFileAlloc(io, ".", gpa);
     defer gpa.free(root_path);
 
-    // Create a world-readable caisson-serve-bad directory (0755) — must be skipped.
+    // Create a world-readable caisson-serve-bad directory (0755) that must be skipped.
     const bad_dir = try std.fmt.allocPrint(gpa, "{s}/caisson-serve-bad", .{root_path});
     defer gpa.free(bad_dir);
     try Io.Dir.cwd().createDir(io, bad_dir, .fromMode(0o755));

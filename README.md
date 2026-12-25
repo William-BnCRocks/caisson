@@ -13,7 +13,7 @@ Instead of leaving plaintext `.env` files on disk, shelling out to external encr
 
 ## Status & Requirements
 
-Release `v0.5.0` (post-quantum `age` v1.4 kernel, blind-blob vault, action capsules, sans-IO capability broker, Unified Capability Lease Engine, Argon2id-wrapped ephemeral sessions with zero master-key residency, in-process OpenSSH agent & short-lived cert signer, custody-only OS-ACL `caisson serve` daemon with ephemeral X-Wing sealed `LeaseGrant` & live revocation tether, `caisson exec --daemon`, embeddable multi-recipient blind-blob `sealForRecipients`/`unsealForRecipient`/`rekeyForRecipients` API, pure-Zig sans-IO GitHub App RS256 JWT signer & token codec, optional `-Dhttps=true` Sluice HTTPS transport in `caisson_client`, `caisson serve` GitHub App installation-token minting, and `caisson git-credential --daemon`). Requires **Zig 0.17.1+**.
+Release `v0.6.0` (post-quantum `age` v1.4 kernel, blind-blob vault, action capsules, sans-IO capability broker, Unified Capability Lease Engine, Argon2id-wrapped ephemeral sessions with zero master-key residency, in-process OpenSSH agent & short-lived cert signer, custody-only OS-ACL `caisson serve` daemon with ephemeral X-Wing sealed `LeaseGrant` & live revocation tether, `caisson exec --daemon`, embeddable multi-recipient blind-blob `sealForRecipients`/`unsealForRecipient`/`rekeyForRecipients` API, pure-Zig sans-IO GitHub App RS256 JWT signer & token codec, optional `-Dhttps=true` Sluice HTTPS transport in `caisson_client`, `caisson serve` GitHub App installation-token minting, and `caisson git-credential --daemon`). Requires **Zig 0.17.1+**.
 
 ## Quick Start
 
@@ -89,7 +89,7 @@ Run `git config core.hooksPath .githooks` once to enable the hooks. The pre-push
 audits the commits you push. It rejects a push while the working tree has
 uncommitted or untracked files.
 
-See [the standalone Zig consumer](https://github.com/William-BnCRocks/caisson/tree/v0.5.0/examples/consumer_smoke) for a working build using both public modules. From a source checkout run `zig build consumer-smoke`.
+See [the standalone Zig consumer](https://github.com/William-BnCRocks/caisson/tree/v0.6.0/examples/consumer_smoke) for a working build using both public modules. From a source checkout run `zig build consumer-smoke`.
 
 CI checks the reviewed package manifests and resolved Zig package IDs in clean builds. The default library, CLI and consumer require no external packages. The optional HTTPS build adds Sluice, ztls and AWS-LC. The optional differential test uses Sinebar. When changing a manifest, review its full dependency graph and update the digest in `tools/public_deps.py` with SHA-256 of the LF checkout. Keep UI dependencies out of headless targets.
 
@@ -107,7 +107,7 @@ Their versions are independent of the CLI and companion.
 The optional [C header](client/c/caisson.h) exposes four operations on public
 data. A vault client can address sealed blobs and identify recipients without
 handling private keys. The library does no I/O and retains no pointers.
-This preview is built from source. The v0.5.0 CLI archives do not contain it.
+This preview is built from source. The v0.6.0 CLI archives do not contain it.
 
 Build the header and static library on Linux with Zig 0.17.1. The application
 then needs only a C compiler, the installed header and the archive.
@@ -174,16 +174,17 @@ unsealed output is complete only if `unsealXWingStream` returns without an error
 4. **v0.4.0:** Custody-only OS-ACL `caisson serve` daemon (`AF_UNIX` `0700` / Windows owner-DACL Named Pipe), sans-IO ephemeral X-Wing sealed `LeaseGrant` (`src/grant.zig`), live `/v1/tether` revocation stream & per-runner SSH signing listeners, `caisson exec --daemon`, embeddable multi-recipient blind-blob envelope API (`src/envelope.zig`), and optional `caisson_client` Zig module.
 5. **v0.4.1:** Pure-Zig sans-IO GitHub App RS256 JWT signer & installation-token codec (`src/github_app.zig`), optional `-Dhttps=true` Sluice HTTPS daemon transport in `caisson_client`, `caisson serve` GitHub App token minting on `POST /v1/grant`, and `caisson git-credential --daemon` for local or HTTPS remote daemon workflows.
 6. **v0.5.0:** Post-quantum `age` v1.4 tagged recipients, `caisson inspect`, strict PQ unsealing, stateless capability handles, mobile build checks and additional reliability tests.
+7. **v0.6.0:** Constant-memory streaming `caisson seal` / `caisson unseal`, source previews of the C ABI and approval companion, typed Python and TypeScript companion clients, and updated optional Sluice `v0.4.0` and Sinebar `v0.2.0` pins.
 
 ## Vault Rekey & Key Rotation Guarantees
 
 `caisson rekey` rotates the active recipient set of a local vault directory under an exclusive vault lock:
 
-- **What `caisson rekey` enforces locally:** Re-seals every live record and `index.age` (with an authenticated digest of `recipients.txt`) to the new recipient set, and removes all retired local ciphertexts — superseded live blobs, unreferenced historical blobs left behind by prior `vault put` updates, and any crash-leftover `.caisson.tmp.*` staging files in `<vault-dir>/` and `<vault-dir>/blobs/`.
-- **What `caisson rekey` cannot change (off-system copies):** Copies already held outside the live vault directory — including filesystem snapshots (ZFS, Btrfs, APFS), Git history, cloud object-store versions, sync replicas, and offline backups — retain historical ciphertexts sealed to the retired key.
+- **What `caisson rekey` enforces locally:** Re-seals every live record and `index.age` (with an authenticated digest of `recipients.txt`) to the new recipient set, and removes all retired local ciphertexts: superseded live blobs, unreferenced historical blobs left behind by prior `vault put` updates, and any crash-leftover `.caisson.tmp.*` staging files in `<vault-dir>/` and `<vault-dir>/blobs/`.
+- **What `caisson rekey` cannot change (off-system copies):** Copies already held outside the live vault directory (including filesystem snapshots such as ZFS, Btrfs, and APFS, Git history, cloud object-store versions, sync replicas, and offline backups) retain historical ciphertexts sealed to the retired key.
 - **Operator rotation checklist (lost or compromised key):**
   1. Run `caisson rekey --dir <vault-dir> -k <current-identity> -r <new-recipient>` to rotate the active vault and retire local old-key blobs.
-  2. **Rotate the underlying secret values** (API keys, passwords, OAuth refresh tokens, SSH keys) at their upstream providers — rekeying alone cannot revoke access to secrets captured in prior backups or snapshots.
+  2. **Rotate the underlying secret values** (API keys, passwords, OAuth refresh tokens, SSH keys) at their upstream providers. Rekeying alone cannot revoke access to secrets captured in prior backups or snapshots.
   3. Revoke any action capsules issued before rotation with `caisson revoke` and distribute the updated revocation list to brokers.
   4. Prune or expire old vault backups and snapshots according to your retention policy once secret rotation is complete.
 
