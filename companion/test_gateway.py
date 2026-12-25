@@ -18,7 +18,7 @@ from urllib.parse import parse_qs, urlencode, urlsplit
 
 EXE = Path(sys.argv.pop(1)).resolve() if __name__ == "__main__" else None
 GATEWAY = Path(__file__).resolve().with_name("gateway.py")
-CALLBACK = "https://client.temp.zone/callback"
+CALLBACK = "https://client.example.com/callback"
 VERSION = "2025-11-25"
 FORM = {"Content-Type": "application/x-www-form-urlencoded"}
 DRAFT = {"project": "kiwi", "title": "Review", "estimate_minutes": 30}
@@ -299,7 +299,7 @@ class Remote(unittest.TestCase):
         self.http("/token", urlencode(exchange), FORM, 400)
         token = self.login()
         self.http("/mcp", headers={"Authorization": "Bearer " + token}, status=405)
-        self.rpc(token, "tools/list", status=403, Origin="https://different.temp.zone")
+        self.rpc(token, "tools/list", status=403, Origin="https://different.example.com")
         self.rpc(token, "tools/list", status=400, **{"MCP-Protocol-Version": "wrong"})
         self.assertIn("error", self.call(token, "propose_effect", **DRAFT, caller="jay"))
         self.assertIn("error", self.call(token, "project_status", project="lime"))

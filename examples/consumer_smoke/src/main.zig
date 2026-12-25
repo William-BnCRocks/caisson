@@ -126,7 +126,7 @@ fn runStage2Checks(
         gpa.destroy(payload);
     }
     payload.* = .{ .issued_at = 1000, .expires_at = 2000, .method_mask = .{ .get = true }, .inject_mode = .bearer_header };
-    payload.addAllowedHost("api.temp.zone") catch @panic("addHost");
+    payload.addAllowedHost("api.example.com") catch @panic("addHost");
     payload.addAllowedPath("/v1/") catch @panic("addPath");
     payload.secret.set("cap-secret-123") catch @panic("payload.secret.set");
 
@@ -169,7 +169,7 @@ fn runStage2Checks(
         .{},
         1500,
         "GET",
-        "https://api.temp.zone/v1/items",
+        "https://api.example.com/v1/items",
         &public_ip,
         &.{},
         null,
@@ -193,7 +193,7 @@ fn runStage2Checks(
         .{},
         1500,
         "GET",
-        "https://api.temp.zone/v1/items",
+        "https://api.example.com/v1/items",
         &loopback_ip,
         &.{},
         null,
@@ -216,7 +216,7 @@ fn runStage2Checks(
         .{},
         1500,
         "GET",
-        "https://api.temp.zone/v1/items",
+        "https://api.example.com/v1/items",
         &public_ip,
         &.{},
         null,

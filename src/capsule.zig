@@ -818,7 +818,7 @@ test "Action Capsule seal, pre-unseal revocation, header tamper rejection, cavea
     try std.testing.expectEqualStrings("1//refresh-token-secret", out_pay.secret.slice());
     try out_pay.evaluateRequest("GET", "gmail.googleapis.com", "/gmail/v1/users/me/messages/123");
     try std.testing.expectError(error.MethodDenied, out_pay.evaluateRequest("POST", "gmail.googleapis.com", "/gmail/v1/users/me/messages"));
-    try std.testing.expectError(error.HostDenied, out_pay.evaluateRequest("GET", "evil.temp.zone", "/gmail/v1/users/me/messages"));
+    try std.testing.expectError(error.HostDenied, out_pay.evaluateRequest("GET", "evil.example.com", "/gmail/v1/users/me/messages"));
     try std.testing.expectError(error.PathDenied, out_pay.evaluateRequest("GET", "gmail.googleapis.com", "/gmail/v1/users/me/messages/../../settings"));
 
     const pop_nonce: [POP_NONCE_LEN]u8 = @splat(0x99);
@@ -880,7 +880,7 @@ test "CapsuleHeader and ActionPayload seeded DST chaos driver preserves invarian
 
     var wire_buf: [MAX_OUTER_HEADER_LEN]u8 = undefined;
     const good_tags = [_][]const u8{ "api", "API", "infra", "prod", "read", "svc" };
-    const good_hosts = [_][]const u8{ "api.temp.zone", "hooks.temp.zone", "cdn.temp.zone" };
+    const good_hosts = [_][]const u8{ "api.example.com", "hooks.example.com", "cdn.example.com" };
     const good_paths = [_][]const u8{ "/v1/", "/v2/items", "/health" };
 
     for (0..200) |_| {

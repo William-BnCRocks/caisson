@@ -306,7 +306,7 @@ pub const ParsedUrl = struct {
     port: u16 = 443,
     /// Always starts with `/`.
     path: []const u8 = "/",
-    /// Optional `?query` when the URL had an empty path before `?` (e.g. `https://a.temp.zone?x=1`).
+    /// Optional `?query` when the URL had an empty path before `?` (e.g. `https://a.example.com?x=1`).
     query: []const u8 = "",
 };
 
@@ -647,7 +647,7 @@ fn parseIpv6Literal(s: []const u8) ?[16]u8 {
 /// Strict zero-heap URL parser for absolute `https://` (or `http://` when permitted) targets.
 /// Rejects userinfo (`@`), fragments (`#`), backslashes, whitespace, control bytes,
 /// malformed ports (`+443`, `4_43`), and invalid bracketed IPv6 literals.
-/// Normalizes empty-path queries (`https://api.temp.zone?a=1`) to `path = "/"`, `query = "?a=1"`.
+/// Normalizes empty-path queries (`https://api.example.com?a=1`) to `path = "/"`, `query = "?a=1"`.
 pub fn parseUrl(raw_url: []const u8, require_https: bool) Error!ParsedUrl {
     if (raw_url.len == 0) return error.InvalidUrl;
     for (raw_url) |ch| {
@@ -1246,9 +1246,9 @@ test "broker sans-IO injection enforces SSRF, ports, PoP replay, capsule-bound O
 
     // URL parsing hardening
     try std.testing.expectError(error.InvalidUrl, parseUrl("https://[]/v1", true));
-    try std.testing.expectError(error.InvalidUrl, parseUrl("https://api.temp.zone:+443/v1", true));
-    try std.testing.expectError(error.InvalidUrl, parseUrl("https://api.temp.zone:4_43/v1", true));
-    const empty_path_q = try parseUrl("https://api.temp.zone?a=1", true);
+    try std.testing.expectError(error.InvalidUrl, parseUrl("https://api.example.com:+443/v1", true));
+    try std.testing.expectError(error.InvalidUrl, parseUrl("https://api.example.com:4_43/v1", true));
+    const empty_path_q = try parseUrl("https://api.example.com?a=1", true);
     try std.testing.expectEqualStrings("/", empty_path_q.path);
     try std.testing.expectEqualStrings("?a=1", empty_path_q.query);
     const v6_url = try parseUrl("https://[2606:4700::1111]/v1", true);
@@ -1285,7 +1285,7 @@ test "broker sans-IO injection enforces SSRF, ports, PoP replay, capsule-bound O
         .inject_mode = .bearer_header,
     };
     defer payload.deinit();
-    try payload.addAllowedHost("api.temp.zone");
+    try payload.addAllowedHost("api.example.com");
     try payload.addAllowedPath("/v1/items");
     try payload.secret.set("live_secret_token_xyz");
 
@@ -1301,7 +1301,7 @@ test "broker sans-IO injection enforces SSRF, ports, PoP replay, capsule-bound O
 
     const pop_nonce: [capsule.POP_NONCE_LEN]u8 = @splat(0x77);
     var pop_digest: [32]u8 = undefined;
-    computeBrokerPopDigest(&hdr.capsule_id, "GET", true, "api.temp.zone", 443, "/v1/items/42?token=QUERY_SECRET", "", 1_700_001_000, &pop_nonce, &pop_digest);
+    computeBrokerPopDigest(&hdr.capsule_id, "GET", true, "api.example.com", 443, "/v1/items/42?token=QUERY_SECRET", "", 1_700_001_000, &pop_nonce, &pop_digest);
     const sig = try pop_kp.sign(&pop_digest, null);
     const proof: PopProof = .{ .timestamp_unix = 1_700_001_000, .nonce = pop_nonce, .signature = sig.toBytes() };
 
@@ -1328,7 +1328,7 @@ test "broker sans-IO injection enforces SSRF, ports, PoP replay, capsule-bound O
         .{},
         1_700_001_000,
         "GET",
-        "https://api.temp.zone/v1/items/42?token=QUERY_SECRET",
+        "https://api.example.com/v1/items/42?token=QUERY_SECRET",
         &pub_ips,
         &client_headers,
         proof,
@@ -1338,8 +1338,8 @@ test "broker sans-IO injection enforces SSRF, ports, PoP replay, capsule-bound O
     );
 
     try std.testing.expectEqual(PlanAction.forward_request, plan.action);
-    try std.testing.expectEqualStrings("api.temp.zone", plan.sniHostSlice());
-    try std.testing.expect(std.mem.indexOf(u8, req, "Host: api.temp.zone\r\n") != null);
+    try std.testing.expectEqualStrings("api.example.com", plan.sniHostSlice());
+    try std.testing.expect(std.mem.indexOf(u8, req, "Host: api.example.com\r\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, req, "Authorization: Bearer live_secret_token_xyz\r\n") != null);
     try std.testing.expectEqual(audit_log.Decision.allow, audit_ev.decision);
     try std.testing.expectEqualStrings("/v1/items/42", audit_ev.pathSlice());
@@ -1347,7 +1347,7 @@ test "broker sans-IO injection enforces SSRF, ports, PoP replay, capsule-bound O
     // Replaying the same PoP nonce fails closed with PopReplay and wipes out_wire
     try std.testing.expectError(
         error.PopReplay,
-        prepareAuthorizedRequest(cap_bytes, &rev, &access_cache, &lease_store, &pop_replay, &sk_broker, .{}, 1_700_001_001, "GET", "https://api.temp.zone/v1/items/42?token=QUERY_SECRET", &pub_ips, &client_headers, proof, &out_wire, &audit_ev, &plan),
+        prepareAuthorizedRequest(cap_bytes, &rev, &access_cache, &lease_store, &pop_replay, &sk_broker, .{}, 1_700_001_001, "GET", "https://api.example.com/v1/items/42?token=QUERY_SECRET", &pub_ips, &client_headers, proof, &out_wire, &audit_ev, &plan),
     );
     try std.testing.expectEqual(audit_log.Decision.deny_pop, audit_ev.decision);
     try std.testing.expectEqual(@as(u8, 0), out_wire[0]);
@@ -1355,14 +1355,14 @@ test "broker sans-IO injection enforces SSRF, ports, PoP replay, capsule-bound O
     // SSRF enforcement at prepareAuthorizedRequest produces deny_ssrf
     try std.testing.expectError(
         error.SsrfBlocked,
-        prepareAuthorizedRequest(cap_bytes, &rev, &access_cache, &lease_store, &pop_replay, &sk_broker, .{}, 1_700_001_002, "GET", "https://api.temp.zone/v1/items/42", &meta_ips, &.{}, proof, &out_wire, &audit_ev, &plan),
+        prepareAuthorizedRequest(cap_bytes, &rev, &access_cache, &lease_store, &pop_replay, &sk_broker, .{}, 1_700_001_002, "GET", "https://api.example.com/v1/items/42", &meta_ips, &.{}, proof, &out_wire, &audit_ev, &plan),
     );
     try std.testing.expectEqual(audit_log.Decision.deny_ssrf, audit_ev.decision);
 
     // Non-default port denied by default
     try std.testing.expectError(
         error.PortDenied,
-        prepareAuthorizedRequest(cap_bytes, &rev, &access_cache, &lease_store, &pop_replay, &sk_broker, .{}, 1_700_001_002, "GET", "https://api.temp.zone:8443/v1/items/42", &pub_ips, &.{}, proof, &out_wire, &audit_ev, &plan),
+        prepareAuthorizedRequest(cap_bytes, &rev, &access_cache, &lease_store, &pop_replay, &sk_broker, .{}, 1_700_001_002, "GET", "https://api.example.com:8443/v1/items/42", &pub_ips, &.{}, proof, &out_wire, &audit_ev, &plan),
     );
 
     // Smuggling via Connection: Content-Length or malformed Content-Length fails closed
@@ -1376,12 +1376,12 @@ test "broker sans-IO injection enforces SSRF, ports, PoP replay, capsule-bound O
     const no_pop_cap = try capsule.sealCapsuleDeterministic(&hdr, &no_pop_pay, &recipients, &file_key, &nonce_stream, &seeds, &no_pop_wire);
     try std.testing.expectError(
         error.SmugglingDetected,
-        prepareAuthorizedRequest(no_pop_cap, &rev, &access_cache, &lease_store, &pop_replay, &sk_broker, .{}, 1_700_001_002, "POST", "https://api.temp.zone/v1/items/42", &pub_ips, &bad_conn, null, &out_wire, &audit_ev, &plan),
+        prepareAuthorizedRequest(no_pop_cap, &rev, &access_cache, &lease_store, &pop_replay, &sk_broker, .{}, 1_700_001_002, "POST", "https://api.example.com/v1/items/42", &pub_ips, &bad_conn, null, &out_wire, &audit_ev, &plan),
     );
     const bad_cl = [_]Header{.{ .name = "Content-Length", .value = "10, 20" }};
     try std.testing.expectError(
         error.SmugglingDetected,
-        prepareAuthorizedRequest(no_pop_cap, &rev, &access_cache, &lease_store, &pop_replay, &sk_broker, .{}, 1_700_001_002, "POST", "https://api.temp.zone/v1/items/42", &pub_ips, &bad_cl, null, &out_wire, &audit_ev, &plan),
+        prepareAuthorizedRequest(no_pop_cap, &rev, &access_cache, &lease_store, &pop_replay, &sk_broker, .{}, 1_700_001_002, "POST", "https://api.example.com/v1/items/42", &pub_ips, &bad_cl, null, &out_wire, &audit_ev, &plan),
     );
 
     // Custom header injection cannot emit Host or framing headers
@@ -1392,28 +1392,28 @@ test "broker sans-IO injection enforces SSRF, ports, PoP replay, capsule-bound O
     };
     defer bad_hdr_pay.deinit();
     try bad_hdr_pay.setHeaderName("Host");
-    try bad_hdr_pay.addAllowedHost("api.temp.zone");
+    try bad_hdr_pay.addAllowedHost("api.example.com");
     try bad_hdr_pay.addAllowedPath("/v1/items");
-    try bad_hdr_pay.secret.set("evil.temp.zone");
+    try bad_hdr_pay.secret.set("evil.example.com");
     var bad_hdr_wire: [vault.MAX_BUCKET_LEN + 4096]u8 = undefined;
     const bad_hdr_cap = try capsule.sealCapsuleDeterministic(&hdr, &bad_hdr_pay, &recipients, &file_key, &nonce_stream, &seeds, &bad_hdr_wire);
     try std.testing.expectError(
         error.InvalidHeader,
-        prepareAuthorizedRequest(bad_hdr_cap, &rev, &access_cache, &lease_store, &pop_replay, &sk_broker, .{}, 1_700_001_002, "GET", "https://api.temp.zone/v1/items", &pub_ips, &.{}, null, &out_wire, &audit_ev, &plan),
+        prepareAuthorizedRequest(bad_hdr_cap, &rev, &access_cache, &lease_store, &pop_replay, &sk_broker, .{}, 1_700_001_002, "GET", "https://api.example.com/v1/items", &pub_ips, &.{}, null, &out_wire, &audit_ev, &plan),
     );
 
     // 307 redirect preserves POST method; cross-host and SSRF redirects denied
-    const cur = try parseUrl("https://api.temp.zone/v1/items/42", true);
-    const r307 = try evaluateRedirectHop(cur, 307, "POST", "https://api.temp.zone/v1/items/99", &pub_ips, &payload, .{});
+    const cur = try parseUrl("https://api.example.com/v1/items/42", true);
+    const r307 = try evaluateRedirectHop(cur, 307, "POST", "https://api.example.com/v1/items/99", &pub_ips, &payload, .{});
     try std.testing.expectEqualStrings("POST", r307.effective_method);
     try std.testing.expect(r307.same_origin);
     try std.testing.expect(r307.strip_auth);
-    try std.testing.expectError(error.SsrfBlocked, evaluateRedirectHop(cur, 302, "GET", "https://api.temp.zone/v1/items/99", &meta_ips, &payload, .{}));
+    try std.testing.expectError(error.SsrfBlocked, evaluateRedirectHop(cur, 302, "GET", "https://api.example.com/v1/items/99", &meta_ips, &payload, .{}));
 
     // OAuth capsule isolation: second capsule with same capsule_id cannot steal first capsule's cached token
     var oauth_pay1: capsule.ActionPayload = .{ .issued_at = 1_700_000_000, .method_mask = .read_only, .inject_mode = .oauth_refresh };
     defer oauth_pay1.deinit();
-    try oauth_pay1.addAllowedHost("api.temp.zone");
+    try oauth_pay1.addAllowedHost("api.example.com");
     try oauth_pay1.addAllowedPath("/v1/items");
     try oauth_pay1.secret.set("rt_cap1");
     var cap1_wire: [vault.MAX_BUCKET_LEN + 4096]u8 = undefined;
@@ -1422,26 +1422,26 @@ test "broker sans-IO injection enforces SSRF, ports, PoP replay, capsule-bound O
     computeCapsuleDigest(cap1, &cap1_digest);
     try access_cache.putBound(&hdr, &cap1_digest, "ya29.cap1_token", 1_700_005_000, 1_700_000_000);
     // Positive check: cap1 forwards its own bound token
-    const cap1_req = try prepareAuthorizedRequest(cap1, &rev, &access_cache, &lease_store, &pop_replay, &sk_broker, .{}, 1_700_001_002, "GET", "https://api.temp.zone/v1/items", &pub_ips, &.{}, null, &out_wire, &audit_ev, &plan);
+    const cap1_req = try prepareAuthorizedRequest(cap1, &rev, &access_cache, &lease_store, &pop_replay, &sk_broker, .{}, 1_700_001_002, "GET", "https://api.example.com/v1/items", &pub_ips, &.{}, null, &out_wire, &audit_ev, &plan);
     try std.testing.expect(std.mem.indexOf(u8, cap1_req, "Authorization: Bearer ya29.cap1_token\r\n") != null);
 
     var oauth_pay2: capsule.ActionPayload = .{ .issued_at = 1_700_000_001, .method_mask = .read_only, .inject_mode = .oauth_refresh };
     defer oauth_pay2.deinit();
-    try oauth_pay2.addAllowedHost("api.temp.zone");
+    try oauth_pay2.addAllowedHost("api.example.com");
     try oauth_pay2.addAllowedPath("/v1/items");
     // Empty refresh token in cap2 + cache miss -> must fail closed with InvalidToken instead of stealing cap1's token!
     var cap2_wire: [vault.MAX_BUCKET_LEN + 4096]u8 = undefined;
     const cap2 = try capsule.sealCapsuleDeterministic(&hdr, &oauth_pay2, &recipients, &file_key, &nonce_stream, &seeds, &cap2_wire);
     try std.testing.expectError(
         error.InvalidToken,
-        prepareAuthorizedRequest(cap2, &rev, &access_cache, &lease_store, &pop_replay, &sk_broker, .{}, 1_700_001_002, "GET", "https://api.temp.zone/v1/items", &pub_ips, &.{}, null, &out_wire, &audit_ev, &plan),
+        prepareAuthorizedRequest(cap2, &rev, &access_cache, &lease_store, &pop_replay, &sk_broker, .{}, 1_700_001_002, "GET", "https://api.example.com/v1/items", &pub_ips, &.{}, null, &out_wire, &audit_ev, &plan),
     );
 
     // PoP upper-skew boundary, backward-clock, skew-widening, and OutputTooSmall retry
     var replay2: PopReplayCache = .{};
     const n2: [capsule.POP_NONCE_LEN]u8 = @splat(0x91);
     var d2: [32]u8 = undefined;
-    computeBrokerPopDigest(&hdr.capsule_id, "GET", true, "api.temp.zone", 443, "/v1/items/42", "", 1_700_002_000, &n2, &d2);
+    computeBrokerPopDigest(&hdr.capsule_id, "GET", true, "api.example.com", 443, "/v1/items/42", "", 1_700_002_000, &n2, &d2);
     const sig2 = try pop_kp.sign(&d2, null);
     const proof2: PopProof = .{ .timestamp_unix = 1_700_002_000, .nonce = n2, .signature = sig2.toBytes() };
 
@@ -1449,23 +1449,23 @@ test "broker sans-IO injection enforces SSRF, ports, PoP replay, capsule-bound O
     var tiny_wire: [16]u8 = @splat(0);
     try std.testing.expectError(
         error.OutputTooSmall,
-        prepareAuthorizedRequest(cap_bytes, &rev, &access_cache, &lease_store, &replay2, &sk_broker, .{}, 1_700_001_940, "GET", "https://api.temp.zone/v1/items/42", &pub_ips, &.{}, proof2, &tiny_wire, &audit_ev, &plan),
+        prepareAuthorizedRequest(cap_bytes, &rev, &access_cache, &lease_store, &replay2, &sk_broker, .{}, 1_700_001_940, "GET", "https://api.example.com/v1/items/42", &pub_ips, &.{}, proof2, &tiny_wire, &audit_ev, &plan),
     );
-    _ = try prepareAuthorizedRequest(cap_bytes, &rev, &access_cache, &lease_store, &replay2, &sk_broker, .{}, 1_700_001_940, "GET", "https://api.temp.zone/v1/items/42", &pub_ips, &.{}, proof2, &out_wire, &audit_ev, &plan);
+    _ = try prepareAuthorizedRequest(cap_bytes, &rev, &access_cache, &lease_store, &replay2, &sk_broker, .{}, 1_700_001_940, "GET", "https://api.example.com/v1/items/42", &pub_ips, &.{}, proof2, &out_wire, &audit_ev, &plan);
     // Replay at upper skew boundary (T + 60) must still fail with PopReplay
     try std.testing.expectError(
         error.PopReplay,
-        prepareAuthorizedRequest(cap_bytes, &rev, &access_cache, &lease_store, &replay2, &sk_broker, .{}, 1_700_002_060, "GET", "https://api.temp.zone/v1/items/42", &pub_ips, &.{}, proof2, &out_wire, &audit_ev, &plan),
+        prepareAuthorizedRequest(cap_bytes, &rev, &access_cache, &lease_store, &replay2, &sk_broker, .{}, 1_700_002_060, "GET", "https://api.example.com/v1/items/42", &pub_ips, &.{}, proof2, &out_wire, &audit_ev, &plan),
     );
     // Prune at T + 61; neither backward clock jump nor wider skew policy may replay proof2
     try std.testing.expectEqual(@as(usize, 1), replay2.pruneExpired(1_700_002_061));
     try std.testing.expectError(
         error.PopReplay,
-        prepareAuthorizedRequest(cap_bytes, &rev, &access_cache, &lease_store, &replay2, &sk_broker, .{}, 1_700_002_000, "GET", "https://api.temp.zone/v1/items/42", &pub_ips, &.{}, proof2, &out_wire, &audit_ev, &plan),
+        prepareAuthorizedRequest(cap_bytes, &rev, &access_cache, &lease_store, &replay2, &sk_broker, .{}, 1_700_002_000, "GET", "https://api.example.com/v1/items/42", &pub_ips, &.{}, proof2, &out_wire, &audit_ev, &plan),
     );
     try std.testing.expectError(
         error.PopReplay,
-        prepareAuthorizedRequest(cap_bytes, &rev, &access_cache, &lease_store, &replay2, &sk_broker, .{ .max_pop_skew_secs = 180 }, 1_700_002_100, "GET", "https://api.temp.zone/v1/items/42", &pub_ips, &.{}, proof2, &out_wire, &audit_ev, &plan),
+        prepareAuthorizedRequest(cap_bytes, &rev, &access_cache, &lease_store, &replay2, &sk_broker, .{ .max_pop_skew_secs = 180 }, 1_700_002_100, "GET", "https://api.example.com/v1/items/42", &pub_ips, &.{}, proof2, &out_wire, &audit_ev, &plan),
     );
 }
 

@@ -28,12 +28,12 @@ issuer host and an exact HTTPS callback registered for your client.
 ```sh
 python3 "$COMPANION/gateway.py" serve \
   --binary ./caisson --listen 127.0.0.1 \
-  --issuer https://gateway.temp.zone:8443 \
-  --callback https://client.temp.zone/oauth/callback \
+  --issuer https://gateway.example.com:8443 \
+  --callback https://client.example.com/oauth/callback \
   --cert /path/to/fullchain.pem --key /path/to/private-key.pem
 ```
 
-Replace the `temp.zone` example addresses with your own issuer and callback
+Replace the `example.com` example addresses with your own issuer and callback
 before connecting. For a separate client machine bind the listener
 to its private interface address and restrict network access. The issuer is the
 externally visible origin, with no trailing slash. Use its exact hostname and
@@ -58,7 +58,7 @@ JSON to `/register`. For example, a public client can send the following.
 
 ```json
 {
-  "redirect_uris": ["https://client.temp.zone/oauth/callback"],
+  "redirect_uris": ["https://client.example.com/oauth/callback"],
   "token_endpoint_auth_method": "none",
   "grant_types": ["authorization_code"],
   "response_types": ["code"],
@@ -188,7 +188,7 @@ issuers and callbacks. Use one private directory per gateway.
 
 ## Connect and authorize
 
-1. Configure the client with server URL `https://gateway.temp.zone:8443/mcp`,
+1. Configure the client with server URL `https://gateway.example.com:8443/mcp`,
    the dynamically assigned client settings or static ID `caisson-pilot`
    without a secret, and scope `project.read`, `draft.write` or both.
 2. Discover the protected resource through the initial 401 challenge. The

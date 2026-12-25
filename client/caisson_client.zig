@@ -1351,13 +1351,13 @@ test "discoverDefaultEndpoint rejects symlinked or world-accessible directories 
 }
 
 test "parseDaemonEndpoint parses https:// endpoints and rejects userinfo, query, fragment, and traversal" {
-    const h1 = try parseDaemonEndpoint("https://vault.temp.zone");
-    try std.testing.expectEqualStrings("vault.temp.zone", h1.https.host);
+    const h1 = try parseDaemonEndpoint("https://vault.example.com");
+    try std.testing.expectEqualStrings("vault.example.com", h1.https.host);
     try std.testing.expectEqual(@as(u16, 443), h1.https.port);
     try std.testing.expectEqualStrings("", h1.https.base_path);
 
-    const h2 = try parseDaemonEndpoint("https://vault.temp.zone:8443/caisson/");
-    try std.testing.expectEqualStrings("vault.temp.zone", h2.https.host);
+    const h2 = try parseDaemonEndpoint("https://vault.example.com:8443/caisson/");
+    try std.testing.expectEqualStrings("vault.example.com", h2.https.host);
     try std.testing.expectEqual(@as(u16, 8443), h2.https.port);
     try std.testing.expectEqualStrings("/caisson", h2.https.base_path);
 
@@ -1367,19 +1367,19 @@ test "parseDaemonEndpoint parses https:// endpoints and rejects userinfo, query,
     try std.testing.expectEqualStrings("/api/v1", h3.https.base_path);
 
     try std.testing.expectError(error.InvalidEndpoint, parseDaemonEndpoint("https://"));
-    try std.testing.expectError(error.InvalidEndpoint, parseDaemonEndpoint("https://user@vault.temp.zone"));
-    try std.testing.expectError(error.InvalidEndpoint, parseDaemonEndpoint("https://vault.temp.zone?foo=1"));
-    try std.testing.expectError(error.InvalidEndpoint, parseDaemonEndpoint("https://vault.temp.zone#frag"));
-    try std.testing.expectError(error.InvalidEndpoint, parseDaemonEndpoint("https://vault.temp.zone/a/../b"));
-    try std.testing.expectError(error.InvalidEndpoint, parseDaemonEndpoint("https://vault.temp.zone//double"));
-    try std.testing.expectError(error.InvalidEndpoint, parseDaemonEndpoint("https://vault.temp.zone:0"));
-    try std.testing.expectError(error.InvalidEndpoint, parseDaemonEndpoint("https://vault.temp.zone:abc"));
-    try std.testing.expectError(error.NonLoopbackEndpoint, parseDaemonEndpoint("http://vault.temp.zone:443"));
+    try std.testing.expectError(error.InvalidEndpoint, parseDaemonEndpoint("https://user@vault.example.com"));
+    try std.testing.expectError(error.InvalidEndpoint, parseDaemonEndpoint("https://vault.example.com?foo=1"));
+    try std.testing.expectError(error.InvalidEndpoint, parseDaemonEndpoint("https://vault.example.com#frag"));
+    try std.testing.expectError(error.InvalidEndpoint, parseDaemonEndpoint("https://vault.example.com/a/../b"));
+    try std.testing.expectError(error.InvalidEndpoint, parseDaemonEndpoint("https://vault.example.com//double"));
+    try std.testing.expectError(error.InvalidEndpoint, parseDaemonEndpoint("https://vault.example.com:0"));
+    try std.testing.expectError(error.InvalidEndpoint, parseDaemonEndpoint("https://vault.example.com:abc"));
+    try std.testing.expectError(error.NonLoopbackEndpoint, parseDaemonEndpoint("http://vault.example.com:443"));
 }
 
 test "https endpoint fails closed with HttpsDisabled when built without -Dhttps=true" {
     if (build_options.enable_https) return;
-    const ep = try parseDaemonEndpoint("https://vault.temp.zone");
+    const ep = try parseDaemonEndpoint("https://vault.example.com");
     try std.testing.expectError(
         error.HttpsDisabled,
         healthz(std.testing.allocator, std.testing.io, ep, "tok-123"),
